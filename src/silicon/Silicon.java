@@ -268,6 +268,35 @@ public class Silicon extends Mod {
         });
 
 
+        // 卫星退役请求（客机 → 服务器）：主动击落本队一颗在轨卫星。
+        // 鉴权与 sat-loic 同级：坐标→控制台存在→队伍匹配→enabled→unitId 确属本队卫星→限流。
+        netServer.addPacketHandler("sat-retire", (p, data) -> {
+            try {
+                String[] parts = data.split("\\|", -1);
+                if (parts.length != 2) return;
+                String[] xy = parts[0].split(",");
+                if (xy.length != 2) return;
+                mindustry.world.Tile tile = world.tile(
+                        Integer.parseInt(xy[0].trim()), Integer.parseInt(xy[1].trim()));
+                if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild)) {
+                    return;
+                }
+                silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb =
+                        (silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild) tile.build;
+                if (cb.team != p.team() || !cb.enabled) return;
+                if (Time.time - cb.lastRetireRequest < LAUNCH_REQUEST_COOLDOWN_TICKS) return;
+                cb.lastRetireRequest = Time.time;
+                int unitId = Integer.parseInt(parts[1].trim());
+                mindustry.gen.Unit su = mindustry.gen.Groups.unit.getByID(unitId);
+                if (su == null || su.team != p.team()) return;
+                // 只允许退役真正的卫星实体：否则这条包等于"任意客户端可击杀本队任意单位"
+                if (!silicon.content.SatelliteUnits.isSatellite(su)) return;
+                su.kill();
+            } catch (Exception ex) {
+                SiliconLog.err("sat-retire: handler error", ex);
+            }
+        });
+
         // 多人暂停的服务端包处理器：必须注册在 init()——dedicated 服务器只触发 ServerLoadEvent、
         // 不触发 ClientLoadEvent，原先注册在 ClientLoadEvent 里时这四个处理器在专属服务器上
         // 永远不会生效（与 sat-launch 同因，故移到同一位置）

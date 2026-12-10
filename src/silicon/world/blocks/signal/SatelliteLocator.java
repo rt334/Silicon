@@ -14,8 +14,11 @@ import mindustry.game.Team;
 import mindustry.gen.Building;
 import mindustry.gen.Groups;
 import mindustry.gen.Unit;
+import mindustry.graphics.Drawf;
 import mindustry.graphics.Layer;
 import mindustry.world.Block;
+import mindustry.world.meta.Stat;
+import mindustry.world.meta.StatUnit;
 import silicon.content.SatelliteUnits;
 import silicon.util.SatelliteIntel;
 import silicon.util.SignalBindUI;
@@ -46,6 +49,32 @@ public class SatelliteLocator extends Block {
      * 「探得到就打得到」；原先是不限距离的全图探测，一座定位器即可覆盖整张图。
      */
     public static final float DETECT_RANGE_TILES = 80f;
+
+    /**
+     * 图鉴条目：探测半径与运行功耗。
+     * <p>
+     * 探测半径从"全图"改成 80 格之后，玩家在建造前必须能判断"这座定位器管多大一片"——
+     * 只写在描述文字里不够，图鉴要给数值。
+     */
+    @Override
+    public void setStats() {
+        super.setStats();
+        stats.add(Stat.range, DETECT_RANGE_TILES, StatUnit.blocks);
+        stats.add(Stat.powerUse, 2000f, StatUnit.powerSecond);
+    }
+
+    /**
+     * 放置预览：画出实际探测半径。
+     * <p>
+     * 与信号源 / 中继器 / 反卫星拦截塔同一做法（`x * 8f + offset`，引擎里地格坐标就是「索引 × 8」，
+     * 不加 4）。80 格是个很大的圆，不画出来玩家摆完才发现覆盖不到目标点。
+     */
+    @Override
+    public void drawPlace(int x, int y, int rotation, boolean valid) {
+        super.drawPlace(x, y, rotation, valid);
+        Drawf.dashCircle(x * 8f + offset, y * 8f + offset, DETECT_RANGE_TILES * 8f, PING_COLOR);
+        Draw.reset();
+    }
 
     public SatelliteLocator(String name) {
         super(name);
@@ -145,6 +174,20 @@ public class SatelliteLocator extends Block {
         /** 供电是否充足（power.status：0=无电，1=满电）——与信号源/中继器同一判据 */
         private boolean hasPower() {
             return power != null && power.status > 0.001f;
+        }
+
+        /** 供蓝图/复制粘贴带走绑定信号（只读主配置；上报开关不参与复制，避免误关） */
+        @Override
+        public Object config() {
+            return selectedSignal == null || selectedSignal.isEmpty() ? null : selectedSignal;
+        }
+
+        /** 选中时画出探测半径，与放置预览同口径（否则选中后反而看不到自己的覆盖） */
+        @Override
+        public void drawSelect() {
+            super.drawSelect();
+            Drawf.dashCircle(x, y, DETECT_RANGE_TILES * 8f, PING_COLOR);
+            Draw.reset();
         }
 
         @Override

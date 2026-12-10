@@ -27,7 +27,8 @@ import silicon.world.blocks.signal.SignalSource;
  * 卫星控制台（3×3）：卫星的发射与在轨管理终端。
  * 不存储燃料与电力——燃料（石油）与缓冲电力（10000）均由卫星发射中枢提供；
  * 卫星种类由卫星发射中枢选择。点击方块弹出界面，分两个页签：
- * 「发射」选信号与轨道后发射；「在轨管理」列出本队名册（编码/轨道/信道/门控与覆盖/进度，可定位）。
+ * 「发射」选信号与轨道后发射；「在轨管理」列出本队名册（编码/轨道/信道/血量），
+ * 每行可「定位」（相机跳到卫星当前位置）与「退役」（二次确认后主动击落）。
  * 轨道影响中枢燃油需求（LEO 1000 / MEO 2500 / GEO 5000 / SSO 8000）；
  * 信号卫星仅可发射到 LEO/MEO/GEO；SSO 供信号卫星以外的卫星类型使用（轨道划分不同卫星的功能）。
  */
@@ -132,6 +133,8 @@ public class SatelliteConsole extends Block {
         private final TextButton[] orbitBtns = new TextButton[ORBIT_COUNT];
         /** 上次收到 sat-launch 请求的时间（tick；速率限制用，不落存档） */
         public float lastLaunchRequest = Float.NEGATIVE_INFINITY;
+        /** 上次收到 sat-retire 请求的时间（tick；与发射同一套限流，挡客机重放） */
+        public float lastRetireRequest = Float.NEGATIVE_INFINITY;
 
         /**
          * 绑定信号自动失效：绑定的编码在本队已无任何存活信号源（源被拆掉/被打掉）时自动清除绑定，
@@ -372,11 +375,15 @@ public class SatelliteConsole extends Block {
             }).color(Color.lightGray).width(150f).pad(4f);
             table.add(row).left().pad(2f).row();
 
-            // 离子炮卫星的 LOIC 操作栏单独成行，
-            // 不再把两个长按钮叠加到五列主表后面，避免小窗口重叠和横向越界。
+            // 操作行：定位 / 退役（每颗卫星都有），离子炮额外多出两个 LOIC 开关。
+            // 单独成行而不是塞进五列主表：避免小窗口横向溢出。
+            Table controls = new Table();
+            controls.left();
+            controls.button(Core.bundle.get("block.silicon-satellite-console.roster.focus"),
+                    Styles.defaultt, () -> focusOn(r)).size(84f, 32f).pad(2f);
+            controls.button(Core.bundle.get("block.silicon-satellite-console.roster.retire"),
+                    Styles.defaultt, () -> confirmRetire(r)).size(84f, 32f).pad(2f);
             if (r.type == SatelliteLauncher.TYPE_ION) {
-                Table controls = new Table();
-                controls.left();
                 controls.label(() -> {
                     LoicWeapon.State s = LoicWeapon.peekState(r.unitId);
                     return Core.bundle.format("block.silicon-satellite-console.loic.ammo",
@@ -396,8 +403,52 @@ public class SatelliteConsole extends Block {
                     if (autoBtn.isChecked() != st.autoFire) autoBtn.setChecked(st.autoFire);
                     if (satsBtn.isChecked() != st.attackSats) satsBtn.setChecked(st.attackSats);
                 });
-                table.add(controls).left().padLeft(8f).padBottom(3f).row();
             }
+            table.add(controls).left().padLeft(8f).padBottom(3f).row();
+        }
+
+        /**
+         * 定位：把相机移到该卫星当前位置。
+         * <p>
+         * 在轨列表只有编码/轨道/血量这些数字，卫星又小又一直在动，玩家根本找不到它——
+         * 「定位」把"名册里这一行"和"天上的那颗"连起来。
+         */
+        void focusOn(SatelliteManager.SatelliteRecord r) {
+            mindustry.gen.Unit u = Groups.unit.getByID(r.unitId);
+            if (u == null) {
+                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.roster.missing"), 3f);
+                return;
+            }
+            if (Vars.control == null || Vars.control.input == null) return;
+            Vars.control.input.panCamera(new arc.math.geom.Vec2(u.x, u.y));
+        }
+
+        /**
+         * 退役：主动击落本队的一颗在轨卫星（换轨、腾名册、弃用旧星）。
+         * <p>
+         * 二次确认是必须的：卫星是贵资产，误点一下不该直接损失。权威端执行
+         * {@code unit.kill()}，之后走 {@code UnitDestroyEvent → SatelliteManager.onUnitDestroyed}
+         * 的统一路径除名并广播，与"被拦截塔击落"完全同一条链路。
+         */
+        void confirmRetire(SatelliteManager.SatelliteRecord r) {
+            if (Groups.unit.getByID(r.unitId) == null) {
+                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.roster.missing"), 3f);
+                return;
+            }
+            Vars.ui.showConfirm(Core.bundle.get("block.silicon-satellite-console.roster.retire.title"),
+                    Core.bundle.format("block.silicon-satellite-console.roster.retire.confirm", typeShortName(r)),
+                    () -> retire(r.unitId));
+        }
+
+        /** 退役的实际执行：客机发请求，主机/单机直接击落（与 sat-loic 同级鉴权） */
+        void retire(int unitId) {
+            if (Vars.net.active() && !SatelliteManager.isAuthority()) {
+                Call.serverPacketReliable("sat-retire", tileX() + "," + tileY() + "|" + unitId);
+                return;
+            }
+            mindustry.gen.Unit u = Groups.unit.getByID(unitId);
+            if (u == null || u.team != team) return;
+            u.kill();
         }
 
         /** 在轨管理显示名：优先按实体机型识别靶标/SSO，旧存档类型再回退到 type 字段。 */
@@ -475,10 +526,11 @@ public class SatelliteConsole extends Block {
         }
 
         /**
-         * 类型选择按钮行（发射页）：与发射中枢面板的三个选项一致，点击即设置**绑定的中枢**。
+         * 类型选择按钮行（发射页）：与发射中枢面板的选项一致，点击即设置**绑定的中枢**。
          * <p>
-         * 类型本身属于生产、权威在中枢（`configure` 会走服务器同步）；放在这里是因为操作发射时
-         * 不该为了选个类型再跑一趟中枢——玩家会在控制台找"发射"，找不到入口就等于不能发射。
+         * 高亮**必须跟随 {@code selectedType}**（按钮真正改的那个字段），不能用 {@code boundType()}：
+         * 后者在生产中/已就绪时返回 {@code lockedType}（本颗），于是点完之后高亮会被每帧回读立刻拉回，
+         * 表现为「按钮点了没反应」。两颗的区别由下面那行「本颗」提示说明。
          */
         void rebuildTypeRow(Table table) {
             table.row();
@@ -493,7 +545,7 @@ public class SatelliteConsole extends Block {
             for (int t : SatelliteLauncher.TYPES) {
                 final int type = t;
                 TextButton btn = new TextButton(typeShortName(type), Styles.flatTogglet);
-                btn.setChecked(boundType() == type);
+                btn.setChecked(currentSelectedType() == type);
                 btn.clicked(() -> {
                     if (boundHub != null) boundHub.configure(type);
                 });
@@ -505,13 +557,26 @@ public class SatelliteConsole extends Block {
             table.add(row).pad(2f);
             // 中枢的配置变化（或换绑）后按钮要跟着走：每帧回读，避免出现"选中态与中枢不符"
             row.update(() -> {
-                int cur = boundType();
+                int cur = currentSelectedType();
                 for (int i = 0; i < btns.size; i++) {
                     TextButton b = btns.get(i);
                     boolean want = cur == types.get(i);
                     if (b.isChecked() != want) b.setChecked(want);
                 }
             });
+            // 生产中/已就绪时把「本颗」单独说清楚：此时点类型按钮改的是**下一颗**
+            table.row();
+            table.label(() -> {
+                if (boundHub == null) return "";
+                if (!(boundHub.produced || boundHub.progress > 0f)) return "";
+                return Core.bundle.format("block.silicon-satellite-console.type.locked",
+                        typeShortName(boundHub.lockedType));
+            }).color(Color.lightGray).pad(2f);
+        }
+
+        /** 类型按钮真正控制的那一格：中枢当前的选择（未绑定时回退信号卫星） */
+        int currentSelectedType() {
+            return boundHub == null ? TYPE_SIGNAL : boundHub.selectedType;
         }
 
         /**
@@ -674,6 +739,12 @@ public class SatelliteConsole extends Block {
                 sb.append(s.signal == null ? "----" : s.signal.name).append(',');
             }
             return sb.toString();
+        }
+
+        /** 供蓝图/复制粘贴带走绑定的信号编码（轨道属于发射时的一次性选择，不进配置） */
+        @Override
+        public Object config() {
+            return selectedSignal == null || selectedSignal.isEmpty() ? null : selectedSignal;
         }
 
         @Override

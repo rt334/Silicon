@@ -16,7 +16,12 @@ import mindustry.gen.Call;
 import mindustry.gen.Posc;
 import mindustry.gen.Unit;
 import mindustry.graphics.Layer;
+import mindustry.graphics.Pal;
+import mindustry.ui.Bar;
 import mindustry.world.blocks.defense.turrets.Turret;
+import mindustry.world.meta.Stat;
+import mindustry.world.meta.StatCat;
+import mindustry.world.meta.StatUnit;
 import silicon.content.SatelliteUnits;
 import silicon.util.SatelliteIntel;
 import silicon.util.SatelliteManager;
@@ -109,6 +114,55 @@ public class AsatInterceptor extends Turret {
         });
         configClear((AsatInterceptorBuild b) -> b.selectedSignal = null);
         consumePower(600f / 60f);
+    }
+
+    /**
+     * 图鉴自定义条目。
+     * <p>
+     * 原版 Stat 没有「每发电力」「锁定时间」「目标来源」这三项，而它们恰好是本塔全部的可调旋钮——
+     * 只写在文档里玩家看不到。这里注册三条 mod 私有条目（bundle 键 `stat.silicon-asat-*`）。
+     */
+    public static final Stat statPowerPerShot = new Stat("silicon-asat-power-per-shot", StatCat.function);
+    public static final Stat statLockTime = new Stat("silicon-asat-lock-time", StatCat.function);
+    public static final Stat statTargetSource = new Stat("silicon-asat-target-source", StatCat.function);
+
+    /**
+     * 图鉴：修正继承来的「对空 / 对地」两项。
+     * <p>
+     * {@code targetAir = targetGround = false} 的真实语义是「不参与引擎常规索敌」（索敌改由
+     * {@code findTarget()} 走定位器情报），但基类 {@code Turret.setStats()} 会把它直译成
+     * 「对空：否 / 对地：否」，对一座专职打卫星的塔是完全反向的描述。
+     */
+    @Override
+    public void setStats() {
+        super.setStats();
+        stats.remove(Stat.targetsAir);
+        stats.remove(Stat.targetsGround);
+        stats.add(Stat.damage, damagePerShot);
+        stats.add(statPowerPerShot, (int) powerPerShot);
+        stats.add(statLockTime, Core.bundle.format("stat.silicon-asat-lock-time.value",
+                lockTimeMin / 60f, lockTimeMax / 60f));
+        stats.add(statTargetSource, Core.bundle.get("stat.silicon-asat-target-source.value"));
+        stats.add(Stat.range, range / 8f, StatUnit.blocks);
+    }
+
+    /**
+     * 状态条：内部蓄能与当前目标的锁定进度。
+     * <p>
+     * 蓄能条是纯发电网下唯一能看出「还要多久才能打下一发」的东西（面板里的数字要到打开配置才看得到）；
+     * 锁定条解释「炮塔转着却不发射」——没有它玩家只能猜。
+     */
+    @Override
+    public void setBars() {
+        super.setBars();
+        addBar("silicon-asat-charge", (AsatInterceptorBuild b) -> new Bar(
+                () -> Core.bundle.format("bar.silicon-asat-charge", (int) b.storedPower(), (int) powerPerShot),
+                () -> Pal.power,
+                () -> Mathf.clamp(b.storedPower() / Math.max(powerPerShot, 1f))));
+        addBar("silicon-asat-lock", (AsatInterceptorBuild b) -> b.target == null ? null : new Bar(
+                () -> Core.bundle.format("bar.silicon-asat-lock", (int) (b.lockProgress() * 100f)),
+                () -> LOCK_COLOR,
+                b::lockProgress));
     }
 
     public class AsatInterceptorBuild extends TurretBuild {
@@ -275,6 +329,12 @@ public class AsatInterceptor extends Turret {
             if (selectedSignal == null || selectedSignal.isEmpty()
                     || !SignalChannel.hasLiveSource(team, selectedSignal)) return false;
             return SatelliteIntel.get(team, selectedSignal, Time.time).contains(u);
+        }
+
+        /** 供蓝图/复制粘贴带走绑定的信号编码（情报链路是整座塔的核心配置） */
+        @Override
+        public Object config() {
+            return selectedSignal == null || selectedSignal.isEmpty() ? null : selectedSignal;
         }
 
         @Override

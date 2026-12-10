@@ -183,7 +183,10 @@ public class SatelliteLauncher extends Block {
         /** 物品容量：按所有类型里最大的那套配方算（离子炮 硅8000+钍3000+塑钢2000+巨浪2000 = 15000） */
         itemCapacity = 15000;
         hasLiquids = true;
-        liquidCapacity = OIL_CAPACITY + COST_CRYOFLUID;
+        // 液体容量必须按「最高轨道石油 + 最贵配方冷冻液」算：LOIC 要 2000 冷冻液，
+        // 原先只加 COST_CRYOFLUID（1000）→ 油满 8000 时冷冻液最多存到 9000 上限的一千，
+        // 表现为「冷冻液怎么也凑不到 2000，离子炮永远开不了工」。
+        liquidCapacity = OIL_CAPACITY + Math.max(COST_CRYOFLUID, COST_CRYOFLUID_ION);
         // 卫星种类走 configure 同步（服务器权威下发，各端选中类型一致）
         config(Integer.class, (SatelliteLauncherBuild b, Integer v) ->
                 b.selectedType = Math.max(TYPE_SIGNAL, Math.min(TYPE_COUNT - 1, v == null ? TYPE_SIGNAL : v)));
@@ -201,10 +204,15 @@ public class SatelliteLauncher extends Block {
     public void setStats() {
         super.setStats();
         stats.add(Stat.powerCapacity, LAUNCH_POWER, StatUnit.powerSecond);
-        stats.add(Stat.productionTime, produceTime(TYPE_SIGNAL) / 60f, StatUnit.seconds);
+        // 两种卫星的配方与耗时不同，必须分别列出：此前只写信号卫星口径，
+        // 离子炮的 120 秒 / 冷冻液 2000 在图鉴里完全看不到。
+        stats.add(Stat.productionTime, Core.bundle.format("block.silicon-satellite-launcher.stat.time",
+                (int) (produceTime(TYPE_SIGNAL) / 60f), (int) (produceTime(TYPE_ION) / 60f)));
         for (ItemStack stack : ALL_PRODUCTION_ITEMS) {
             stats.add(Stat.input, stack);
         }
+        stats.add(Stat.input, Liquids.cryofluid,
+                Math.max(COST_CRYOFLUID, COST_CRYOFLUID_ION), false);
     }
 
     public class SatelliteLauncherBuild extends Building {
@@ -606,6 +614,12 @@ public class SatelliteLauncher extends Block {
                     return;
                 }
             }
+        }
+
+        /** 供蓝图/复制粘贴带走所选卫星种类 */
+        @Override
+        public Object config() {
+            return selectedType;
         }
 
         @Override
