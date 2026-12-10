@@ -290,8 +290,8 @@ public class AsatInterceptor extends Turret {
             int count = 0;
             for (Unit u : intel) {
                 if (!u.isValid() || u.team == Team.derelict) continue;
-                // 沙盒自测放宽（与定位器同一判据）：沙盒里没有第二个队，只打敌方则无法验证
-                if (u.team == team && !SatelliteManager.testSatelliteAvailable()) continue;
+                // 沙盒自测放宽：只放行靶标卫星（satellite-target），不放行本队真正的在轨卫星
+                if (u.team == team && !SatelliteManager.isSandboxTarget(u)) continue;
                 float dst = Mathf.dst(x, y, u.x, u.y);
                 if (dst > range) continue;
                 count++;
@@ -324,7 +324,7 @@ public class AsatInterceptor extends Turret {
             Posc t = target;
             if (!(t instanceof Unit u) || !u.isValid()) return false;
             if (u.team == Team.derelict) return false;
-            if (u.team == team && !SatelliteManager.testSatelliteAvailable()) return false;
+            if (u.team == team && !SatelliteManager.isSandboxTarget(u)) return false;
             if (!u.within(x, y, range())) return false;
             if (selectedSignal == null || selectedSignal.isEmpty()
                     || !SignalChannel.hasLiveSource(team, selectedSignal)) return false;

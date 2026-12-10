@@ -274,6 +274,38 @@ public class LoicProbe {
                     && mirror.get(1).orbit == GEO && mirror.get(1).type == TYPE_SIG;
             check("真实 SatelliteManager encodeState/applyState v4 联机镜像往返", wireOk, "wire=" + wire);
             silicon.util.SatelliteManager.reset();
+
+            // 3e) 沙盒放宽判据：isSandboxTarget 只认靶标卫星，绝不把本队真正的卫星放行
+            //     （这是"沙盒里自己的卫星被自家拦截塔锁上"那次误伤的回归锚点）
+            if (Vars.state == null) Vars.state = new mindustry.core.GameState();
+            Vars.state.rules.infiniteResources = false;
+            boolean nonSandbox = !((Boolean) mgr.getDeclaredMethod("testSatelliteAvailable").invoke(null))
+                    && !(Boolean) mgr.getDeclaredMethod("isSandboxTarget", mindustry.gen.Unit.class).invoke(null, eu1)
+                    && !(Boolean) mgr.getDeclaredMethod("isSandboxTarget", mindustry.gen.Unit.class).invoke(null, new Object[]{null});
+            check("非沙盒：testSatelliteAvailable=false 且 isSandboxTarget 恒 false", nonSandbox, "survival");
+
+            Vars.state.rules.infiniteResources = true;
+            Method sandboxTarget = mgr.getDeclaredMethod("isSandboxTarget", mindustry.gen.Unit.class);
+            boolean sandboxOn = (Boolean) mgr.getDeclaredMethod("testSatelliteAvailable").invoke(null);
+            boolean ownSatRejected = !(Boolean) sandboxTarget.invoke(null, eu1); // type 不是靶标机型
+            check("沙盒：总开关为真，但普通（非靶标）卫星仍被拒绝", sandboxOn && ownSatRejected,
+                    "sandbox=" + sandboxOn + " ownRejected=" + ownSatRejected);
+            check("isSandboxTarget(null) 安全返回 false",
+                    !(Boolean) sandboxTarget.invoke(null, new Object[]{null}), "null 安全");
+
+            // 真正的靶标机型（内容已加载时）应当被放行；未加载内容时 targetSatellite 为 null，仍返回 false
+            boolean targetTypeOk;
+            if (silicon.content.SatelliteUnits.targetSatellite != null) {
+                mindustry.gen.UnitEntity tgt = mindustry.gen.UnitEntity.create();
+                tgt.type = silicon.content.SatelliteUnits.targetSatellite;
+                tgt.team = mindustry.game.Team.sharded;
+                targetTypeOk = (Boolean) sandboxTarget.invoke(null, tgt);
+            } else {
+                targetTypeOk = !(Boolean) sandboxTarget.invoke(null, eu1);
+            }
+            check("沙盒：靶标卫星（satellite-target）被放行 / 未加载内容时安全拒绝", targetTypeOk,
+                    "targetSatellite=" + (silicon.content.SatelliteUnits.targetSatellite == null ? "未加载" : "已加载"));
+            Vars.state.rules.infiniteResources = false;
         } catch (Throwable t) {
             check("Phase-2 配套反射", false, t.toString());
         }

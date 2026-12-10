@@ -15,7 +15,7 @@ description: "一个个人用的 Mindustry 模组，提供实用方块与便捷�
 
 
 #the mod version
-version: a0.14.1.0p
+version: a0.14.1.1p
 
 #the minimum game version required to run this mod
 #必须与 build.gradle 的 mindustryVersion 对齐：按 v160.5 编译却写 155.4，

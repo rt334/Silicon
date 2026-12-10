@@ -125,8 +125,9 @@ public class LoicWeapon extends Weapon {
     /**
      * 索敌：自己遍历，而不是用引擎的 `Units.closestTarget`。两个理由：
      * <ul>
-     *   <li>引擎那个只认**敌方**——沙盒里没有第二个队，只打敌方等于一炮都打不出去，
-     *       与反卫星拦截塔/定位器"沙盒自测放宽"的判据不一致（同一份 {@code testSatelliteAvailable()}）；</li>
+     *   <li>引擎那个只认**敌方**——沙盒里没有第二个队，只打敌方等于一炮都打不出去；
+     *       因此沙盒放宽到"靶标卫星"（判据统一在 {@link SatelliteManager#isSandboxTarget}，
+     *       与反卫星拦截塔、卫星定位器完全一致——三处若各写一份，必然出现「自己真正的卫星被自己打」这类偏差）；</li>
      *   <li>需要在候选集层面就排除"普通空中单位"：对星开关打开 ≠ 兼职防空。</li>
      * </ul>
      * 三类目标分开判：低轨卫星（受开关控制）/ 其他空中单位（一律不打）/ 地面目标（照常）。
@@ -193,11 +194,9 @@ public class LoicWeapon extends Weapon {
         return best;
     }
 
-    /** 沙盒中的己方靶标卫星是唯一允许的同队 LOIC 目标。 */
+    /** 沙盒中的己方靶标卫星是唯一允许的同队 LOIC 目标（判据统一在 SatelliteManager）。 */
     private static boolean isSandboxTarget(Unit u) {
-        return SatelliteManager.testSatelliteAvailable()
-                && SatelliteUnits.targetSatellite != null
-                && u.type == SatelliteUnits.targetSatellite;
+        return SatelliteManager.isSandboxTarget(u);
     }
 
     /**

@@ -152,13 +152,14 @@ public class SatelliteLocator extends Block {
             if (++refreshTimer < refreshInterval) return;
             refreshTimer = 0;
             // 范围探测：只上报 DETECT_RANGE_TILES 内的在轨卫星（原先是不限距离的全图探测）。
-            // 仍按队伍过滤（敌方；沙盒模式下连同己方，便于单机自测整条链路）。
+            // 队伍过滤：默认只报敌方；沙盒里额外放行**靶标卫星**（satellite-target，玩家手动放的测试靶），
+            // 且**只放行它**——不能把本队真正的在轨卫星也报出去，否则沙盒玩家一放定位器就会被自己的塔误伤。
             detected.clear();
             float range = DETECT_RANGE_TILES * 8f;
             for (Unit u : Groups.unit) {
                 if (!SatelliteUnits.isSatellite(u)) continue;
                 if (u.team == Team.derelict) continue;
-                if (u.team == team && !SatelliteManager.testSatelliteAvailable()) continue;
+                if (u.team == team && !SatelliteManager.isSandboxTarget(u)) continue;
                 if (!u.within(x, y, range)) continue;
                 detected.add(u);
             }

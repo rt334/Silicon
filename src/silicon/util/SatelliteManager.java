@@ -127,13 +127,31 @@ public class SatelliteManager {
     }
 
     /**
-     * 沙盒自测放宽判据（仅沙盒模式）——反卫星拦截塔、卫星定位器与 LOIC 用它放行"己方"目标，
+     * 沙盒自测放宽的**总开关**（仅沙盒模式为真）——反卫星拦截塔、卫星定位器与 LOIC 用它，
      * 以便单机沙盒里验证整条攻击/探测链路（沙盒没有第二个队，只打敌方则无法自测）。
      * <p>
-     * 原名与"测试卫星"绑定；测试卫星类型已删除，本方法保留（改名会牵动多处调用，且语义仍是沙盒放宽）。
+     * <b>注意：这只是"允许放宽"，不等于"放宽一切同队卫星"。</b>必须再用
+     * {@link #isSandboxTarget(Unit)} 判定具体对象——只有沙盒靶标卫星
+     * （{@code silicon-satellite-target}，玩家手动放置的测试靶）才允许被本队设施当作目标。
+     * 早先拦截塔与定位器直接拿本开关做判据，等于"沙盒里连自己真正的在轨卫星都打"：
+     * 沙盒玩家一放下定位器，自己的卫星就被自家拦截塔锁上，实测中这是明确的误伤。
      */
     public static boolean testSatelliteAvailable() {
         return Vars.state != null && Vars.state.rules != null && Vars.state.rules.mode() == Gamemode.sandbox;
+    }
+
+    /**
+     * 单个卫星是否属于"沙盒自测靶标"——定位器 / 拦截塔 / LOIC 三处放宽判据的唯一来源。
+     * <p>
+     * 只认 {@link SatelliteUnits#targetSatellite} 这一种机型：它是玩家在沙盒里手动放下的测试靶，
+     * 不是玩家的在轨资产，打掉它不损失任何东西。自己发射的 LEO/MEO/GEO 卫星无论什么模式
+     * 都不会被本队设施锁定。
+     */
+    public static boolean isSandboxTarget(Unit u) {
+        return u != null
+                && testSatelliteAvailable()
+                && SatelliteUnits.targetSatellite != null
+                && u.type == SatelliteUnits.targetSatellite;
     }
 
     /** 卫星发射特效：巨大光柱尾焰 + 向上喷射粒子 + 烟柱（配合方块自绘动画，1.5 秒） */
