@@ -108,6 +108,17 @@ public class SatelliteManager {
         public int type = SatelliteLauncher.TYPE_SIGNAL;
         /** 轨道相位（rad，世界时间 0 时刻的轨道角）——保存时推进到当前时刻，读档续接不跳位 */
         public float phase;
+        /**
+         * LOIC 弹药（浮点，连续恢复）。只有 {@link SatelliteLauncher#TYPE_ION} 卫星有意义。
+         * <p>
+         * 存在这里而不是只放 {@code LoicWeapon.states}：那张表是纯内存的，读档后状态重建会让
+         * 弹夹瞬间回满（可 SL 刷爆发）、手动关掉的「自动/对星」开关也会静默重置回全开。
+         */
+        public float loicAmmo = 5f;
+        /** LOIC 自动发射开关（关掉即完全停火）。默认开。 */
+        public boolean loicAutoFire = true;
+        /** LOIC 是否攻击低轨卫星（关掉则只打地面建筑）。默认开。 */
+        public boolean loicAttackSats = true;
     }
 
     /** 本端是否为状态权威端（dedicated 服务器或 host，或单机）：只有权威端执行发射/生产登记 */
@@ -187,8 +198,9 @@ public class SatelliteManager {
                     // 只判 null 不够：存档 entity id 重复被引擎重新分配时（本方法注释里记的场景），
                     // 该 id 可能落到**别的单位**身上——那行记录既不会被剪除，覆盖判定还会改用那个单位的
                     // 位置（幽灵卫星覆盖 + launchedCount 虚高），且每 30 tick 广播给客机、不会自愈。
-                    // 因此还要求该实体确实是卫星（控制器类型）。
-                    if (su == null || !(su.controller() instanceof OrbitSatelliteController)) list.remove(i);
+                    // 因此还要求该实体确实是卫星（按机型判定——不能用 controller：玩家接管后
+                    // controller 会被换成 Player 对象，按 controller 判会把接管中的卫星误剪掉）。
+                    if (su == null || !SatelliteUnits.isSatellite(su)) list.remove(i);
                 }
                 if (list.isEmpty()) satRecords.remove(t);
             }
@@ -198,12 +210,14 @@ public class SatelliteManager {
         // 短暂显示蓝色未绑定覆盖、并让在轨计数虚高。
         if (isAuthority()) {
             for (Unit u : Groups.unit) {
-                if (u.controller() instanceof OrbitSatelliteController && recordOf(u.id) == null) {
+                // 按机型取轨道的另一个原因：接管期间 controller 是 Player，拿不到 OrbitSatelliteController.orbit
+                int orbit = SatelliteUnits.orbitOf(u);
+                if (orbit >= 0 && recordOf(u.id) == null) {
                     SatelliteRecord r = new SatelliteRecord();
                     r.unitId = u.id;
                     r.code = null; // 未绑定：仅提供覆盖强度，不参与编码绑定
                     r.channel = -1;
-                    r.orbit = ((OrbitSatelliteController) u.controller()).orbit;
+                    r.orbit = orbit;
                     // 名册缺失时从实体机型恢复类型：控制器只保存 orbit，LOIC 的独立 UnitType 才是唯一可靠线索。
                     r.type = typeForUnit(u);
                     float cx = Vars.world.unitWidth() / 2f, cy = Vars.world.unitHeight() / 2f;
@@ -240,7 +254,7 @@ public class SatelliteManager {
 
     /** 卫星实体被击落（UnitDestroyEvent；伤害仅可能来自 scripted 伤害）：名册除名并广播 */
     public static void onUnitDestroyed(Unit unit) {
-        if (!(unit.controller() instanceof OrbitSatelliteController)) return;
+        if (!SatelliteUnits.isSatellite(unit)) return;
         // 先快照键再改表（同 onWorldLoaded）
         Seq<Team> teams = new Seq<>();
         satRecords.each((t, l) -> teams.add(t));
@@ -261,6 +275,8 @@ public class SatelliteManager {
                 broadcastState(team);
             }
         }
+        // 状态表按 unitId 键，名册除名之后必须一并释放，否则已销毁的 LOIC 记录会永久累积
+        LoicWeapon.forget(unit.id);
     }
 
     /** 某队伍在轨卫星总数（存活名册条数；可被击落，随击落下降） */
@@ -308,7 +324,8 @@ public class SatelliteManager {
      * 按 unitId 去重：多台控制台写同一份全局快照，读档时先到先得、并集合并。
      * 实体对账在 onWorldLoaded 统一进行。
      */
-    public static void restoreRecord(Team team, int unitId, int channel, int orbit, String code, float phase, int type) {
+    public static void restoreRecord(Team team, int unitId, int channel, int orbit, String code, float phase, int type,
+                                     float loicAmmo, boolean loicAutoFire, boolean loicAttackSats) {
         if (recordOf(unitId) != null) return;
         SatelliteRecord r = new SatelliteRecord();
         r.unitId = unitId;
@@ -324,6 +341,10 @@ public class SatelliteManager {
         //（已删除的测试卫星）或越界值，一律归为信号卫星，避免在轨列表/武器判定/轨道允许性跟着错。
         r.type = SatelliteLauncher.isValidType(type) ? type : SatelliteLauncher.TYPE_SIGNAL;
         r.phase = (Float.isFinite(phase)) ? phase - (float) Math.floor(phase) : 0f;
+        // LOIC 状态同样是不可信数据：夹取到合法区间，避免畸形存档把弹药搞成 NaN/负数（UI 与开火判定会跟着坏）
+        r.loicAmmo = Float.isFinite(loicAmmo) ? Mathf.clamp(loicAmmo, 0f, 999f) : 5f;
+        r.loicAutoFire = loicAutoFire;
+        r.loicAttackSats = loicAttackSats;
         satRecords.get(team, Seq::new).add(r);
     }
 
@@ -634,9 +655,11 @@ public class SatelliteManager {
         return -1;
     }
 
-    /** 编码某队状态为广播串（teamId|sigC|testC|名册|readyC|readyType|producingType；
-     *  名册条目 = unitId:code:channel:orbit:type:phase） */
+    /** 编码某队状态为广播串（teamId|sigC|名册|readyC|readyType|producingType；
+     *  名册条目 = unitId:code:channel:orbit:type:phase[:ammoBits:auto:atk]——后三项仅 LOIC 卫星带） */
     static String encodeState(Team team) {
+        // 广播前先把内存里的 LOIC 状态写回名册，保证客机镜像拿到的是最新弹药/开关值
+        syncLoicIntoRecords();
         StringBuilder roster = new StringBuilder();
         for (SatelliteRecord r : satellites(team)) {
             if (roster.length() > 0) roster.append(';');
@@ -646,10 +669,35 @@ public class SatelliteManager {
                     .append(r.orbit).append(':')
                     .append(r.type).append(':')
                     .append(Float.floatToIntBits(r.phase));
+            // v4 追加 LOIC 三态（仅离子炮卫星）：客机据此显示弹夹与开关，而不是永远停在默认值
+            if (r.type == SatelliteLauncher.TYPE_ION) {
+                roster.append(':').append(Float.floatToIntBits(r.loicAmmo))
+                        .append(':').append(r.loicAutoFire ? 1 : 0)
+                        .append(':').append(r.loicAttackSats ? 1 : 0);
+            }
         }
         return team.id + SEP + launchedCount(team, SatelliteLauncher.TYPE_SIGNAL) + SEP
                 + roster + SEP
                 + readyCount(team) + SEP + readyType(team) + SEP + producingType(team);
+    }
+
+    /**
+     * 把 {@link LoicWeapon} 的内存状态写回名册记录。
+     * <p>
+     * 名册是存档与广播的唯一载体，而 LOIC 的弹药/开关只活在内存表里；不同步就会出现
+     * 「存档里记的是旧弹药、客机看到的是默认值」。
+     * 调用点：广播前（{@link #encodeState}）与存档写前（{@code SatelliteConsole.write}）。
+     */
+    public static void syncLoicIntoRecords() {
+        for (Team t : satRecords.keys()) {
+            for (SatelliteRecord r : satRecords.get(t)) {
+                LoicWeapon.State s = LoicWeapon.peekState(r.unitId);
+                if (s == null) continue;
+                r.loicAmmo = s.ammo;
+                r.loicAutoFire = s.autoFire;
+                r.loicAttackSats = s.attackSats;
+            }
+        }
     }
 
     /**
@@ -687,7 +735,8 @@ public class SatelliteManager {
             if (!parts[2].isEmpty()) {
                 for (String entry : parts[2].split(";")) {
                     String[] f = entry.split(":", -1);
-                    if (f.length != 6) continue; // unitId:code:channel:orbit:type:phase
+                    // 兼容两种条目：6 字段（v3 及更早）与 9 字段（v4 起，末尾追加 LOIC 三态）
+                    if (f.length < 6) continue; // unitId:code:channel:orbit:type:phase[:ammo:auto:atk]
                     SatelliteRecord r = new SatelliteRecord();
                     r.unitId = Integer.parseInt(f[0]);
                     r.code = f[1].isEmpty() ? null : f[1];
@@ -695,7 +744,20 @@ public class SatelliteManager {
                     r.orbit = Integer.parseInt(f[3]);
                     r.type = Integer.parseInt(f[4]);
                     r.phase = Float.intBitsToFloat(Integer.parseInt(f[5]));
+                    if (f.length >= 9) {
+                        float ammo = Float.intBitsToFloat(Integer.parseInt(f[6]));
+                        r.loicAmmo = Float.isFinite(ammo) ? ammo : 5f;
+                        r.loicAutoFire = Integer.parseInt(f[7]) != 0;
+                        r.loicAttackSats = Integer.parseInt(f[8]) != 0;
+                    }
                     list.add(r);
+                    // 客机镜像回写到内存状态表，让 UI（弹夹/开关）与服务端一致
+                    if (r.type == SatelliteLauncher.TYPE_ION) {
+                        LoicWeapon.State s = LoicWeapon.state(r.unitId);
+                        s.ammo = r.loicAmmo;
+                        s.autoFire = r.loicAutoFire;
+                        s.attackSats = r.loicAttackSats;
+                    }
                 }
             }
             readyMirror.put(team, Integer.parseInt(parts[3]));

@@ -37,9 +37,9 @@ public class LoicWeapon extends Weapon {
 
     public LoicWeapon(String name) {
         super(name);
-        // 构造即记录：mod 加载时就会写，用来确认诊断链路本身是活的
-        // （若这一行都不出现，说明诊断代码没进 jar，问题在构建/安装而非游戏）
-        diagLine("[constructed] " + name + " @ " + System.currentTimeMillis());
+        // 构造期不再无条件写盘：mod 每次加载都会构造武器，无条件 diagLine 等于给每个玩家平白
+        // 在 mods 目录落一个诊断日志文件（生产代码不该有这类副作用）。仅在 debug 开启时记录。
+        if (debug) diagLine("[constructed] " + name + " @ " + System.currentTimeMillis());
     }
 
     /** 单颗卫星的武器状态 */
@@ -59,9 +59,30 @@ public class LoicWeapon extends Weapon {
         State s = states.get(unitId);
         if (s == null) {
             s = new State();
+            // 用名册里的持久值初始化：读档后名册由 SatelliteConsole 存档块（v4）恢复，
+            // 中途加入的客机由 sat-state 广播恢复。不这样做的话弹夹会瞬间回满
+            // （可反复存读档刷爆发伤害）、手动关掉的「自动/对星」开关也会静默重置回全开。
+            SatelliteManager.SatelliteRecord r = SatelliteManager.recordOf(unitId);
+            if (r != null) {
+                s.ammo = r.loicAmmo;
+                s.autoFire = r.loicAutoFire;
+                s.attackSats = r.loicAttackSats;
+            }
             states.put(unitId, s);
         }
         return s;
+    }
+
+    /**
+     * 丢弃某单位的状态。由 {@link SatelliteManager#onUnitDestroyed} 调用。
+     * <p>
+     * 不清理的话，长局多人对战里每被击落一颗 LOIC 就留下一条永不释放的
+     * {@code ammo/autoFire/attackSats} 记录，{@code states} 只增不减。
+     */
+    public static void forget(int unitId) {
+        states.remove(unitId);
+        debugTick.remove(unitId);
+        debugHadTarget.remove(unitId);
     }
 
     /** 已知状态（不存在返回 null；UI 只读用，不要凭空创建） */
@@ -76,9 +97,11 @@ public class LoicWeapon extends Weapon {
 
     /** 该单位是不是"低轨卫星"（LEO 或 SSO：SSO 与 LEO 同属低轨，只是倾角不同） */
     public static boolean isLowOrbitSatellite(Unit u) {
-        if (!(u.controller() instanceof OrbitSatelliteController c)) return false;
-        return c.orbit == silicon.world.blocks.satellite.SatelliteConsole.ORBIT_LEO
-                || c.orbit == silicon.world.blocks.satellite.SatelliteConsole.ORBIT_SSO;
+        // 判据必须走机型（SatelliteUnits.orbitOf）：玩家 Ctrl 接管后 controller 被换成 Player，
+        // 按 controller 类型判断会把接管中的低轨卫星漏掉，LOIC 就能对它开火以外的行为全部失明。
+        int orbit = SatelliteUnits.orbitOf(u);
+        return orbit == silicon.world.blocks.satellite.SatelliteConsole.ORBIT_LEO
+                || orbit == silicon.world.blocks.satellite.SatelliteConsole.ORBIT_SSO;
     }
 
     @Override
@@ -317,8 +340,12 @@ public class LoicWeapon extends Weapon {
      * 曾经默认关、要求玩家手动勾选，结果连续多轮测试都因为没人勾选而拿不到任何运行时数据——
      * 诊断输出被自己的开关挡住了。现在默认开，并配合行数上限控制体积。
      * 设置界面仍可关闭。
+     * <p>
+     * <b>但要发版时必须关</b>：调试期靠它收集数据是有价值的，发到玩家手里则只剩副作用——
+     * mods 目录会多出一个 silicon-loic-diag.log，且每颗 LOIC 每帧都在做诊断判断。
+     * 发版前改成 false；玩家的设置项仍然可以自己打开。
      */
-    public static boolean debug = true;
+    public static boolean debug = false;
 
     /** 诊断文件行数上限（防无限增长；达到后停写并留一行标记） */
     private static final int DIAG_MAX_LINES = 600;
@@ -397,7 +424,7 @@ public class LoicWeapon extends Weapon {
         int armed = 0;
         try {
             for (Unit u : Groups.unit) {
-                if (!(u.controller() instanceof OrbitSatelliteController)) continue;
+                if (!SatelliteUnits.isSatellite(u)) continue;
                 sats++;
                 if (u.type != null && u.type.hasWeapons() && u.type.weapons.size > 0) armed++;
             }

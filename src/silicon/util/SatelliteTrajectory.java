@@ -72,7 +72,7 @@ public class SatelliteTrajectory {
         Unit best = null;
         float bestDst = Float.MAX_VALUE;
         for (Unit u : Groups.unit) {
-            if (!(u.controller() instanceof OrbitSatelliteController)) continue;
+            if (!SatelliteUnits.isSatellite(u)) continue;
             float pad = u.type.hitSize / 2f + HOVER_PAD;
             float dst = Mathf.dst(m.x, m.y, u.x, u.y);
             if (dst > pad || dst >= bestDst) continue;

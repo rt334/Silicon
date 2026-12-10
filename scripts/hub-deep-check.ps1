@@ -1,4 +1,4 @@
-﻿param()
+param()
 $ErrorActionPreference = "Continue"
 # 固化检查：对齐 a0.11.17.x 当前代码锚点（推送核心优先/输入料静态保护/电力硬门控+探测/计费平滑/同窗统计/路径过滤）
 $hub     = "src/silicon/world/blocks/distribution/ItemTransferHub.java"
@@ -40,36 +40,56 @@ $pass += ok ([regex]::Matches($text, "Pal\.reactorPurple").Count -ge 2) "网络�
 Write-Host "--- $pass/$total ---" -ForegroundColor Cyan
 if($pass -ne $total){ exit 1 }
 # 编译（JDK17：build-tools 34 d8 需要）
-$env:JAVA_HOME = "C:\Users\56308\.jdks\jbr-17.0.7"
-$env:Path = "$env:JAVA_HOME\bin;$env:Path"
+# 不再把 JAVA_HOME 写死成某台机器的私用路径（原为 C:\Users\56308\.jdks\jbr-17.0.7）：
+# 先沿用已设置的值，未设或无效时从 PATH 里的 java 反推，两处都拿不到就让 gradlew 自行报错。
+if(-not $env:JAVA_HOME -or -not (Test-Path (Join-Path $env:JAVA_HOME "bin\java.exe"))){
+  $javaCmd = Get-Command java -ErrorAction SilentlyContinue
+  if($javaCmd){ $env:JAVA_HOME = Split-Path (Split-Path $javaCmd.Source) }
+}
+if($env:JAVA_HOME){ $env:Path = "$env:JAVA_HOME\bin;$env:Path" }
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
-& ".\gradlew.bat" deploy --console=plain "-Dorg.gradle.java.home=$env:JAVA_HOME" | Out-Null
+& ".\gradlew.bat" deploy --console=plain | Out-Null
 if($LASTEXITCODE -ne 0){ Write-Host "BUILD FAIL" -ForegroundColor Red; Pop-Location; exit 1 }
 Write-Host "BUILD SUCCESS" -ForegroundColor Green
-# 部署一致性：最新产物同步到两个游戏模组目录
-# ① %APPDATA%\Mindustry\mods（默认数据目录）
-# ② D:\Games\Mindustry-HotReload\data\mods（热重载启动器 MINDUSTRY_DATA_DIR 指向的目录——漏掉它游戏会一直加载旧包）
-$jar = Get-ChildItem "build/libs/Silicon-*-v159.7.jar" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+
+# 取 deploy 产物：命名是 Silicon-<modVersion>-<gameVersion>.jar，游戏版本会随适配升级。
+# 原实现写死 "Silicon-*-v159.7.jar"——项目早已适配 v160.5，这个模式永远匹配不到，
+# 脚本会在 Copy-Item 处直接抛错。改为按目录取最新 jar 并排除中间产物。
+$jar = Get-ChildItem "build/libs" -Filter "*.jar" -ErrorAction SilentlyContinue |
+       Where-Object { $_.Name -notmatch 'Desktop|Android' } |
+       Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if(-not $jar){
+  Write-Host "找不到 deploy 产物（build/libs/*.jar，已排除 Desktop/Android）" -ForegroundColor Red
+  Pop-Location; exit 1
+}
 Copy-Item $jar.FullName "Silicon.mod.jar" -Force
 Write-Host "已部署 Silicon.mod.jar ($((Get-Item 'Silicon.mod.jar').Length) bytes)"
-$targets = @(
-  (Join-Path $env:APPDATA "Mindustry\mods"),
-  "D:\Games\Mindustry-HotReload\data\mods"
-)
+
+# 部署目标：默认数据目录 + （可选）MINDUSTRY_DATA_DIR 指向的热重载数据目录。
+# 不再硬编码 D:\Games\Mindustry-HotReload\...，换机器/换盘只需设环境变量。
+$targets = @((Join-Path $env:APPDATA "Mindustry\mods"))
+if($env:MINDUSTRY_DATA_DIR){ $targets += (Join-Path $env:MINDUSTRY_DATA_DIR "mods") }
 foreach ($dir in $targets) {
   if (-not (Test-Path $dir)) { Write-Host "跳过不存在的模组目录: $dir" -ForegroundColor Yellow; continue }
-  # 移除全部旧版 Silicon 包防同模组双载，替换为最新构建
-  Get-ChildItem $dir -Filter 'Silicon*.jar' | Remove-Item -Force
-  Copy-Item $jar.FullName (Join-Path $dir 'Silicon.jar') -Force
+  $cur = Join-Path $dir 'Silicon.jar'
+  # 覆盖前先备份：否则一旦构建/部署有问题，坏包已经顶替了能用的那个，且没有回滚点。
+  if(Test-Path $cur){
+    $bak = Join-Path $dir ("Silicon.jar.bak-" + (Get-Date -Format "MMdd-HHmm"))
+    Copy-Item $cur $bak -Force
+    Write-Host "已备份 -> $(Split-Path $bak -Leaf)" -ForegroundColor DarkGray
+  }
+  # 只清同名主包防同模组双载；历史备份（Silicon.jar.bak-*）不动
+  Get-ChildItem $dir -Filter 'Silicon*.jar' | Where-Object { $_.Name -notmatch '\.bak' } | Remove-Item -Force
+  Copy-Item $jar.FullName $cur -Force
   # 校验同步后 jar 内的版本号，防止旧包滞留
   $vtmp = Join-Path $env:TEMP ("si-ver-check-" + [guid]::NewGuid().ToString("N").Substring(0,8))
   New-Item -ItemType Directory -Force $vtmp | Out-Null
   Push-Location $vtmp
-  jar xf (Join-Path $dir 'Silicon.jar') mod.hjson
+  jar xf $cur mod.hjson
   $ver = (Select-String -Path (Join-Path $vtmp 'mod.hjson') -Pattern '^version:').Line.Trim()
   Pop-Location
   Remove-Item $vtmp -Recurse -Force -ErrorAction SilentlyContinue
-  Write-Host "已同步 $dir\Silicon.jar ($ver, $((Get-Item (Join-Path $dir 'Silicon.jar')).Length) bytes)" -ForegroundColor Green
+  Write-Host "已同步 $dir\Silicon.jar ($ver, $((Get-Item $cur).Length) bytes)" -ForegroundColor Green
 }
 Pop-Location

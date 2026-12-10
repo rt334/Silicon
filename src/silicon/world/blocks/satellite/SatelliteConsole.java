@@ -685,6 +685,9 @@ public class SatelliteConsole extends Block {
             // 由控制台代存——所有控制台写同一份全局快照，读侧按 unitId 去重并集，任一存活控制台即可恢复。
             // 相位在保存时推进到当前时刻（扫描进度 u，GEO 为定点方位角）：读档后 Time.time 归零，轨迹位置以存档进度续接，卫星不跳位
             // v3:每条追加 type（信号卫星/离子炮）——类型与轨道正交，光靠 orbit 推不出来
+            // v4:每条追加 LOIC 三态（弹药/自动/对星）——此前只活在内存表里，读档弹夹瞬间回满、开关静默重置
+            // 写前先把内存状态同步回名册，否则存进去的是名册里的旧值
+            SatelliteManager.syncLoicIntoRecords();
             arc.struct.Seq<SatelliteManager.SatelliteRecord> list = SatelliteManager.satellites(team);
             // 条目数上限：与读侧的 ROSTER_MAX 必须是同一个常量（读侧还额外保证消费全部条目，见 read()）。
             int n = Math.min(list.size, ROSTER_MAX);
@@ -697,6 +700,10 @@ public class SatelliteConsole extends Block {
                 write.str(r.code == null ? "" : r.code);
                 write.i(r.type);
                 write.i(Float.floatToIntBits(SatelliteManager.phaseForSave(r)));
+                // v4：LOIC 三态。顺序必须与 read 严格一致
+                write.i(Float.floatToIntBits(r.loicAmmo));
+                write.b((byte) (r.loicAutoFire ? 1 : 0));
+                write.b((byte) (r.loicAttackSats ? 1 : 0));
             }
         }
 
@@ -726,16 +733,26 @@ public class SatelliteConsole extends Block {
                     // 顺序必须与 write 严格一致：unitId → channel → orbit → code → **type** → phase
                     int type = (revision >= 3) ? read.i() : TYPE_SIGNAL;
                     float phase = Float.intBitsToFloat(read.i());
+                    // v4 起在该位置追加 LOIC 三态；旧档没有，用默认值（满弹夹、两个开关都开）。
+                    // 超限条目同样必须消费这些字节，见上面的 chunk 对齐说明。
+                    float loicAmmo = 5f;
+                    boolean loicAuto = true, loicAtk = true;
+                    if (revision >= 4) {
+                        loicAmmo = Float.intBitsToFloat(read.i());
+                        loicAuto = read.b() != 0;
+                        loicAtk = read.b() != 0;
+                    }
                     if (restored >= ROSTER_MAX) continue;
                     restored++;
-                    SatelliteManager.restoreRecord(team, unitId, channel, orbit, code, phase, type);
+                    SatelliteManager.restoreRecord(team, unitId, channel, orbit, code, phase, type,
+                            loicAmmo, loicAuto, loicAtk);
                 }
             }
         }
 
         @Override
         public byte version() {
-            return 3;
+            return 4;
         }
     }
 }

@@ -17,7 +17,7 @@ import mindustry.gen.Posc;
 import mindustry.gen.Unit;
 import mindustry.graphics.Layer;
 import mindustry.world.blocks.defense.turrets.Turret;
-import silicon.util.OrbitSatelliteController;
+import silicon.content.SatelliteUnits;
 import silicon.util.SatelliteIntel;
 import silicon.util.SatelliteManager;
 import silicon.util.SignalBindUI;
@@ -48,8 +48,20 @@ import silicon.world.blocks.signal.SignalChannel;
 public class AsatInterceptor extends Turret {
     /** 每发伤害。200 × 2 发 = 400，正好两发击落一颗 */
     public float damagePerShot = 200f;
-    /** 每发消耗的电力（从电网电池扣） */
+    /** 每发消耗的电力（从电网电池扣；无电池的纯发电网从内部蓄能扣） */
     public float powerPerShot = 10000f;
+    /**
+     * 内部蓄能充入速率（电力/秒，受 {@code power.status} 缩放）。
+     * <p>
+     * 只对**纯发电网（没有电池）**有意义：那种电网 {@code getBatteryStored()} 恒为 0，
+     * 没有存量可扣，旧实现直接按供电状态放行（{@code return hasPower()}），
+     * 于是给塔接一块太阳能板就能无限开火，每发 10000 电力的核心平衡成本被完全绕过。
+     * <p>
+     * 现在改成：电池存量不够一发时，从本塔的内部蓄能缓冲补差额，缓冲按本速率积累。
+     * 取 600 电力/秒（与本塔 {@code consumePower(600/60)} 的额定功率一致）：
+     * 纯发电网最快 10000/600 ≈ 16.7 秒一发，明显慢于有电池的电网，但仍可用。
+     */
+    public float chargeRate = 600f;
     /** 可用度满值时的锁定时间（tick），0.5 秒 */
     public float lockTimeMin = 30f;
     /** 可用度趋近 0 时的锁定时间（tick），2 秒 */
@@ -136,9 +148,10 @@ public class AsatInterceptor extends Turret {
 
         /** 当前目标的轨道锁定系数（无目标/非卫星时按 1 处理） */
         public float orbitLockFactor() {
-            if (target instanceof Unit u && u.controller() instanceof OrbitSatelliteController c
-                    && c.orbit >= 0 && c.orbit < ORBIT_LOCK_FACTOR.length) {
-                return ORBIT_LOCK_FACTOR[c.orbit];
+            if (target instanceof Unit u) {
+                // 按机型取轨道：接管中的卫星 controller 是 Player，拿不到控制器上的 orbit
+                int orbit = SatelliteUnits.orbitOf(u);
+                if (orbit >= 0 && orbit < ORBIT_LOCK_FACTOR.length) return ORBIT_LOCK_FACTOR[orbit];
             }
             return 1f;
         }
@@ -281,23 +294,45 @@ public class AsatInterceptor extends Turret {
             super.updateShooting();
         }
 
+        /**
+         * 内部蓄能缓冲（0..powerPerShot）。**不参与存档**：读档后从 0 重新积累，
+         * 代价只是纯发电网下多等一个充能周期（有电池的电网走电池，完全不受影响）。
+         */
+        public float charge = 0f;
+
+        /**
+         * 每帧充能。放在 {@code super.updateTile()} 之前，保证本帧的 {@link #canAffordShot()}
+         * 看到的是已充入的电量。
+         * <p>
+         * 注意不能塞进 {@code updateShooting()}：那条路径只在**有目标时**才被基类调用，
+         * 无目标待机时塔就永远不充电，等于纯发电网永远打不出第一发。
+         */
+        @Override
+        public void updateTile() {
+            if (power != null && power.graph != null && charge < powerPerShot) {
+                charge = Math.min(powerPerShot, charge + power.status * chargeRate / 60f * delta());
+            }
+            super.updateTile();
+        }
+
         /** 电网里可扣的电池存量（面板显示与判定共用） */
         public float storedPower() {
-            return power == null || power.graph == null ? 0f : power.graph.getBatteryStored();
+            float bat = power == null || power.graph == null ? 0f : power.graph.getBatteryStored();
+            return bat + charge;
         }
 
         /**
          * 电量是否够打下一发。
          * <p>
-         * 两道判据：电网里**有电池**时按存量精确判断；**纯发电网（没有电池）**的
-         * {@code getBatteryStored()} 恒为 0，若坚持按存量判断就永远开不了火
-         * （表现为"电量不能正常检测"），因此这种情况退回按供电状态放行。
+         * 判据是「电池存量 + 内部蓄能 ≥ 每发需求」。
+         * <b>不再有"纯发电网直接放行"的分支</b>——那正是白嫖口子：旧实现
+         * {@code if (stored > 0f) return stored >= powerPerShot; return hasPower();}
+         * 让无电池电网只要有一点点电就无限开火，而且 {@code shoot()} 里的扣电也被
+         * {@code if (stored > 0f)} 一并跳过，等于每发的 10000 电力成本完全不存在。
          */
         public boolean canAffordShot() {
             if (power == null || power.graph == null) return false;
-            float stored = power.graph.getBatteryStored();
-            if (stored > 0f) return stored >= powerPerShot;
-            return hasPower();
+            return power.graph.getBatteryStored() + charge >= powerPerShot;
         }
 
         /**
@@ -313,9 +348,14 @@ public class AsatInterceptor extends Turret {
                 return;
             }
             if (power != null && power.graph != null) {
-                // 只扣电网里真实存在的存量：纯发电网没有存量可扣（canAffordShot 已按供电状态放行）
+                // 扣电顺序：先扣电网电池存量，差额从内部蓄能补。
+                // 旧实现是「stored > 0f 才扣」，无电池电网一分钱都不出——见 canAffordShot 的注释。
+                float need = powerPerShot;
                 float stored = power.graph.getBatteryStored();
-                if (stored > 0f) power.graph.useBatteries(Math.min(powerPerShot, stored));
+                float useBat = Math.min(stored, need);
+                if (useBat > 0f) power.graph.useBatteries(useBat);
+                need -= useBat;
+                if (need > 0f) charge = Math.max(0f, charge - need);
             }
             boolean wasAlive = u.isValid();
             float wx = u.x, wy = u.y;
@@ -404,10 +444,8 @@ public class AsatInterceptor extends Turret {
                 t.label(() -> {
                     int stored = (int) storedPower();
                     int need = (int) powerPerShot;
-                    // 纯发电网（无电池）时存量恒为 0，显示"0/10000"会误导成"永远缺电"，改为直供提示
-                    if (stored <= 0 && hasPower()) {
-                        return Core.bundle.format("block.silicon-asat-interceptor.ui.powerDirect", need);
-                    }
+                    // 不再有「纯发电网直供」分支：蓄能（charge）已计入 storedPower()，纯发电网会看到
+                    // 数字从 0 涨到 10000，是真实的充能进度而非「永远缺电」，无需特殊文案。
                     // 颜色写在 bundle 里（Label 没有 Prov<Color> 重载，不能在 .color() 里按状态切换）
                     return canAffordShot()
                             ? Core.bundle.format("block.silicon-asat-interceptor.ui.power", stored, need)

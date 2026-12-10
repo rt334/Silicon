@@ -9,6 +9,7 @@ import arc.graphics.g2d.Fill;
 import arc.graphics.g2d.Lines;
 import arc.graphics.g2d.TextureRegion;
 import arc.math.Mathf;
+import arc.struct.ObjectMap;
 import arc.util.Time;
 import mindustry.Vars;
 import mindustry.gen.Unit;
@@ -80,6 +81,30 @@ public class SatelliteUnits {
      * 但仍高于普通卫星的 400（普通卫星被 ASAT 拦截塔两发击落，靶标需要略耐打一点才看得出命中）。
      */
     public static final float TARGET_HEALTH = 1000f;
+
+    /**
+     * 机型 → 轨道。卫星的识别与轨道查询**只能用机型**，不能用 controller。
+     * <p>
+     * <b>为什么不看 controller</b>：玩家按 Ctrl 接管卫星时，引擎会把 controller 替换成
+     * {@code Player} 对象本身（PlayerComp.java:328 的 {@code unit.controller(this)}），
+     * 所有 {@code controller() instanceof OrbitSatelliteController} 的判据在接管期间一律为 false。
+     * 后果是接管中的卫星对定位器/反卫星塔/敌方 LOIC 全部隐身（而它自己的武器照常开火），
+     * 同时本队轨道计数少 1、信号覆盖中断——直接可被当作玩法漏洞利用。
+     * <p>
+     * 机型不受接管影响（{@code unit.type} 全程不变），所以判据改到机型层。
+     * 全部卫星机型都由 {@link #orbitSatellite(String, int)} 创建并在此登记。
+     */
+    private static final ObjectMap<UnitType, Integer> ORBIT_BY_TYPE = new ObjectMap<>();
+
+    /** 是否为卫星单位（含 LOIC 与靶标）。接管前后结果一致。 */
+    public static boolean isSatellite(Unit u){
+        return u != null && u.type != null && ORBIT_BY_TYPE.containsKey(u.type);
+    }
+
+    /** 卫星机型对应的轨道（SatelliteConsole.ORBIT_*）；非卫星返回 -1。 */
+    public static int orbitOf(Unit u){
+        return u == null || u.type == null ? -1 : ORBIT_BY_TYPE.get(u.type, -1);
+    }
 
     public static void load() {
         // 名字不带 mod 前缀：MappableContent 构造时会经 content.transformName 无条件加 "silicon-" 前缀
@@ -223,7 +248,7 @@ public class SatelliteUnits {
 
     static UnitType orbitSatellite(String name, int orbit) {
         // 匿名子类:实例初始化块集中赋值,再覆写 draw(双花括号写法会把方法吞进 init 块,编译不过)
-        return new UnitType(name) {
+        UnitType type = new UnitType(name) {
             {
                 flying = true;
                 health = 400f; // 只能被 scripted 伤害（ASAT 拦截塔）击落，血量即拦截成本
@@ -373,5 +398,8 @@ public class SatelliteUnits {
                 Draw.reset();
             }
         };
+        // 登记机型→轨道，供 isSatellite()/orbitOf() 使用（见 ORBIT_BY_TYPE 的注释：判据不能看 controller）
+        ORBIT_BY_TYPE.put(type, orbit);
+        return type;
     }
 }

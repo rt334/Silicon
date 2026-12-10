@@ -15,7 +15,7 @@ import mindustry.gen.Groups;
 import mindustry.gen.Unit;
 import mindustry.graphics.Layer;
 import mindustry.world.Block;
-import silicon.util.OrbitSatelliteController;
+import silicon.content.SatelliteUnits;
 import silicon.util.SatelliteIntel;
 import silicon.util.SignalBindUI;
 import silicon.util.SatelliteManager;
@@ -108,7 +108,7 @@ public class SatelliteLocator extends Block {
             detected.clear();
             float range = DETECT_RANGE_TILES * 8f;
             for (Unit u : Groups.unit) {
-                if (!(u.controller() instanceof OrbitSatelliteController)) continue;
+                if (!SatelliteUnits.isSatellite(u)) continue;
                 if (u.team == Team.derelict) continue;
                 if (u.team == team && !SatelliteManager.testSatelliteAvailable()) continue;
                 if (!u.within(x, y, range)) continue;

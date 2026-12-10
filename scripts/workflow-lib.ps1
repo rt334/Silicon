@@ -110,6 +110,19 @@ function Invoke-Push {
             return $true
         }
         Write-Host "[push] attempt $i failed: $(($safe | Select-Object -Last 1))"
+        # non-fast-forward 光重试永远不会成功，必须先同步远端。
+        # 高发场景：CI 发布后自己往 fork/main 推了一条「更新最新构建区块 [skip ci]」提交，
+        # 紧接着脚本回写 README 再推，本地必然落后一个提交——以前这里只是重试 4 次然后报错。
+        if (($safe -join "`n") -match 'non-fast-forward|fetch first|rejected') {
+            Write-Host '[push] non-fast-forward detected: pulling --rebase before retry'
+            git pull --rebase --autostash $Remote 2>&1 | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                # rebase 冲突时不要留下半完成状态，回滚后让调用方看到真实失败
+                git rebase --abort 2>&1 | Out-Null
+                Write-Host '[push] rebase failed, aborting rebase'
+                return $false
+            }
+        }
         Start-Sleep -Seconds 8
     }
     return $false

@@ -65,6 +65,21 @@ $token = ''
 
 if (-not $SkipRelease) {
     if (-not (Test-Path (Get-FullPath $Jar))) { throw "jar not found: $Jar (build first)" }
+    # 先把滚动 tag 移到当前提交，再发布。
+    # GitHub 的 release 不会移动已存在的 Git tag，而 release 页面自动生成的
+    # Source code (zip/tar.gz) 是绑定 tag 的——不移动就会出现「Silicon.jar 是最新构建、
+    # 源码包却停在几个月前某个提交」的错位。实际发生过：fork-latest tag 落后 180 个提交，
+    # 下载源码的人拿到的代码与 jar 完全对不上。
+    $fullSha = (git rev-parse HEAD).Trim()
+    if (-not $DryRun) {
+        git tag -f $Tag $fullSha 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "failed to move tag $Tag to $fullSha" }
+        git push -f $PushRemote "refs/tags/$Tag" 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "failed to push tag $Tag to $PushRemote" }
+        Write-Host "[fork-release] moved tag $Tag -> $fullSha"
+    } else {
+        Write-Host "[fork-release] dry run: would move tag $Tag -> $fullSha"
+    }
     $token = Get-Token -Explicit $Token
     if ($token -eq '') { throw 'no GitHub token for the release step' }
     $authHeader = "Authorization: Bearer $token"

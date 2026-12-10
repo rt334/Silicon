@@ -47,7 +47,7 @@
 | 中心伤害 | **2000** | `BulletType.damage` |
 | 溅射伤害 / 半径 | 2000 / **10 格**（80 px） | `splashDamage` / `splashDamageRadius`，边缘由引擎按距离衰减 |
 | 碰撞掩码 | `collidesGround = true`、`collidesAir = true`、`collidesTiles = true` | 对地打建筑；对空只打**低轨卫星**（见下） |
-| 索敌射程 | **40 格** | 必须显式设置——`BulletType.range` 未设时由 `speed × lifetime` 推算（会变成 135 格） |
+| 索敌射程 | **80 格** | 必须显式设置——`BulletType.range` 未设时由 `speed × lifetime` 推算（会变成 135 格） |
 | 子弹 | `speed = 12`、`lifetime = 90` | 从轨道砸下：够快，但保留可见的坠落过程 |
 | 命中/出膛特效 | `Fx.massiveExplosion` / `Fx.sparkShoot` | 落点必须"响" |
 | 射界 | `shootCone = 360°`、`rotate = false` | 不转向表现，目标可能在任意方向 |
@@ -139,7 +139,7 @@ LOIC 威胁地面  →  地面建定位器 + 拦截塔  →  拦截塔威胁卫�
 | `SatelliteUnits.ION_COOLDOWN_TICKS` | 60（= 1 秒） |
 | `SatelliteUnits.ION_MAGAZINE` | 5（弹夹） |
 | `SatelliteUnits.ION_RECHARGE_TICKS` | 1800（= 30 秒 / 发） |
-| `SatelliteUnits.ION_RANGE_TILES` | 40（索敌射程） |
+| `SatelliteUnits.ION_RANGE_TILES` | 80（索敌射程，与反卫星拦截塔一致） |
 | 机型 | `SatelliteUnits.ionLeo`（内容名 `silicon-satellite-loic`，LEO 专用） |
 | 状态类 | `silicon.util.LoicWeapon.State`（ammo / autoFire / attackSats） |
 
