@@ -76,7 +76,16 @@ tasks.register('jarAndroid') {
     doLast {
         if (!sdkRoot || !new File(sdkRoot).exists()) throw new GradleException("No valid Android SDK found. Ensure that ANDROID_HOME is set to your Android SDK directory.")
 
-        def platformRoot = new File("$sdkRoot/platforms/").listFiles().sort().reverse().find { f -> new File(f, "android.jar").exists() }
+        // 按**数字**版本选平台，不能按文件名字典序：
+        // 旧实现是 listFiles().sort().reverse()，字符串比较下 "android-9" > "android-34"
+        // （'9' > '3'），于是装了 android-34 也会选中最老的 android-9，dex 目标 API 直接退回去。
+        def platformRoot = (new File("$sdkRoot/platforms/").listFiles() ?: new File[0])
+                .findAll { f ->
+                    f.isDirectory() && f.name.startsWith('android-')
+                            && (f.name - 'android-') ==~ /\d+/ && new File(f, "android.jar").exists()
+                }
+                .sort { a, b -> ((b.name - 'android-') as Integer) <=> ((a.name - 'android-') as Integer) }
+                .find()
 
         if (!platformRoot) throw new GradleException("No android.jar found. Ensure that you have an Android platform installed.")
 
@@ -98,9 +107,19 @@ tasks.register('jarAndroid') {
         if (!r8File.exists()) {
             r8Dir.mkdirs()
             def tmp = new File(r8Dir, "r8-8.3.37.jar.part")
+            // 中断残留的 .part 会让人以为「已经下过」，所以每次重新下载前先清掉
+            if (tmp.exists()) tmp.delete()
             println "Downloading R8 8.3.37 (~16.6MB) for desugaring..."
             new URL("https://dl.google.com/dl/android/maven2/com/android/tools/r8/8.3.37/r8-8.3.37.jar").withInputStream { ins ->
                 tmp.withOutputStream { outs -> outs << ins }
+            }
+            // 下载完整性校验：r8 jar 是 zip（魔数 PK），且体积远大于 1MB。
+            // 没有校验时，代理/网络中断产生的 HTML 错误页或截断文件会被 rename 成正式文件名，
+            // 之后每次构建都用这个坏文件去起 D8，报错信息完全不指向真正原因。
+            if (tmp.length() < 1_000_000L || !isZip(tmp)) {
+                def bad = tmp.length()
+                tmp.delete()
+                throw new GradleException("R8 jar download looks corrupt (${bad} bytes, not a zip). Deleted; re-run the build.")
             }
             if (!tmp.renameTo(r8File)) throw new GradleException("Failed to move R8 jar into place: ${r8File.path}")
         }
@@ -174,6 +193,12 @@ jar{
     from(projectDir){
         include "mod.hjson"
         include "pinyin.txt"
+        // 说明两点，都是踩过的坑：
+        // ① 模组图标不需要单独 include——assets/icon.png 经下面的 from("assets/") 已落到 jar 根路径。
+        // ② 单位贴图一律放 assets/sprites/units/（Mindustry 的 atlas 就扫 assets/）。
+        //    根目录曾另有一份 sprites/units/ 副本，其中 5 张与 assets/ 下的完全重复、
+        //    只有 satellite-target.png 是独有——已把那 1 张移入 assets/ 并删掉重复副本。
+        //    两份并存时若再加 include "sprites/**"，Gradle 会因同路径文件重复直接构建失败。
     }
 
     from("assets/"){
@@ -195,4 +220,17 @@ tasks.register('deploy', Jar) {
             delete "build/libs/${projectName}Android.jar"
         }
     }
+}
+
+/**
+ * 判断文件是否为 zip（jar 也是 zip）：只读头两个字节是否为 "PK"。
+ * 用于 R8 下载完整性校验——没有校验时，代理返回的 HTML 错误页或中断产生的截断文件
+ * 会被 rename 成正式文件名，之后每次构建都拿这个坏文件去起 D8，
+ * 报错完全不指向真正原因（"file is not a zip file" 之类）。
+ */
+boolean isZip(File f) {
+    if (!f.exists() || f.length() < 4) return false
+    byte[] magic = new byte[2]
+    f.withInputStream { ins -> ins.read(magic) }
+    return magic[0] == (byte) 0x50 && magic[1] == (byte) 0x4B
 }

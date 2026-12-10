@@ -1,11 +1,6 @@
 package silicon.world.blocks.satellite;
 
 import arc.Core;
-import arc.graphics.Color;
-import arc.scene.ui.ButtonGroup;
-import arc.scene.ui.ScrollPane;
-import arc.scene.ui.TextButton;
-import arc.scene.ui.TextField;
 import arc.scene.ui.layout.Table;
 import arc.struct.Seq;
 import arc.util.io.Reads;
@@ -13,19 +8,23 @@ import arc.util.io.Writes;
 import mindustry.Vars;
 import mindustry.gen.Building;
 import mindustry.gen.Call;
-import mindustry.ui.Styles;
-import mindustry.ui.dialogs.BaseDialog;
+import mindustry.gen.Groups;
 import mindustry.world.Block;
+import silicon.content.SatelliteUnits;
+import silicon.ui.SatelliteConsoleDialog;
+import silicon.util.LoicWeapon;
 import silicon.util.SatelliteManager;
 import silicon.world.blocks.signal.SignalChannel;
 import silicon.world.blocks.signal.SignalSource;
 
 /**
- * 卫星控制台（3×3）：卫星的发射终端，仅提供发射操作。
- * 不存储燃料与电力——燃料（石油）与缓冲电力（10000）均由卫星发射中枢提供；
- * 卫星种类由卫星发射中枢选择。点击方块弹出界面选择轨道与信号后发射。
+ * 卫星控制台（3×3）：卫星任务控制中心终端。
+ * <p>
+ * 不存储燃料与电力——燃料（石油）与缓冲电力（10000）均由绑定的卫星发射中枢提供；
+ * 点击方块打开任务控制终端窗口（{@link SatelliteConsoleDialog}）：左侧实时轨道战术雷达，
+ * 右侧分「发射」「在轨管理」「敌情防空」三页签。
  * 轨道影响中枢燃油需求（LEO 1000 / MEO 2500 / GEO 5000 / SSO 8000）；
- * 信号卫星仅可发射到 LEO/MEO/GEO；SSO 供信号卫星以外的卫星类型使用（轨道划分不同卫星的功能）。
+ * 信号卫星仅可发射到 LEO/MEO/GEO，离子炮（LOIC）仅可发射到 LEO；SSO 供其他卫星类型使用。
  */
 public class SatelliteConsole extends Block {
     /** 卫星种类：信号卫星（与发射中枢保持一致） */
@@ -62,13 +61,43 @@ public class SatelliteConsole extends Block {
         return Core.bundle.get(ORBIT_KEYS[Math.max(0, Math.min(ORBIT_COUNT - 1, orbit))]);
     }
 
-    /** 卫星种类 × 轨道允许性：信号卫星限 LEO/MEO/GEO（SSO 不对信号卫星开放，供其他卫星类型使用） */
+    /** 轨道短名（LEO / MEO / GEO / SSO） */
+    public static String orbitKeyShort(int orbit) {
+        switch (orbit) {
+            case ORBIT_LEO: return "LEO";
+            case ORBIT_MEO: return "MEO";
+            case ORBIT_GEO: return "GEO";
+            default: return "SSO";
+        }
+    }
+
+    /** 卫星种类 × 轨道允许性：离子炮卫星限 LEO（"近地"就是它的约束）；信号卫星限 LEO/MEO/GEO（SSO 对信号卫星关闭） */
     public static boolean orbitAllowed(int type, int orbit) {
-        return !(type == TYPE_SIGNAL && orbit == ORBIT_SSO);
+        if (type == SatelliteLauncher.TYPE_ION) return orbit == ORBIT_LEO;
+        return orbit != ORBIT_SSO;
+    }
+
+    /**
+     * 由主机回执覆盖本地开关状态。放在方块类上（而不是内部类里）：客机收到 `sat-loic-result` 时
+     * 手边没有控制台实例，回执路径只需按 unitId 定位那份状态。
+     */
+    public static void applyLoicState(int unitId, int autoFire, int attackSats) {
+        LoicWeapon.State s = LoicWeapon.state(unitId);
+        s.autoFire = autoFire != 0;
+        s.attackSats = attackSats != 0;
     }
 
     /** 耗电（/秒，Mindustry 按 /60 tick 计）：100 电力/秒 */
     public static final float POWER_CONSUMPTION = 100f / 60f;
+
+    /** 模糊匹配：query 的字符按顺序出现在 code 中（子序列匹配，忽略大小写）；空 query 匹配一切 */
+    public static boolean fuzzyMatch(String code, String query) {
+        int qi = 0;
+        for (int i = 0; i < code.length() && qi < query.length(); i++) {
+            if (Character.toUpperCase(code.charAt(i)) == Character.toUpperCase(query.charAt(qi))) qi++;
+        }
+        return qi == query.length();
+    }
 
     public SatelliteConsole(String name) {
         super(name);
@@ -99,23 +128,17 @@ public class SatelliteConsole extends Block {
         public String selectedSignal = null;
         /** 发射轨道（默认 LEO） */
         public int selectedOrbit = ORBIT_LEO;
-        /** 上次渲染的信号源列表签名（窗口实时刷新用） */
-        private String lastSrcSignature = "";
-        /** 窗口绑定状态缓存刷新节流（tick） */
-        /** 打开界面期间绑定信息（中枢/控制台 1:1 配对）的刷新间隔：一行 30 tick ≈ 0.5s。
-     *  原先 8 tick 会在每次刷新都跑一遍「遍历全部建筑 × 逐建筑跑信源/中继扫描」，大图下开销明显；
-     *  绑定关系来自玩家操作，0.5s 的滞后完全看不出来。 */
-    private static final int UI_REFRESH = 30;
-        private int uiTick = 0;
+        /** 上次打开时停留的页签（发射 / 在轨管理 / 敌情防空），仅本地会话记住 */
+        public int activeTab = SatelliteConsoleDialog.TAB_LAUNCH;
         /** 绑定状态缓存：信号范围内唯一中枢（多台/未绑定时为 null） */
         private SatelliteLauncher.SatelliteLauncherBuild boundHub = null;
         private int hubCount = 0;
         private int consoleCount = 0;
         private boolean consoleInRange = false;
-        /** SSO 轨道按钮（动态灰化用） */
-        private TextButton ssoBtn = null;
         /** 上次收到 sat-launch 请求的时间（tick；速率限制用，不落存档） */
         public float lastLaunchRequest = Float.NEGATIVE_INFINITY;
+        /** 上次收到 sat-retire 请求的时间（tick；与发射同一套限流，挡客机重放） */
+        public float lastRetireRequest = Float.NEGATIVE_INFINITY;
 
         /**
          * 绑定信号自动失效：绑定的编码在本队已无任何存活信号源（源被拆掉/被打掉）时自动清除绑定，
@@ -133,49 +156,44 @@ public class SatelliteConsole extends Block {
             }
         }
 
-        /** 刷新绑定状态缓存（节流调用） */
-        void refreshBinding() {
+        /** 当前绑定的唯一发射中枢（多台/未绑定返回 null） */
+        public SatelliteLauncher.SatelliteLauncherBuild boundHub() {
+            return boundHub;
+        }
+
+        /** 刷新绑定状态缓存（由打开中的终端节流调用） */
+        public void refreshBinding() {
             consoleInRange = selectedSignal != null && !selectedSignal.isEmpty()
                     && SignalChannel.inSignalRange(team, selectedSignal, x, y);
             Seq<SatelliteLauncher.SatelliteLauncherBuild> hubs = SatelliteManager.hubsInSignal(team, selectedSignal);
             hubCount = hubs.size;
             boundHub = hubCount == 1 ? hubs.first() : null;
             consoleCount = SatelliteManager.consolesInSignal(team, selectedSignal);
-            if (ssoBtn != null) ssoBtn.setDisabled(ssoBlocked());
         }
 
         /** 绑定状态错误键（null=绑定正常可发射） */
-        String bindingKey() {
+        public String bindingKey() {
             if (!consoleInRange || hubCount == 0) return "block.silicon-satellite-console.nohub";
             if (hubCount > 1) return "block.silicon-satellite-console.multihub";
             if (consoleCount > 1) return "block.silicon-satellite-console.multiconsole";
             return null;
         }
 
-        /** SSO 是否灰化：绑定的中枢选择了信号卫星（信号卫星不能发 SSO，选中即灰化，与生产进度无关） */
-        boolean ssoBlocked() {
-            return boundHub != null && boundHub.selectedType == TYPE_SIGNAL;
-        }
-
         /** 发射卫星：本队可点发射。权威端（主机/单机）直接执行；纯客机发请求由主机执行并广播/反馈结果 */
         public void launch() {
-            // 关闭（enabled=false，逻辑门/开关控制）：不能发射
             if (!enabled) {
                 Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }
-            // 纯客机（联网但非主机）：发射请求交给主机（sat-launch），主机校验后执行并广播状态、反馈失败原因
             if (Vars.net.active() && !SatelliteManager.isAuthority()) {
                 Call.serverPacketReliable("sat-launch", tileX() + "," + tileY() + "|"
                         + (selectedSignal == null ? "" : selectedSignal) + "|" + selectedOrbit);
                 return;
             }
-            // 权威端：本地执行（建筑逻辑与卫星状态均在主机/单机计算）
             doLaunch(selectedSignal, selectedOrbit);
         }
 
-        /** 权威端发射执行 + 结果提示（仅控制台本地直发路径；主机的 sat-launch 包处理器走
-         *  SatelliteManager.launch 并自行回发 sat-result，不经过这里） */
+        /** 权威端发射执行 + 结果提示 */
         public void doLaunch(String signalName, int orbit) {
             int result = SatelliteManager.launch(team, signalName, orbit, x, y);
             String key;
@@ -188,7 +206,6 @@ public class SatelliteConsole extends Block {
                 case SatelliteManager.LAUNCH_NO_HUB: key = "block.silicon-satellite-console.nohub"; break;
                 case SatelliteManager.LAUNCH_MULTI_HUB: key = "block.silicon-satellite-console.multihub"; break;
                 case SatelliteManager.LAUNCH_MULTI_CONSOLE: key = "block.silicon-satellite-console.multiconsole"; break;
-                case SatelliteManager.LAUNCH_TEST_SANDBOX: key = "block.silicon-satellite-console.sandboxOnly"; break;
                 default: key = "block.silicon-satellite-console.fail"; break;
             }
             if (result == SatelliteManager.LAUNCH_OK) {
@@ -198,211 +215,182 @@ public class SatelliteConsole extends Block {
             }
         }
 
-        /** 选中时的小面板：仅一个"打开界面"按钮，点击后打开可拖动窗口 */
-        @Override
-        public void buildConfiguration(Table table) {
-            table.clearChildren();
-            table.top();
-            table.button(Core.bundle.get("block.silicon-satellite-console.open"), Styles.defaultt, () -> {
-                // 隐藏原版小面板（此时 showConfig 已完成，hide 动画正常生效），再打开可拖动窗口
-                if (Vars.control != null && Vars.control.input != null) {
-                    Vars.control.input.config.hideConfig();
+        /**
+         * 切换单颗离子炮卫星的武器开关。权威端直接改；纯客机把期望的新状态打包发给主机，
+         * 并本地乐观更新（主机回执 {@code sat-loic-result} 会再覆盖一次）。
+         */
+        public void toggleLoic(int unitId, boolean autoFire) {
+            if (!enabled) {
+                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
+                return;
+            }
+            LoicWeapon.State s = LoicWeapon.state(unitId);
+            boolean nextAuto = autoFire ? !s.autoFire : s.autoFire;
+            boolean nextSats = autoFire ? s.attackSats : !s.attackSats;
+            if (Vars.net.active() && !SatelliteManager.isAuthority()) {
+                Call.serverPacketReliable("sat-loic", tileX() + "," + tileY() + "|" + unitId
+                        + "|" + (nextAuto ? 1 : 0) + "|" + (nextSats ? 1 : 0));
+                s.autoFire = nextAuto;
+                s.attackSats = nextSats;
+                return;
+            }
+            s.autoFire = nextAuto;
+            s.attackSats = nextSats;
+            SatelliteManager.broadcastState(team);
+        }
+
+        /**
+         * 全域 LOIC 一键火控：批量设置本队全部在轨离子炮的自动开火 / 对星开关。
+         *
+         * @param autoFire   null = 保持不变
+         * @param attackSats null = 保持不变
+         */
+        public void setAllLoic(Boolean autoFire, Boolean attackSats) {
+            if (!enabled) {
+                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
+                return;
+            }
+            if (Vars.net.active() && !SatelliteManager.isAuthority()) {
+                int a = autoFire == null ? -1 : (autoFire ? 1 : 0);
+                int s = attackSats == null ? -1 : (attackSats ? 1 : 0);
+                Call.serverPacketReliable("sat-loic-all", tileX() + "," + tileY() + "|" + a + "|" + s);
+                // 乐观更新本地镜像，待主机广播 sat-state 对齐
+                for (SatelliteManager.SatelliteRecord r : SatelliteManager.satellites(team)) {
+                    if (r.type != SatelliteLauncher.TYPE_ION) continue;
+                    LoicWeapon.State st = LoicWeapon.state(r.unitId);
+                    if (autoFire != null) st.autoFire = autoFire;
+                    if (attackSats != null) st.attackSats = attackSats;
                 }
-                openDialog();
-            }).size(160f, 48f).pad(4f);
-        }
-
-        /** 打开可拖动窗口 */
-        void openDialog() {
-            BaseDialog dialog = new BaseDialog(Core.bundle.get("block.silicon-satellite-console.title"));
-            // 可拖动式窗口（原版对话框默认可拖标题栏移动）；不铺满全屏
-            dialog.setFillParent(false);
-            dialog.setMovable(true);
-            // 尺寸按屏幕比例动态计算（大屏封顶 660×580，小屏按比例缩小；内容增加轨道区后调高上限）
-            float w = Math.min(660f, Core.graphics.getWidth() * 0.6f);
-            float h = Math.min(580f, Core.graphics.getHeight() * 0.82f);
-            dialog.cont.pane(content -> rebuildFull(content, dialog)).width(w).height(h).pad(10f);
-            dialog.buttons.button(Core.bundle.get("block.silicon-satellite-console.close"), Styles.defaultt, dialog::hide)
-                    .size(120f, 40f).padTop(6f);
-            dialog.show();
-        }
-
-        /** 卫星种类短名（信号卫星 / 测试卫星，bundle） */
-        String typeShortName(int type) {
-            return type == TYPE_SIGNAL
-                    ? Core.bundle.get("block.silicon-satellite-console.type.short.signal")
-                    : Core.bundle.get("block.silicon-satellite-console.type.short.test");
-        }
-
-        /** 名称行：绑定的中枢所准备发射/制造中的卫星（动态；未绑定或异常时显示 —） */
-        void addSatelliteNameRow(Table table) {
-            table.label(() -> {
-                String r = Core.bundle.get("block.silicon-satellite-console.name.none");
-                String m = Core.bundle.get("block.silicon-satellite-console.name.none");
-                if (boundHub != null) {
-                    if (boundHub.produced) r = typeShortName(boundHub.selectedType);
-                    if (!boundHub.produced && boundHub.progress > 0f) m = typeShortName(boundHub.selectedType);
-                }
-                return Core.bundle.format("block.silicon-satellite-console.name.line", r, m);
-            }).color(Color.lightGray).pad(2f);
-        }
-
-        /** 轨道选择按钮行（4 单选）；绑定的中枢选择信号卫星时 SSO 即灰化（信号卫星不能发 SSO） */
-        void rebuildOrbitRow(Table table) {
-            table.row();
-            table.label(() -> Core.bundle.format("block.silicon-satellite-console.orbit.current", orbitName(selectedOrbit)))
-                    .color(arc.graphics.Color.lightGray).padTop(6f);
-            table.row();
-            table.label(() -> Core.bundle.get("block.silicon-satellite-console.orbit.title")).color(Color.lightGray).pad(2f);
-            table.row();
-            Table row = new Table();
-            ButtonGroup<TextButton> group = new ButtonGroup<>();
-            group.setMinCheckCount(0); // 允许全不选（默认 1 会在 add() 时强制勾选第一个按钮，且无法取消）
-            ssoBtn = null;
-            for (int o = ORBIT_LEO; o < ORBIT_COUNT; o++) {
-                final int orbit = o;
-                TextButton btn = new TextButton(orbitKeyShort(orbit), Styles.flatTogglet);
-                btn.setChecked(selectedOrbit == orbit);
-                btn.clicked(() -> {
-                    selectedOrbit = orbit;
-                    configure(orbit);
-                });
-                group.add(btn);
-                if (orbit == ORBIT_SSO) ssoBtn = btn;
-                row.add(btn).size(110f, 40f).pad(2f);
+                return;
             }
-            table.add(row).pad(2f);
+            SatelliteManager.setAllLoic(team, autoFire, attackSats);
         }
 
-        /** 轨道按钮短标签（LEO 等） */
-        static String orbitKeyShort(int orbit) {
-            switch (orbit) {
-                case ORBIT_LEO: return "LEO";
-                case ORBIT_MEO: return "MEO";
-                case ORBIT_GEO: return "GEO";
-                default: return "SSO";
+        /** 在轨重绑信号编码：将失联或需改频的在轨卫星切到另一条存活信号编码（空串=解绑） */
+        public void rebindSatellite(int unitId, String newCode) {
+            if (!enabled) {
+                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
+                return;
+            }
+            String clean = newCode == null ? "" : newCode.trim();
+            if (Vars.net.active() && !SatelliteManager.isAuthority()) {
+                Call.serverPacketReliable("sat-rebind", tileX() + "," + tileY() + "|" + unitId + "|" + clean);
+                return;
+            }
+            boolean ok = SatelliteManager.rebindSignal(team, unitId, clean);
+            if (ok) {
+                Vars.ui.showInfoToast(Core.bundle.get(clean.isEmpty()
+                        ? "block.silicon-satellite-console.ui.rebind.unbound"
+                        : "block.silicon-satellite-console.ui.rebind.ok"), 2.5f);
+            } else {
+                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.ui.rebind.fail"), 3f);
             }
         }
 
-        /** 窗口内容：卫星名称 + 状态 + 当前信号 + 信号选择 + 轨道选择 + 绑定状态 + 发射 */
-        void rebuildFull(Table table, BaseDialog dialog) {
-            table.clearChildren();
-            table.top();
-            // 卫星名称行（绑定的中枢准备发射/制造中）——动态
-            addSatelliteNameRow(table);
-            table.row();
-            // 状态（动态刷新）
-            table.label(() -> Core.bundle.format("block.silicon-satellite-console.status.ready",
-                    SatelliteManager.readyCount(team))).color(Color.lightGray).pad(2f);
-            table.row();
-            table.label(() -> Core.bundle.format("block.silicon-satellite-console.status.orbit",
-                    SatelliteManager.launchedCount(team))).color(Color.lightGray).pad(2f);
-            table.row();
-            // 当前卫星所属信号（与中继器"当前编号"风格一致）
-            table.label(() -> Core.bundle.format("block.silicon-satellite-console.signal.current",
-                    selectedSignal == null || selectedSignal.isEmpty()
-                            ? Core.bundle.get("block.silicon-satellite-console.nobind") : selectedSignal))
-                    .pad(2f);
-            table.row();
-            // 信号选择区（参考信号中继器：搜索框模糊过滤 + 滚轮按钮网格 + 清除）
-            Table srcTable = new Table();
-            TextField search = table.field("", text -> rebuildSourceButtons(srcTable, text.trim()))
-                    .width(280f).padTop(2f).get();
-            search.setMessageText(Core.bundle.get("block.silicon-satellite-console.signal.search"));
-            search.setMaxLength(4);
-            table.row();
-            ScrollPane pane = new ScrollPane(srcTable, Styles.noBarPane);
-            pane.setScrollingDisabled(true, false); // 禁水平滚动，垂直滚轮翻页
-            table.add(pane).height(130f).growX().padTop(2f);
-            table.row();
-            // 清除按钮
-            table.button(Core.bundle.get("block.silicon-satellite-console.signal.clear"), Styles.defaultt, () -> {
-                selectedSignal = null;
-                configure("");
-                rebuildSourceButtons(srcTable, search.getText().trim());
-            }).size(88f, 40f).padTop(2f);
-            // 轨道区
-            rebuildOrbitRow(table);
-            table.row();
-            // 绑定状态行（未绑定/存在多个…时红字提示；正常显示已绑定）
-            table.label(() -> {
-                String k = bindingKey();
-                String t = k == null ? Core.bundle.get("block.silicon-satellite-console.bound")
-                        : Core.bundle.get(k);
-                return k == null ? t : "[scarlet]" + t + "[]";
-            }).pad(2f);
-            table.row();
-            // 发射按钮（状态/名称为动态 label，发射后自动刷新，无需重建窗口）
-            table.button(Core.bundle.get("block.silicon-satellite-console.launch"), Styles.defaultt, this::launch)
-                    .size(280f, 56f).padTop(8f);
-            // 实时刷新：绑定状态缓存（节流）+ 信号源列表变化时重建按钮区（保持搜索过滤）
-            lastSrcSignature = "";
-            uiTick = 0;
-            pane.update(() -> {
-                if (++uiTick >= UI_REFRESH) {
-                    uiTick = 0;
-                    refreshBinding();
-                }
-                String sig = sourceSignature();
-                if (!sig.equals(lastSrcSignature)) {
-                    lastSrcSignature = sig;
-                    rebuildSourceButtons(srcTable, search.getText().trim());
-                }
-            });
-            refreshBinding();
-            // 初始填充全部信号源
-            rebuildSourceButtons(srcTable, "");
+        /** 定位：把相机移到该卫星当前位置 */
+        public void focusOn(SatelliteManager.SatelliteRecord r) {
+            mindustry.gen.Unit u = Groups.unit.getByID(r.unitId);
+            if (u == null) {
+                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.roster.missing"), 3f);
+                return;
+            }
+            if (Vars.control == null || Vars.control.input == null) return;
+            Vars.control.input.panCamera(new arc.math.geom.Vec2(u.x, u.y));
         }
 
-        /** 模糊匹配：query 的字符按顺序出现在 code 中（子序列匹配，忽略大小写）；空 query 匹配一切（与中继器一致） */
-        static boolean fuzzyMatch(String code, String query) {
-            int qi = 0;
-            for (int i = 0; i < code.length() && qi < query.length(); i++) {
-                if (Character.toUpperCase(code.charAt(i)) == Character.toUpperCase(query.charAt(qi))) qi++;
-            }
-            return qi == query.length();
+        /** 退役：二次确认后主动击落本队一颗在轨卫星 */
+        public void confirmRetire(SatelliteManager.SatelliteRecord r) {
+            String name = typeShortName(r) + " · " + orbitKeyShort(r.orbit);
+            String code = (r.code == null || r.code.isEmpty())
+                    ? Core.bundle.get("block.silicon-satellite-console.nobind") : r.code;
+            Vars.ui.showConfirm(
+                    Core.bundle.get("block.silicon-satellite-console.roster.retire.title"),
+                    Core.bundle.format("block.silicon-satellite-console.roster.retire.msg", name, code),
+                    () -> retire(r.unitId));
         }
 
-        /** 重建源按钮区（按搜索模糊过滤；无匹配显示提示） */
-        void rebuildSourceButtons(Table srcTable, String filter) {
-            srcTable.clearChildren();
-            srcTable.center();
-            Seq<SignalSource.SignalSourceBuild> srcs = SignalSource.allSources(team);
-            boolean any = false;
-            ButtonGroup<TextButton> group = new ButtonGroup<>();
-            group.setMinCheckCount(0); // 允许未选择信号（默认 1 会在 add() 时强制勾选第一个按钮，清除后依然残留）
-            int perRow = 5, count = 0;
-            for (SignalSource.SignalSourceBuild sb : srcs) {
-                String code = sb.signal == null ? "----" : sb.signal.name;
-                if (!filter.isEmpty() && !fuzzyMatch(code, filter)) continue;
-                any = true;
-                TextButton btn = new TextButton(code, Styles.flatTogglet);
-                btn.setChecked(code.equals(selectedSignal));
-                // configure 走网络同步（服务器权威下发，各端一致）；乐观先设本地并刷新按钮选中态
-                btn.clicked(() -> {
-                    selectedSignal = code;
-                    configure(code);
-                    rebuildSourceButtons(srcTable, filter);
-                });
-                group.add(btn);
-                srcTable.add(btn).size(88f, 40f).pad(1f);
-                if (++count % perRow == 0) srcTable.row();
+        /** 执行退役：权威端直接 kill；客机发 sat-retire 交主机校验并执行 */
+        public void retire(int unitId) {
+            if (!enabled) {
+                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
+                return;
             }
-            if (!any) {
-                srcTable.add(Core.bundle.get("block.silicon-satellite-console.signal.none"))
-                        .color(Color.lightGray).pad(2f);
+            if (Vars.net.active() && !SatelliteManager.isAuthority()) {
+                Call.serverPacketReliable("sat-retire", tileX() + "," + tileY() + "|" + unitId);
+                return;
+            }
+            mindustry.gen.Unit u = Groups.unit.getByID(unitId);
+            if (u == null || u.team != team) return;
+            u.kill();
+        }
+
+        /** 在轨管理显示名：优先按实体机型识别靶标/SSO，旧存档类型再回退到 type 字段 */
+        public String typeShortName(SatelliteManager.SatelliteRecord r) {
+            mindustry.gen.Unit u = Groups.unit.getByID(r.unitId);
+            if (u != null && u.type == SatelliteUnits.targetSatellite) {
+                return Core.bundle.get("block.silicon-satellite-console.type.short.target");
+            }
+            if (u != null && u.type == SatelliteUnits.testSso) {
+                return Core.bundle.get("block.silicon-satellite-console.type.short.sso");
+            }
+            return typeShortName(r.type);
+        }
+
+        /** 发射页与中枢选择器使用的可生产类型短名 */
+        public String typeShortName(int type) {
+            switch (type) {
+                case SatelliteLauncher.TYPE_ION:
+                    return Core.bundle.get("block.silicon-satellite-console.type.short.ion");
+                default:
+                    return Core.bundle.get("block.silicon-satellite-console.type.short.signal");
             }
         }
 
-        /** 信号源列表签名（数量 + 编号集合），用于检测列表变化 */
-        String sourceSignature() {
+        /** 类型按钮真正控制的那一格：中枢当前的选择（未绑定时回退信号卫星） */
+        public int currentSelectedType() {
+            return boundHub == null ? TYPE_SIGNAL : boundHub.selectedType;
+        }
+
+        /**
+         * 当前绑定中枢将要发射的卫星种类：已就绪或制造中取 {@code lockedType}，否则取 {@code selectedType}
+         * （与 {@link SatelliteManager#launch} 实际校验的种类一致）。
+         */
+        public int boundType() {
+            if (boundHub == null) return TYPE_SIGNAL;
+            return (boundHub.produced || boundHub.progress > 0f) ? boundHub.lockedType : boundHub.selectedType;
+        }
+
+        /** 信号源列表签名（数量 + 编号 + 信道集合），用于检测列表变化 */
+        public String sourceSignature() {
             StringBuilder sb = new StringBuilder();
             Seq<SignalSource.SignalSourceBuild> srcs = SignalSource.allSources(team);
             sb.append(srcs.size).append(':');
             for (SignalSource.SignalSourceBuild s : srcs) {
-                sb.append(s.signal == null ? "----" : s.signal.name).append(',');
+                sb.append(s.signal == null ? "----" : s.signal.name).append('#').append(s.channel).append(',');
             }
             return sb.toString();
+        }
+
+        /** 点击方块直接打开任务控制终端窗口 */
+        @Override
+        public void buildConfiguration(Table table) {
+            table.clearChildren();
+            table.top();
+            if (Vars.control != null && Vars.control.input != null) {
+                Vars.control.input.config.hideConfig();
+            }
+            openDialog();
+        }
+
+        /** 打开卫星任务控制终端窗口 */
+        void openDialog() {
+            new SatelliteConsoleDialog(this).show();
+        }
+
+        /** 供蓝图/复制粘贴带走绑定的信号编码（轨道属于发射时的一次性选择，不进配置） */
+        @Override
+        public Object config() {
+            return selectedSignal == null || selectedSignal.isEmpty() ? null : selectedSignal;
         }
 
         @Override
@@ -413,6 +401,10 @@ public class SatelliteConsole extends Block {
             // v2:追加本队卫星名册快照。卫星实体的编码/信道/相位无处随单位持久化（无自定义实体组件），
             // 由控制台代存——所有控制台写同一份全局快照，读侧按 unitId 去重并集，任一存活控制台即可恢复。
             // 相位在保存时推进到当前时刻（扫描进度 u，GEO 为定点方位角）：读档后 Time.time 归零，轨迹位置以存档进度续接，卫星不跳位
+            // v3:每条追加 type（信号卫星/离子炮）——类型与轨道正交，光靠 orbit 推不出来
+            // v4:每条追加 LOIC 三态（弹药/自动/对星）——此前只活在内存表里，读档弹夹瞬间回满、开关静默重置
+            // 写前先把内存状态同步回名册，否则存进去的是名册里的旧值
+            SatelliteManager.syncLoicIntoRecords();
             arc.struct.Seq<SatelliteManager.SatelliteRecord> list = SatelliteManager.satellites(team);
             // 条目数上限：与读侧的 ROSTER_MAX 必须是同一个常量（读侧还额外保证消费全部条目，见 read()）。
             int n = Math.min(list.size, ROSTER_MAX);
@@ -423,7 +415,12 @@ public class SatelliteConsole extends Block {
                 write.i(r.channel);
                 write.i(r.orbit);
                 write.str(r.code == null ? "" : r.code);
+                write.i(r.type);
                 write.i(Float.floatToIntBits(SatelliteManager.phaseForSave(r)));
+                // v4：LOIC 三态。顺序必须与 read 严格一致
+                write.i(Float.floatToIntBits(r.loicAmmo));
+                write.b((byte) (r.loicAutoFire ? 1 : 0));
+                write.b((byte) (r.loicAttackSats ? 1 : 0));
             }
         }
 
@@ -449,17 +446,30 @@ public class SatelliteConsole extends Block {
                     int channel = read.i();
                     int orbit = read.i();
                     String code = read.str();
+                    // v3 起在该位置追加 type；旧档（revision < 3）没有这个字段，按信号卫星处理。
+                    // 顺序必须与 write 严格一致：unitId → channel → orbit → code → **type** → phase
+                    int type = (revision >= 3) ? read.i() : TYPE_SIGNAL;
                     float phase = Float.intBitsToFloat(read.i());
+                    // v4 起在该位置追加 LOIC 三态；旧档没有，用默认值（满弹夹、两个开关都开）。
+                    // 超限条目同样必须消费这些字节，见上面的 chunk 对齐说明。
+                    float loicAmmo = 5f;
+                    boolean loicAuto = true, loicAtk = true;
+                    if (revision >= 4) {
+                        loicAmmo = Float.intBitsToFloat(read.i());
+                        loicAuto = read.b() != 0;
+                        loicAtk = read.b() != 0;
+                    }
                     if (restored >= ROSTER_MAX) continue;
                     restored++;
-                    SatelliteManager.restoreRecord(team, unitId, channel, orbit, code, phase);
+                    SatelliteManager.restoreRecord(team, unitId, channel, orbit, code, phase, type,
+                            loicAmmo, loicAuto, loicAtk);
                 }
             }
         }
 
         @Override
         public byte version() {
-            return 2;
+            return 4;
         }
     }
 }

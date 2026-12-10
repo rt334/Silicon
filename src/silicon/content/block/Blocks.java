@@ -7,6 +7,7 @@ import mindustry.type.ItemStack;
 import mindustry.world.Block;
 import mindustry.world.meta.BuildVisibility;
 import silicon.world.blocks.container.DualPurposeStorager;
+import silicon.world.blocks.defense.AsatInterceptor;
 import silicon.world.blocks.defense.Switch;
 import silicon.world.blocks.distribution.ItemTransferHub;
 import silicon.world.blocks.distribution.Junction;
@@ -15,11 +16,11 @@ import silicon.world.blocks.power.GeneratorPump;
 import silicon.world.blocks.power.PowerProtector;
 import silicon.world.blocks.power.RollGenerator;
 import silicon.world.blocks.production.MineConverter;
-import silicon.world.blocks.sandbox.MessageTest;
 import silicon.world.blocks.sandbox.PowerSource;
 import silicon.world.blocks.satellite.SatelliteConsole;
 import silicon.world.blocks.satellite.SatelliteLauncher;
-import silicon.world.blocks.signal.DimensionAnchor;
+import silicon.world.blocks.sandbox.MessageTest;
+import silicon.world.blocks.signal.SatelliteLocator;
 import silicon.world.blocks.signal.SignalDetector;
 import silicon.world.blocks.signal.SignalJammer;
 import silicon.world.blocks.signal.SignalRelay;
@@ -30,8 +31,9 @@ import static mindustry.type.ItemStack.with;
 public class Blocks {
     public static Block powerGeneratorPump, dualPurposeJunction, dualPurposeStorager,
             rollGenerator, powerProtector, powerSource, mineConverter, theSwitch, itemTransferHub,
-            dimensionAnchor, signalSource, universalJunction, signalRelay, signalJammer,
-            satelliteLauncher, satelliteConsole, messageTest, signalDetector;
+            signalSource, universalJunction, signalRelay, signalJammer,
+            satelliteLauncher, satelliteConsole, messageTest, signalDetector, asatInterceptor,
+            satelliteLocator;
 
     public static void load() {
         powerGeneratorPump = new GeneratorPump("power-generator-pump") {{
@@ -112,11 +114,6 @@ public class Blocks {
             alwaysUnlocked = true;
             size = 3;
         }};
-        // 已废弃的维度锚点存根：不能删——存档头按内容名解析，名字找不到时引擎会把该位置的
-        // 方块回退成 contentMap[0]（一个原版方块），比留着存根更糟。隐藏于建造菜单，无功能。
-        dimensionAnchor = new DimensionAnchor("dimension-anchor") {{
-            health = 600;
-        }};
         signalSource = new SignalSource("signal-source") {{
             requirements(Category.effect, BuildVisibility.shown,
                     ItemStack.with(Items.copper, 20, Items.lead, 10, Items.silicon, 15));
@@ -130,7 +127,7 @@ public class Blocks {
             alwaysUnlocked = true;
             size = 1;
         }};
-        // 信号中继器注册在最后：保证旧存档（含维度锚点/旧信号源/万能枢纽）的方块 ID 不被后续新增方块打乱
+        // 信号中继器：按添加顺序排列（当时追加到末尾；见 messageTest 处的注册序规则）
         signalRelay = new SignalRelay("signal-relay") {{
             requirements(Category.effect, BuildVisibility.shown,
                     ItemStack.with(Items.copper, 15, Items.lead, 10, Items.silicon, 12));
@@ -159,23 +156,49 @@ public class Blocks {
             size = 3;
             health = 400;
         }};
-        // “消息测试”调试方块：位置与上游 test（PR #58）保持一致（satelliteConsole 之后），
-        // 便于后续同步上游时减少改动。注意 Mindustry 存档按**内容名**映射（ContentLoader 头表），
-        // 注册顺序本身不决定旧存档兼容；顺序真正影响的是各内容的 content id。
+        // 注册序规则（**按添加时间推进，勿插队**）：
+        //   ① 与上游 test 对齐的方块（satelliteLauncher / satelliteConsole）固定排在 messageTest
+        //      之前，与上游 #58 的注册位置一致 —— 纯为减少后续同步上游时的改动量；
+        //   ② 其余方块一律追加到**当时的末尾**（signalRelay → signalDetector → asatInterceptor
+        //      → satelliteLocator 依次），绝不插回已注册方块之间：插队会移动其后所有方块的内容 ID。
+        // Mindustry 存档按**内容名**映射（ContentLoader 头表），注册顺序本身不决定旧存档兼容；
+        // 真正受顺序影响的是各内容的 content id —— 所以下面几处「注册在最后」的说法是历史的，
+        // 指「当时追加到了末尾」，不是「当前位于末尾」，勿据此改动顺序。
         messageTest = new MessageTest("message-test") {{
             requirements(Category.effect, BuildVisibility.sandboxOnly, with());
             alwaysUnlocked = true;
             size = 1;
             health = 60;
         }};
-        // 信号检测器：新方块一律追加在末尾，与上游注册序保持一致（纯测量设备，无游戏逻辑）。
-        // 顺序不决定存档兼容（存档按内容名映射），但插队会移动其后所有方块的 content id。
+        // 信号检测器：按规则 ② 追加（纯测量设备，无游戏逻辑）
         signalDetector = new SignalDetector("signal-detector") {{
             requirements(Category.effect, BuildVisibility.shown,
                     ItemStack.with(Items.copper, 5, Items.silicon, 4));
             alwaysUnlocked = true;
             size = 1;
             health = 60;
+        }};
+        // 反卫星拦截塔（第二阶段）：按规则 ② 追加
+        asatInterceptor = new AsatInterceptor("asat-interceptor") {{
+            // 与卫星发射中枢同级别的材料门槛：拦截卫星本身就该是重投入（平衡见 AsatInterceptor 类注释）
+            requirements(Category.turret, BuildVisibility.shown,
+                    ItemStack.with(Items.copper, 500, Items.lead, 350, Items.silicon, 450,
+                            Items.titanium, 250, Items.thorium, 150, Items.plastanium, 120, Items.surgeAlloy, 80));
+            alwaysUnlocked = true;
+            size = 2;
+            health = 1200;
+            armor = 6f;
+        }};
+        // 卫星定位器（第二阶段）：按规则 ② 追加（拦截塔要靠它指路）
+        satelliteLocator = new SatelliteLocator("satellite-locator") {{
+            // 探测半径 80 格：与反卫星拦截塔射程一致（探得到就打得到），材料门槛按此定位（另见 2000/秒 的待机耗电）
+            requirements(Category.effect, BuildVisibility.shown,
+                    ItemStack.with(Items.copper, 800, Items.lead, 600, Items.silicon, 700,
+                            Items.titanium, 450, Items.thorium, 250, Items.plastanium, 150,
+                            Items.metaglass, 200));
+            alwaysUnlocked = true;
+            size = 2;
+            health = 900;
         }};
 
     }
