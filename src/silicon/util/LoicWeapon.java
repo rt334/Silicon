@@ -26,8 +26,9 @@ import silicon.content.SatelliteUnits;
  * 若最近的恰是卫星而"攻击卫星"关着，就会整个返回 null、连更远的建筑都打不到。这里直接给
  * `Units.closestTarget` 传带条件的谓词，让引擎在候选集层面就排除掉不该打的东西。
  * <p>
- * 状态（弹药 / 两个开关）按 unitId 记在内存里，不落存档：读档后弹药回满、开关回默认（都开）。
- * 这样做的好处是不需要在存档块与广播串里再塞字段；开关的权威端语义仍然成立——只有权威端开火。
+ * 状态（弹药 / 两个开关）运行期按 unitId 缓存在内存里，并在存档与广播前同步回名册
+ * （见 {@link SatelliteManager#syncLoicIntoRecords()}，由 {@code SatelliteConsole} v4 存档块持久化、
+ * 经 {@code sat-state} 广播到客机）；开关的权威端语义由主机 {@code sat-loic} 处理器维护。
  */
 public class LoicWeapon extends Weapon {
     /** 弹夹容量 */
@@ -287,6 +288,7 @@ public class LoicWeapon extends Weapon {
             Fx.artilleryTrail.at(midX, midY, rotation);
             Fx.massiveExplosion.at(hitX, hitY);
             Fx.shockwave.at(hitX, hitY);
+            if (!SatelliteManager.isAuthority()) return;
             float beforeHealth = target.health;
             // 直接写入 HealthComp 的公开血量字段，绕过 hittable/targetable 相关路径，
             // 确保靶标卫星确实掉血；普通 Unit.damage() 在该类隔离实体上表现不稳定。
@@ -335,15 +337,9 @@ public class LoicWeapon extends Weapon {
     // 上一次的现场冲掉（已实际踩到）。这里直接追加写独立文件，除非手工删除否则不会丢。
 
     /**
-     * 诊断开关（<b>默认开</b>）。
+     * 诊断开关（默认关闭，可在设置里按需打开）。
      * <p>
-     * 曾经默认关、要求玩家手动勾选，结果连续多轮测试都因为没人勾选而拿不到任何运行时数据——
-     * 诊断输出被自己的开关挡住了。现在默认开，并配合行数上限控制体积。
-     * 设置界面仍可关闭。
-     * <p>
-     * <b>但要发版时必须关</b>：调试期靠它收集数据是有价值的，发到玩家手里则只剩副作用——
-     * mods 目录会多出一个 silicon-loic-diag.log，且每颗 LOIC 每帧都在做诊断判断。
-     * 发版前改成 false；玩家的设置项仍然可以自己打开。
+     * 仅在开启时才向数据目录写入 {@code silicon-loic-diag.log}，避免正式游玩时产生无意义的磁盘写入。
      */
     public static boolean debug = false;
 
@@ -415,11 +411,12 @@ public class LoicWeapon extends Weapon {
     private static final ObjectMap<Integer, Boolean> debugHadTarget = new ObjectMap<>();
 
     /**
-     * 世界加载探针：由 {@code WorldLoadEvent} 调用，**不受 debug 开关控制**。
+     * 世界加载探针：由 {@code WorldLoadEvent} 调用（仅在 {@link #debug} 开启时写盘）。
      * <p>
-     * 用途：区分"世界根本没加载"与"加载了但没有卫星/武器未更新"。这条永远写，因为它是判定基准。
+     * 用途：区分"世界根本没加载"与"加载了但没有卫星/武器未更新"。
      */
     public static void diagWorldLoaded() {
+        if (!debug) return;
         int sats = 0;
         int armed = 0;
         try {

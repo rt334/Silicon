@@ -34,11 +34,11 @@ import silicon.world.blocks.signal.SignalChannel;
  * <p>
  * <b>四道门</b>，缺一不发：
  * <ol>
- *   <li>情报：本队定位器在工作（3 秒内刷新过）；</li>
+ *   <li>情报：本队绑定同一编码的定位器在工作（3 秒内刷新过）且该编码仍有存活信号源；</li>
  *   <li>射程：目标在 80 格内；</li>
- *   <li>锁定：持续瞄准 1~6 秒，用时由**所在位置的信号可用度**决定（可用度取该点 5 信道的最高值，
- *       与 H 覆盖/频谱面板同一实现）——信号差的地方炮口压不下来；</li>
- *   <li>电力：电池里 ≥ {@link #powerPerShot}。</li>
+ *   <li>锁定：持续瞄准 0.5~2 秒（乘目标轨道系数：LEO/SSO ×1.0、MEO ×1.5、GEO ×2.5），用时由**所在位置的信号可用度**决定
+ *       （可用度取该点 5 信道的最高值，与 H 覆盖/频谱面板同一实现）——信号差的地方炮口压不下来；</li>
+ *   <li>电力：电网电池存量 + 内部蓄能缓冲 ≥ {@link #powerPerShot}。</li>
  * </ol>
  * <b>不开子弹</b>：卫星 `hittable/targetable = false`，子弹会直接穿透，所以借用 {@link Turret}
  * 的外壳与节奏（炮管转向、装填条、射界、预热、逻辑控制），命中结算走 `unit.damage()`。
@@ -272,7 +272,17 @@ public class AsatInterceptor extends Turret {
             if (u.team == Team.derelict) return false;
             if (u.team == team && !SatelliteManager.testSatelliteAvailable()) return false;
             if (!u.within(x, y, range())) return false;
+            if (selectedSignal == null || selectedSignal.isEmpty()
+                    || !SignalChannel.hasLiveSource(team, selectedSignal)) return false;
             return SatelliteIntel.get(team, selectedSignal, Time.time).contains(u);
+        }
+
+        @Override
+        public void changeTeam(Team next) {
+            target = null;
+            lockTimer = 0f;
+            inRange = 0;
+            super.changeTeam(next);
         }
 
         /**
@@ -344,6 +354,12 @@ public class AsatInterceptor extends Turret {
             Posc t = target;
             if (!(t instanceof Unit u) || !u.isValid()) return;
             if (!SatelliteManager.isAuthority()) {
+                // 客机本地同步扣除内部蓄能缓冲的镜像（不碰电网电池），防止纯发电网下客机 UI 电量一直满格
+                if (power != null && power.graph != null) {
+                    float stored = power.graph.getBatteryStored();
+                    float need = powerPerShot - Math.min(stored, powerPerShot);
+                    if (need > 0f) charge = Math.max(0f, charge - need);
+                }
                 Fx.hitBulletBig.at(u.x, u.y); // 客机只补一次纯视觉反馈
                 return;
             }

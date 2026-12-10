@@ -34,8 +34,8 @@
 | 两个开关 | 同一张状态表；`shoot()` 里检查 `autoFire` 与弹夹余量 |
 | 「对星」开关的索敌 | **重写 `findTarget`**（而不是在 `super` 之后过滤）——后者只返回最近的一个目标，若最近的恰是卫星而开关关着，会连更远的建筑一起漏掉 |
 
-状态按 unitId 记在内存里、不落存档：读档后弹药回满、开关回默认（都开）。
-好处是不必在存档块与广播串里再塞字段；代价是"存档时刚好打空"读档后可以立刻再打。
+状态运行期按 unitId 缓存在内存里，并在存档与网络广播前通过 `SatelliteManager.syncLoicIntoRecords()` 同步回名册：
+由 `SatelliteConsole` v4 存档块持久化（读档恢复真实弹药与开关状态，杜绝存读档刷满弹夹），并经 `sat-state` 广播到各客机保持 UI 一致。
 
 ## 3. 武器参数
 
@@ -90,20 +90,20 @@ UnitComp.canShoot()                      → !disarmed && !(type.canBoost && isF
 
 ## 5. 为什么是自动索敌而不是手动瞄准
 
-卫星在第一阶段就被定成不可操控（`playerControllable = false`，逻辑处理器也控制不了）。
+卫星虽然支持玩家按 Ctrl 接管随行观察（`playerControllable = true`，逻辑处理器仍不可控），但接管期间轨迹控制器持续驱动并每帧清零速度、轨迹不可手改，武器也设为 `controllable = false` / `autoTarget = true`。
 武器因此天然是"自动"的：**飞到哪里打到哪里**。想让离子炮轰某个基地，就得先把卫星送进那条轨道，
 而 LEO 卫星在持续扫描移动——于是"什么时候能打"变成轨道位置的函数，而不是玩家点哪里。
 
-若改成在地图上手动点坐标，等于把卫星变成遥控炮台，与第一阶段的定位冲突。
+若改成在地图上手动点坐标，等于把卫星变成遥控炮台，与轨道资产的定位冲突。
 玩家能干预的是**开关**（打不打、打不打星），而不是"瞄哪"。
 
-**用悬停预览判断时机**：把鼠标放到离子炮卫星上会显示它 ±100 秒的轨迹（见 [Satellite.md](Satellite.md) §5.1）。
-由于武器自动索敌，**轨迹就是射程表**——轨迹压到哪些区域，就能预判它接下来 100 秒会轰哪里；
+**用悬停预览判断时机**：把鼠标放到离子炮卫星上会显示它 **±50 秒**的轨迹以及 **80 格红色攻击范围圈**（见 [Satellite.md](Satellite.md) §5.1）。
+由于武器自动索敌，**轨迹 + 攻击圈就是射程表**——轨迹压到哪些区域，就能预判它接下来 50 秒会轰哪里；
 完全不经过敌方基地，那就得等下一圈。
 
 **它依然是隐身的**：挂了武器不改变"别人找它"——`targetable/hittable = false` 依旧生效，
-原版与 mod 的任何炮塔都不会索敌它，子弹也会穿透。唯一能打它的仍是反卫星拦截塔
-（索敌与伤害都绕过那两个旗标）。详见 [Satellite.md](Satellite.md) §3.1。
+原版与 mod 的任何炮塔都不会索敌它，子弹也会穿透。能打它的只有反卫星拦截塔，以及开启了「对星」开关的敌方 LOIC
+（两者的索敌与伤害都绕过那两个旗标）。详见 [Satellite.md](Satellite.md) §3.1。
 
 ## 6. 平衡
 
@@ -153,11 +153,13 @@ javac -encoding UTF-8 -cp "Mindustry.jar;%APPDATA%\Mindustry\mods\Silicon.jar" -
 java -Dfile.encoding=UTF-8 -cp ".;Mindustry.jar;%APPDATA%\Mindustry\mods\Silicon.jar" LoicProbe
 ```
 
-它断言的内容（当前 36 项全过）：
+它断言的内容：
 
-- `SatelliteUnits` 可加载、五个机型字段存在、六个常量**值与规格一致**；
+- `SatelliteUnits` 可加载、六个机型字段（含 `targetSatellite`）存在、七个常量**值与规格一致**，`isSatellite`/`orbitOf` 支持 null 安全；
 - `LoicWeapon` 是 `Weapon` 子类，`State` 三字段默认值正确（ammo=5 / autoFire=true / attackSats=true），
   `state()` 对同一 id 返回同一实例、对不同 id 隔离；
+- `SatelliteTrajectory.PREVIEW_SECONDS == 50`；
+- 第二阶段配套常量与入口（`SatelliteLocator.DETECT_RANGE_TILES == 80`、`AsatInterceptor.ORBIT_LOCK_FACTOR == {1, 1.5, 2.5, 1}`、`SatelliteIntel.STALE_TICKS == 180` 与 `clearPublisher`）；
 - 引擎契约：`UnitType.weapons` 是 `Seq`、`Unit.mounts` 是 `WeaponMount[]`、
   `Weapon.findTarget` / `Weapon.shoot` 均为 `protected`（可覆写）、`Unit.canShoot` / `Unit.update` 来自 `Unitc`。
 

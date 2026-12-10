@@ -510,13 +510,19 @@ public class SatelliteLauncher extends Block {
                 info.add(materialTable);
                 info.row();
                 // 卫星制造进度条（上方留白与原版一致，避免与材料行/相邻 bar 挤在一起）
-                // 已开始生产（或已生产完）的那一颗按**锁定类型**算时长；尚未开始时按当前选择预览
-                float total = produceTime(progress > 0f || produced ? lockedType : selectedType);
+                // 已开始生产（或已生产完）的那一颗按**锁定类型**算时长；尚未开始时按当前选择预览。
+                // 必须在 lambda 内动态求值：若在打开面板时捕获局部变量，切类型或开始生产后进度条分母会陈旧。
                 info.add(new Bar(
-                        () -> produced ? Core.bundle.get("block.silicon-satellite-launcher.ready")
-                                : Core.bundle.format("block.silicon-satellite-launcher.progress", (int) (Math.min(1f, progress / total) * 100f)),
+                        () -> {
+                            float total = produceTime(progress > 0f || produced ? lockedType : selectedType);
+                            return produced ? Core.bundle.get("block.silicon-satellite-launcher.ready")
+                                    : Core.bundle.format("block.silicon-satellite-launcher.progress", (int) (Math.min(1f, progress / total) * 100f));
+                        },
                         () -> produced ? Pal.accent : Pal.ammo,
-                        () -> produced ? 1f : Math.min(1f, progress / total)))
+                        () -> {
+                            float total = produceTime(progress > 0f || produced ? lockedType : selectedType);
+                            return produced ? 1f : Math.min(1f, progress / total);
+                        }))
                         .height(18f).growX().padTop(8f);
                 info.row();
                 // 石油储备条（储量到最高轨道需求；实际发射消耗按控制台所选轨道）
@@ -551,13 +557,14 @@ public class SatelliteLauncher extends Block {
                     ).size(40f);
                 }).padRight(4f);
             }
-            if (productionCryofluid(selectedType) > 0) {
+            int cryoCost = productionCryofluid(selectedType);
+            if (cryoCost > 0) {
                 materialTable.table(r -> {
                     r.left();
                     r.stack(
                             new Image(Liquids.cryofluid.uiIcon),
-                            new InsufficientLine(() -> liquids.get(Liquids.cryofluid) < COST_CRYOFLUID),
-                            new Table(t -> t.add(new Label(formatCount(COST_CRYOFLUID), Styles.outlineLabel) {{
+                            new InsufficientLine(() -> liquids.get(Liquids.cryofluid) < cryoCost),
+                            new Table(t -> t.add(new Label(formatCount(cryoCost), Styles.outlineLabel) {{
                                 setFontScale(0.95f);
                             }}).expand().bottom().left().padBottom(2f).padLeft(2f))
                     ).size(40f);

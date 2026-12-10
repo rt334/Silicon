@@ -40,21 +40,37 @@ public class LoicProbe {
             Class<?> su = Class.forName("silicon.content.SatelliteUnits");
             check("SatelliteUnits 类可加载", true, su.getName());
 
-            for (String f : new String[]{"signalLeo", "signalMeo", "signalGeo", "testSso", "ionLeo"}) {
+            for (String f : new String[]{"signalLeo", "signalMeo", "signalGeo", "testSso", "ionLeo", "targetSatellite"}) {
                 Field fl = su.getDeclaredField(f);
                 check("字段存在 " + f, true, fl.getType().getSimpleName());
             }
 
-            for (String c : new String[]{"ION_DAMAGE", "ION_RADIUS_TILES", "ION_COOLDOWN_TICKS",
-                                         "ION_MAGAZINE", "ION_RECHARGE_TICKS", "ION_RANGE_TILES"}) {
+            Object[][] expectedConsts = {
+                    {"ION_DAMAGE", 2000f},
+                    {"ION_RADIUS_TILES", 10f},
+                    {"ION_COOLDOWN_TICKS", 60f},
+                    {"ION_MAGAZINE", 5f},
+                    {"ION_RECHARGE_TICKS", 1800f},
+                    {"ION_RANGE_TILES", 80f},
+                    {"TARGET_HEALTH", 1000f},
+            };
+            for (Object[] row : expectedConsts) {
+                String c = (String) row[0];
+                float want = (Float) row[1];
                 Field fl = su.getDeclaredField(c);
                 fl.setAccessible(true);
-                Object v = fl.get(null);
-                check("常量 " + c, true, "= " + v);
+                float got = (Float) fl.get(null);
+                check("常量 " + c + " = " + want, got == want, "= " + got);
             }
 
             Method m = su.getDeclaredMethod("typeFor", int.class, int.class);
             check("typeFor(int,int) 存在", true, m.toString());
+            Method isSat = su.getDeclaredMethod("isSatellite", mindustry.gen.Unit.class);
+            check("isSatellite(Unit) 存在", true, isSat.toString());
+            Method orbitOf = su.getDeclaredMethod("orbitOf", mindustry.gen.Unit.class);
+            check("orbitOf(Unit) 存在", true, orbitOf.toString());
+            check("isSatellite(null) == false", !((Boolean) isSat.invoke(null, new Object[]{null})), "null 安全");
+            check("orbitOf(null) == -1", ((Integer) orbitOf.invoke(null, new Object[]{null})) == -1, "null 安全");
         } catch (Throwable t) {
             check("SatelliteUnits 反射", false, t.toString());
         }
@@ -100,12 +116,34 @@ public class LoicProbe {
         try {
             Class<?> tr = Class.forName("silicon.util.SatelliteTrajectory");
             check("SatelliteTrajectory 类可加载", true, tr.getName());
-            check("  PREVIEW_SECONDS = 100",
-                    ((Float) tr.getDeclaredField("PREVIEW_SECONDS").get(null)) == 100f,
-                    "= " + tr.getDeclaredField("PREVIEW_SECONDS").get(null));
+            float previewSec = (Float) tr.getDeclaredField("PREVIEW_SECONDS").get(null);
+            check("  PREVIEW_SECONDS = 50", previewSec == 50f, "= " + previewSec);
             check("init() 存在", true, tr.getDeclaredMethod("init").toString());
         } catch (Throwable t) {
             check("SatelliteTrajectory 反射", false, t.toString());
+        }
+
+        // 3.5) 第二阶段配套：SatelliteLocator / AsatInterceptor / SatelliteIntel
+        try {
+            Class<?> loc = Class.forName("silicon.world.blocks.signal.SatelliteLocator");
+            float detectRange = (Float) loc.getDeclaredField("DETECT_RANGE_TILES").get(null);
+            check("SatelliteLocator.DETECT_RANGE_TILES = 80", detectRange == 80f, "= " + detectRange);
+
+            Class<?> asat = Class.forName("silicon.world.blocks.defense.AsatInterceptor");
+            float[] factors = (float[]) asat.getDeclaredField("ORBIT_LOCK_FACTOR").get(null);
+            check("AsatInterceptor.ORBIT_LOCK_FACTOR = {1, 1.5, 2.5, 1}",
+                    factors.length == 4 && factors[0] == 1f && factors[1] == 1.5f
+                            && factors[2] == 2.5f && factors[3] == 1f,
+                    java.util.Arrays.toString(factors));
+
+            Class<?> intel = Class.forName("silicon.util.SatelliteIntel");
+            int stale = (Integer) intel.getDeclaredField("STALE_TICKS").get(null);
+            check("SatelliteIntel.STALE_TICKS = 180", stale == 180, "= " + stale);
+            check("SatelliteIntel.clearPublisher 存在",
+                    intel.getDeclaredMethod("clearPublisher", mindustry.game.Team.class, String.class, long.class) != null,
+                    "N:N 按发布者撤稿");
+        } catch (Throwable t) {
+            check("Phase-2 配套反射", false, t.toString());
         }
 
         // 4) 关键引擎契约：UnitType 的 weapons 字段类型、Weapon 的可覆写点

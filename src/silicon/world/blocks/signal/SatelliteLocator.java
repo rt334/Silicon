@@ -9,6 +9,7 @@ import arc.struct.Seq;
 import arc.util.Time;
 import arc.util.io.Reads;
 import arc.util.io.Writes;
+import mindustry.Vars;
 import mindustry.game.Team;
 import mindustry.gen.Building;
 import mindustry.gen.Groups;
@@ -21,15 +22,15 @@ import silicon.util.SignalBindUI;
 import silicon.util.SatelliteManager;
 
 /**
- * 卫星定位器（2×2）：**全图**探测敌方在轨卫星，把结果发布给本队所有反卫星拦截塔
- * （见 {@link SatelliteIntel}）。
+ * 卫星定位器（2×2）：探测半径 {@link #DETECT_RANGE_TILES} 格内的敌方在轨卫星，
+ * 把结果发布到绑定的信号编码，供绑定同一编码的本队反卫星拦截塔消费（见 {@link SatelliteIntel}）。
  * <p>
  * <b>它不发射信号。</b>信号编码是信号源的东西——只有信号源能发射信号并参与信道/干扰/中继那一整套系统。
- * 定位器只是探测设备：探测结果按**队伍**共享，本队的拦截塔自动可见，不需要玩家做任何配对。
+ * 定位器只是一台探测设备，借用本队信号编码做 N:N 逻辑配对：多个定位器可发布到同一编码（结果自动合并去重），
+ * 同一编码也可被多座拦截塔同时读取。
  * <p>
  * 为什么需要它：拦截塔打得远（80 格），但"看不见"天上的东西——卫星 `targetable = false`，
  * 引擎索敌完全看不到它。塔的目标只能来自这份外部情报，所以"打不打得到"取决于"看不看得见"。
- * 全图探测意味着**一座定位器就能为全队提供目标**，代价是它本身很贵、且待机也在大量吃电。
  */
 public class SatelliteLocator extends Block {
     /** 情报刷新节流（tick）：卫星移动快，但不必每 tick 重扫整个单位表 */
@@ -54,19 +55,33 @@ public class SatelliteLocator extends Block {
         destructible = true;
         update = true;
         configurable = true;
-        // 唯一的"配置"是开关上报：关掉它，本队的拦截塔就会在几秒内失去目标
-        config(Boolean.class, (SatelliteLocatorBuild b, Boolean v) -> b.reporting = v);
-        configClear((SatelliteLocatorBuild b) -> b.reporting = true);
-        // 信号绑定：探测结果发布到该编码，只有绑定了同一编码的拦截塔能读到（与卫星控制台同一套校验）
-        config(String.class, (SatelliteLocatorBuild b, String value) -> {
-            if (value == null || value.isEmpty()) {
-                b.selectedSignal = null;
-            } else if (silicon.world.meta.Signal.isValidCode(value)) {
-                b.selectedSignal = value;
+        // 上报开关：关掉后本座定位器立即撤稿
+        config(Boolean.class, (SatelliteLocatorBuild b, Boolean v) -> {
+            b.reporting = v;
+            if (!v && b.selectedSignal != null && !b.selectedSignal.isEmpty()) {
+                SatelliteIntel.clearPublisher(b.team, b.selectedSignal, b.id);
             }
         });
-        configClear((SatelliteLocatorBuild b) -> b.selectedSignal = null);
-        // 全图探测不便宜：待机耗电很高，养一座是一笔持续开销
+        // 信号绑定：探测结果发布到该编码，只有绑定了同一编码的拦截塔能读到（与卫星控制台同一套校验）
+        config(String.class, (SatelliteLocatorBuild b, String value) -> {
+            String prev = b.selectedSignal;
+            String next = (value == null || value.isEmpty())
+                    ? null
+                    : (silicon.world.meta.Signal.isValidCode(value) ? value : prev);
+            if (prev != null && !prev.equals(next)) {
+                SatelliteIntel.clearPublisher(b.team, prev, b.id);
+            }
+            b.selectedSignal = next;
+        });
+        // 统一清空回调（Block.configClear 只保留最后一次注册，不能拆成两次写）
+        configClear((SatelliteLocatorBuild b) -> {
+            if (b.selectedSignal != null && !b.selectedSignal.isEmpty()) {
+                SatelliteIntel.clearPublisher(b.team, b.selectedSignal, b.id);
+            }
+            b.reporting = true;
+            b.selectedSignal = null;
+        });
+        // 80 格轨道探测不便宜：待机耗电很高，养一座是一笔持续开销
         consumePower(2000f / 60f);
     }
 
@@ -86,11 +101,15 @@ public class SatelliteLocator extends Block {
         @Override
         public void updateTile() {
             boolean bound = selectedSignal != null && !selectedSignal.isEmpty();
-            // 信号源被拆/失效 → 绑定自动解除（与卫星控制台同一判据）：
+            // 信号源被拆/失效 → 撤稿并由权威端解除绑定（与卫星控制台同一判据）：
             // 没有存活信号源，编码就不再是有效频道，继续发布等于对着空频道广播。
+            // 仅在权威端调用 configure("")，避免多人客机重复发 tileConfig 包。
             if (bound && !SignalChannel.hasLiveSource(team, selectedSignal)) {
-                selectedSignal = null;
-                configure("");
+                SatelliteIntel.clearPublisher(team, selectedSignal, id);
+                if (!Vars.net.active() || SatelliteManager.isAuthority()) {
+                    selectedSignal = null;
+                    configure("");
+                }
                 bound = false;
             }
             boolean on = enabled && hasPower() && reporting && bound;
@@ -130,8 +149,12 @@ public class SatelliteLocator extends Block {
 
         @Override
         public void changeTeam(Team next) {
+            // 必须在 super.changeTeam 之前撤掉旧队下本座定位器的贡献：
+            // super 会把 this.team 改成 next，之后再清会误伤新队的情报。
+            SatelliteIntel.clearPublisher(team, selectedSignal, id);
+            detected.clear();
+            lastCount = 0;
             super.changeTeam(next);
-            SatelliteIntel.clearFrom(team);
         }
 
         @Override

@@ -62,13 +62,13 @@ public class SatelliteUnits {
     /** 近地轨道离子炮（LOIC）专用机型：唯一挂武器的卫星，只在 LEO 使用 */
     public static UnitType ionLeo;
     /**
-     * 靶标卫星：**唯一的可被攻击卫星**，供 LOIC 与反卫星拦截塔验证整条攻击链路。
+     * 靶标卫星：供 LOIC 与反卫星拦截塔验证整条攻击链路的测试靶标。
      * <p>
-     * 它同样走 {@link OrbitSatelliteController}，因此天然满足所有攻击侧的索敌条件：
+     * 它经 {@link #orbitSatellite(String, int)} 登记为 LEO 卫星机型，天然满足所有攻击侧的索敌条件：
      * <ul>
-     *   <li>LOIC 的 {@code isLowOrbitSatellite()} 只认控制器类型与轨道，本机型取 LEO，可被索敌；</li>
-     *   <li>卫星定位器按控制器类型全图探测，因此它也会被探测、被拦截塔锁定；</li>
-     *   <li>血量 1000（见 {@link #TARGET_HEALTH}）：高于普通卫星的 400，被离子炮一发击落。</li>
+     *   <li>LOIC 的 {@code isLowOrbitSatellite()} 按机型取轨道（{@link #orbitOf}），本机型取 LEO，可被索敌；</li>
+     *   <li>卫星定位器按 {@link #isSatellite} 探测 80 格内的在轨卫星，因此它也会被探测、被拦截塔锁定；</li>
+     *   <li>血量 1000（见 {@link #TARGET_HEALTH}）：高于普通卫星的 400（2.5 倍），被离子炮一发击落。</li>
      * </ul>
      * <b>无需任何生成逻辑</b>：直接放置/刷出即可。缺名册的轨道卫星会被
      * {@code SatelliteManager.onWorldLoaded()} 的补建路径自动登记（控制器每 60 帧兜底触发一次），
@@ -129,7 +129,7 @@ public class SatelliteUnits {
         ionLeo = orbitSatellite("satellite-loic", SatelliteConsole.ORBIT_LEO);
         ionLeo.weapons.add(ionWeapon());
 
-        // 靶标卫星：放在 LEO（LOIC 的作战轨道），血量为普通卫星的 75 倍。
+        // 靶标卫星：放在 LEO（LOIC 的作战轨道），血量为 1000（普通卫星 400 的 2.5 倍）。
         // 注意不能设 hidden=true——沙盒单位面板与地图编辑器都用 !isHidden() 过滤，
         // 隐藏了就再也刷不出来，靶子也就没有意义了。
         targetSatellite = orbitSatellite("satellite-target", SatelliteConsole.ORBIT_LEO);

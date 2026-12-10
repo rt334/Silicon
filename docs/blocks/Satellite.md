@@ -75,13 +75,12 @@ FADE = WRAP_FADE = 0.06（圈长比例）；GEO 恒为 1
 
 第二层是有意冗余的：即便某条路径绕过了索敌（追踪弹、脚本伤害、溅射），伤害仍会被 `hittable` 拦下，子弹**穿透**而过。
 
-**唯一的例外是[反卫星拦截塔](AsatInterceptor.md)**，这是设计的一部分：
+**例外是[反卫星拦截塔](AsatInterceptor.md)（配合[卫星定位器](SatelliteLocator.md)）与开启了「对星」的[LOIC](LOIC.md)**，这是设计的一部分：
 
-- 索敌：它自己遍历 `Groups.unit` 只筛 `OrbitSatelliteController`，绕过 `targetable`；
-- 伤害：它走 `unit.damage()` 这类 scripted 路径，绕过 `hittable`。
+- 索敌：定位器与 LOIC 均自己遍历 `Groups.unit`，通过机型表 `SatelliteUnits.isSatellite()` / `orbitOf()` 识别卫星（不依赖 `controller`，因此玩家按 Ctrl 接管卫星时也不会隐身），绕过 `targetable`；
+- 伤害：拦截塔走 `unit.damage()`，LOIC 对低轨卫星目标走直接血量结算的 scripted 路径，均绕过 `hittable`。
 
-离子炮（[LOIC](LOIC.md)）挂载武器之后**不改变这一条**：武器只让卫星去找别人（子弹 `collidesAir = false`），
-不改变别人找它；它自己的溅射同样会被 `Damage.damageUnits` 的 `hittable()` 过滤，不会误伤卫星。
+离子炮（[LOIC](LOIC.md)）挂载武器之后**不改变"别人找它"的隐身规则**：其子弹设置 `collidesAir = true` 仅用于放行 `LoicWeapon` 的低轨对星索敌，`findTarget` 显式排除了所有非卫星空中单位；它自己的地面溅射仍受 `Damage.damageUnits` 的 `hittable()` 过滤，不会误伤卫星。
 
 **锁定难度与轨道高度**：反卫星拦截塔的锁定耗时按目标轨道乘一个难度系数 ——
 **轨道越高越难被锁定**：
@@ -113,20 +112,21 @@ SSO 与 LEO 同属低轨（只是倾角不同），因此同档。这个系数�
 
 - 发射时相位就地确定：**GEO** = 中枢相对图心的方位角；**其余** = 在 96 个采样相位里取「星下点距中枢最近」的那个
   （卫星出生即落在中枢附近的轨道点上，衔接发射特效，不会先停在方块上）。
-- 名册 `SatelliteRecord{unitId, code, channel, orbit, phase}` 是卫星语义的唯一载体；名册由**卫星控制台存档块**代存
+- 名册 `SatelliteRecord{unitId, code, channel, orbit, type, phase, loicAmmo, loicAutoFire, loicAttackSats}` 是卫星语义的唯一载体；名册由**卫星控制台存档块（v4）**代存
   （单位无自定义实体组件），任一存活控制台即可恢复，控制台全毁则卫星退化为未绑定（仅覆盖，不参与绑定）。
 - 名册缺失时的兜底：控制器本帧悬停并触发 `reconcileMissing()`；对账会**从单位当前位置反推相位**
-  （GEO 用 `atan2`、SSO 用 `y/图高`、LEO/MEO 用 `x/图宽`）。
+  （GEO 用 `atan2`、SSO 用 `y/图高`、LEO/MEO 用 `x/图宽`），并按机型恢复类型。
 - 相位语义变更说明：旧档存的是"叠加了 `Time.time` 的旧语义 u"，读入后按新语义继续推进——
   位置连续，只是与旧档保存瞬间的位置不同（一次性差异，之后完全确定）。
 
 ## 5. 视觉
 
-- 贴图：`assets/sprites/units/satellite-{leo,meo,geo,sso}.png`（48×48 = 12 世界单位；本体 + 两侧太阳能板，
-  四型按轨道区分轮廓与轨道色）。`SatelliteUnits.load()` 会先试内容名（`silicon-satellite-leo`）再试去前缀名
+- 贴图：`assets/sprites/units/satellite-{leo,meo,geo,sso,loic,target}.png`（本体 + 两侧太阳能板，
+  按轨道与用途区分轮廓与配色）。`SatelliteUnits.load()` 会先试内容名（`silicon-satellite-leo`）再试去前缀名
   （`satellite-leo`），两种命名都能命中；**都没有时** `draw()` 回落到程序化造型（队色环 + 核心 + 太阳能板线 + 遥测闪烁），
-  所以缺贴图不会出现 error 白方块。贴图本身不含队伍信息，绘制时在中心补一个队色点。
+  所以缺贴图不会出现 error 白方块。贴图本身不含队伍信息，绘制时在贴图外侧补一圈队色标记（不遮挡本体）。
 - `hitSize = 24` 只为**悬停信息面板触发窗**（`5 + hitSize/2`）；造型尺寸与之解耦，保持"小卫星"观感。
+- 卫星允许玩家按 Ctrl 接管随行观察（`playerControllable = true`，`OrbitSatelliteController` 继承 `AIController` 且 `UnitType.update` 接管期间补位驱动、每帧清零 `vel` 使轨迹不可手改），逻辑处理器仍不可操控（`logicControllable = false`）。
 - 卫星不显示在小地图（`drawMinimap = false`），不被索敌/伤害/碰撞（`targetable/hittable/physics = false`），
   不占队伍单位上限（`useUnitCap = false`），并对全部状态效果免疫。
 - 环境旗标 `envEnabled = Env.any` / `envDisabled = Env.none`：否则焦土图（Erekir）与太空图会被引擎「环境处死」
