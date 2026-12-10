@@ -7,6 +7,8 @@ import arc.graphics.g2d.Draw;
 import arc.graphics.g2d.Lines;
 import arc.math.Mathf;
 import arc.math.geom.Vec2;
+import arc.struct.IntSeq;
+import arc.struct.IntSet;
 import mindustry.Vars;
 import mindustry.game.EventType;
 import mindustry.gen.Groups;
@@ -47,10 +49,39 @@ public class SatelliteTrajectory {
 
     /** 当前悬停的卫星（每帧刷新；null = 鼠标没指向卫星） */
     private static Unit hoveredUnit = null;
+    /** 玩家在控制台里「钉选」的卫星 unitId 集合：无需悬停，持续在世界画面绘制 ±50s 轨迹与覆盖/射程 */
+    private static final IntSet pinnedUnits = new IntSet();
+    /** 清理失效钉选用的临时缓冲（避免每帧分配） */
+    private static final IntSeq pruneBuf = new IntSeq();
 
     /** 当前悬停的卫星，供其他系统查询（例如想"聚焦到这颗"的逻辑） */
     public static Unit hovered() {
         return hoveredUnit;
+    }
+
+    /** 某颗卫星是否已被钉选持续显示轨迹 */
+    public static boolean isPinned(int unitId) {
+        return pinnedUnits.contains(unitId);
+    }
+
+    /** 切换某颗卫星的轨迹钉选状态，返回切换后的状态（true = 已钉选） */
+    public static boolean togglePin(int unitId) {
+        if (pinnedUnits.contains(unitId)) {
+            pinnedUnits.remove(unitId);
+            return false;
+        }
+        pinnedUnits.add(unitId);
+        return true;
+    }
+
+    /** 取消全部轨迹钉选（换图/读档或一键清空时调用） */
+    public static void clearPins() {
+        pinnedUnits.clear();
+    }
+
+    /** 当前已钉选的卫星数 */
+    public static int pinnedCount() {
+        return pinnedUnits.size;
     }
 
     public static void init() {
@@ -59,10 +90,32 @@ public class SatelliteTrajectory {
 
     static void update() {
         hoveredUnit = pick();
-        if (hoveredUnit == null) return;
-        SatelliteManager.SatelliteRecord r = SatelliteManager.recordOf(hoveredUnit.id);
-        if (r == null) return;
-        drawTrajectory(r);
+        int hoveredId = hoveredUnit == null ? -1 : hoveredUnit.id;
+        boolean hoveredDrawn = false;
+
+        if (pinnedUnits.size > 0 && Vars.state != null && !Vars.state.isMenu() && Vars.world != null) {
+            pruneBuf.clear();
+            IntSet.IntSetIterator it = pinnedUnits.iterator();
+            while (it.hasNext) {
+                int id = it.next();
+                Unit u = Groups.unit.getByID(id);
+                SatelliteManager.SatelliteRecord r = SatelliteManager.recordOf(id);
+                if (u == null || !u.isValid() || r == null) {
+                    pruneBuf.add(id);
+                    continue;
+                }
+                drawTrajectory(r, u, true);
+                if (id == hoveredId) hoveredDrawn = true;
+            }
+            for (int i = 0; i < pruneBuf.size; i++) {
+                pinnedUnits.remove(pruneBuf.get(i));
+            }
+        }
+
+        if (hoveredUnit != null && !hoveredDrawn) {
+            SatelliteManager.SatelliteRecord r = SatelliteManager.recordOf(hoveredUnit.id);
+            if (r != null) drawTrajectory(r, hoveredUnit, false);
+        }
     }
 
     /** 鼠标下最近的卫星（判定窗：视觉尺寸的一半 + 少量容差） */
@@ -85,7 +138,7 @@ public class SatelliteTrajectory {
     /** 攻击范围色（LOIC 的武器射程；与信号覆盖的冷色区分开） */
     public static final Color ATTACK_COLOR = Color.valueOf("ff5a4a");
 
-    static void drawTrajectory(SatelliteManager.SatelliteRecord r) {
+    static void drawTrajectory(SatelliteManager.SatelliteRecord r, Unit unit, boolean pinned) {
         int orbit = r.orbit;
         if (Vars.world == null || Vars.world.unitWidth() <= 0 || Vars.world.unitHeight() <= 0) return;
 
@@ -94,20 +147,21 @@ public class SatelliteTrajectory {
         float prevZ = Draw.z();
         Draw.z(Layer.overlayUI + 1f);
 
-        boolean loic = hoveredUnit != null && hoveredUnit.type == SatelliteUnits.ionLeo;
+        boolean loic = (unit != null && unit.type == SatelliteUnits.ionLeo)
+                || r.type == silicon.world.blocks.satellite.SatelliteLauncher.TYPE_ION;
 
         if (orbit != SatelliteConsole.ORBIT_GEO) {
             // 每秒推进的相位：period 的单位是 tick，60 tick = 1 秒
             float duPerSecond = 60f / SatelliteManager.orbitPeriod(orbit);
-            drawSegment(orbit, r, -PREVIEW_SECONDS, 0f, duPerSecond, PAST_COLOR, 0.5f);
-            drawSegment(orbit, r, 0f, PREVIEW_SECONDS, duPerSecond, FUTURE_COLOR, 0.95f);
+            drawSegment(orbit, r, -PREVIEW_SECONDS, 0f, duPerSecond, PAST_COLOR, pinned ? 0.42f : 0.5f);
+            drawSegment(orbit, r, 0f, PREVIEW_SECONDS, duPerSecond, FUTURE_COLOR, pinned ? 0.85f : 0.95f);
 
             // 覆盖圆：这颗卫星此刻能罩到哪。信号强度本身由 H 覆盖负责（按住/切换 H 键），
             // 这里只画几何范围，让"轨迹经过哪里"与"覆盖到哪里"能在同一屏上看清。
             // GEO 的覆盖是全图（对角线），画出来会糊满屏幕，因此跳过；
             // LOIC 是武器卫星、不提供信号覆盖（见 SatelliteManager.satelliteRawAt），同样跳过。
             if (!loic) {
-                Lines.stroke(1.4f, RANGE_COLOR.a(0.5f));
+                Lines.stroke(1.4f, RANGE_COLOR.a(pinned ? 0.38f : 0.5f));
                 Lines.circle(x0, y0, SatelliteManager.coverageRadius(orbit));
             }
         }
@@ -115,7 +169,7 @@ public class SatelliteTrajectory {
         // 攻击范围：只对挂武器的机型（LOIC）画。这是**武器索敌射程**，与信号覆盖是两回事。
         if (loic) {
             float attackRange = SatelliteUnits.ION_RANGE_TILES * 8f;
-            Lines.stroke(2f, ATTACK_COLOR.a(0.85f));
+            Lines.stroke(2f, ATTACK_COLOR.a(pinned ? 0.72f : 0.85f));
             Lines.circle(x0, y0, attackRange);
             // 内侧一圈淡描，让边界在亮色地形上也看得清
             Lines.stroke(1f, ATTACK_COLOR.a(0.35f));
@@ -123,8 +177,12 @@ public class SatelliteTrajectory {
         }
 
         // 当前位置标记（定点轨道也画，它至少告诉玩家"这颗在这儿"）
-        Lines.stroke(2.2f, Color.white);
-        Lines.circle(x0, y0, 7f);
+        Lines.stroke(2.2f, pinned ? FUTURE_COLOR : Color.white);
+        Lines.circle(x0, y0, pinned ? 9f : 7f);
+        if (pinned) {
+            Lines.stroke(1.2f, Color.white);
+            Lines.poly(x0, y0, 4, 13f, 45f);
+        }
         Lines.stroke(1f);
 
         Draw.z(prevZ);

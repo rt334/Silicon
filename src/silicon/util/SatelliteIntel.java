@@ -157,6 +157,56 @@ public class SatelliteIntel {
         if (team != null) map.remove(team);
     }
 
+    /**
+     * 聚合某队**全部信号编码**下当前仍有效的敌方卫星（去重写入 {@code out}）。
+     * <p>
+     * 供卫星控制台的「轨道战术雷达」与「敌情监视」页使用：拦截塔只消费自己绑定的单条编码，
+     * 而控制台是全队轨道指挥终端，需要把本队全部定位器汇集来的天基威胁汇总到一张态势图上。
+     */
+    public static Seq<Unit> getAllForTeam(Team team, float now, Seq<Unit> out) {
+        out.clear();
+        if (team == null) return out;
+        ObjectMap<String, Group> byCode = map.get(team);
+        if (byCode == null) return out;
+        for (ObjectMap.Entry<String, Group> e : byCode) {
+            e.value.rebuild(now);
+            for (Unit u : e.value.merged) {
+                if (!out.contains(u)) {
+                    out.add(u);
+                    if (out.size >= MAX_ENTRIES) return out;
+                }
+            }
+        }
+        return out;
+    }
+
+    /** 查询本队哪些信号编码当前正在上报该敌方卫星（写入 {@code out}，供敌情列表显示情报来源编码） */
+    public static void collectCodesForUnit(Team team, Unit unit, float now, Seq<String> out) {
+        out.clear();
+        if (team == null || unit == null) return;
+        ObjectMap<String, Group> byCode = map.get(team);
+        if (byCode == null) return;
+        for (ObjectMap.Entry<String, Group> e : byCode) {
+            e.value.rebuild(now);
+            if (e.value.merged.contains(unit)) {
+                out.add(e.key);
+            }
+        }
+    }
+
+    /** 本队当前仍有活跃（未过期）情报贡献的定位器总数（跨全部编码） */
+    public static int activePublisherCount(Team team, float now) {
+        if (team == null) return 0;
+        ObjectMap<String, Group> byCode = map.get(team);
+        if (byCode == null) return 0;
+        int count = 0;
+        for (ObjectMap.Entry<String, Group> e : byCode) {
+            e.value.rebuild(now);
+            count += e.value.byPublisher.size;
+        }
+        return count;
+    }
+
     /** 换图/读档时整体清空（由 SatelliteManager 的重置路径调用） */
     public static void clear() {
         map.clear();

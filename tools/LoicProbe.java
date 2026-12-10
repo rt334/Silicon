@@ -142,6 +142,138 @@ public class LoicProbe {
             check("SatelliteIntel.clearPublisher 存在",
                     intel.getDeclaredMethod("clearPublisher", mindustry.game.Team.class, String.class, long.class) != null,
                     "N:N 按发布者撤稿");
+            check("SatelliteIntel.getAllForTeam 存在",
+                    intel.getDeclaredMethod("getAllForTeam", mindustry.game.Team.class, float.class, arc.struct.Seq.class) != null,
+                    "全队敌情聚合");
+
+            Class<?> dlg = Class.forName("silicon.ui.SatelliteConsoleDialog");
+            check("SatelliteConsoleDialog 类可加载", true, dlg.getName());
+            check("SatelliteConsoleDialog 继承 BaseDialog",
+                    dlg.getSuperclass().getName().equals("mindustry.ui.dialogs.BaseDialog"),
+                    "父类 = " + dlg.getSuperclass().getName());
+
+            Class<?> traj = Class.forName("silicon.util.SatelliteTrajectory");
+            Method togglePin = traj.getDeclaredMethod("togglePin", int.class);
+            Method isPinned = traj.getDeclaredMethod("isPinned", int.class);
+            Method clearPins = traj.getDeclaredMethod("clearPins");
+            clearPins.invoke(null);
+            boolean p1 = (Boolean) togglePin.invoke(null, 4242);
+            boolean p2 = (Boolean) isPinned.invoke(null, 4242);
+            boolean p3 = (Boolean) togglePin.invoke(null, 4242);
+            check("SatelliteTrajectory 轨迹钉选开关正常", p1 && p2 && !p3, "on=" + p1 + " get=" + p2 + " off=" + p3);
+
+            Class<?> mgr = Class.forName("silicon.util.SatelliteManager");
+            check("SatelliteManager.rebindSignal 存在",
+                    mgr.getDeclaredMethod("rebindSignal", mindustry.game.Team.class, int.class, String.class) != null,
+                    "在轨重绑信号");
+            check("SatelliteManager.setAllLoic 存在",
+                    mgr.getDeclaredMethod("setAllLoic", mindustry.game.Team.class, Boolean.class, Boolean.class) != null,
+                    "全域 LOIC 火控");
+
+            // 3b) 真实类行为断言：orbitAllowed 矩阵 / fuelFor / fuzzyMatch / ORBIT_LOCK_FACTOR
+            int TYPE_SIG = silicon.world.blocks.satellite.SatelliteLauncher.TYPE_SIGNAL;
+            int TYPE_ION = silicon.world.blocks.satellite.SatelliteLauncher.TYPE_ION;
+            int LEO = silicon.world.blocks.satellite.SatelliteConsole.ORBIT_LEO;
+            int MEO = silicon.world.blocks.satellite.SatelliteConsole.ORBIT_MEO;
+            int GEO = silicon.world.blocks.satellite.SatelliteConsole.ORBIT_GEO;
+            int SSO = silicon.world.blocks.satellite.SatelliteConsole.ORBIT_SSO;
+
+            boolean orbitMatrixOk =
+                    silicon.world.blocks.satellite.SatelliteConsole.orbitAllowed(TYPE_SIG, LEO)
+                    && silicon.world.blocks.satellite.SatelliteConsole.orbitAllowed(TYPE_SIG, MEO)
+                    && silicon.world.blocks.satellite.SatelliteConsole.orbitAllowed(TYPE_SIG, GEO)
+                    && !silicon.world.blocks.satellite.SatelliteConsole.orbitAllowed(TYPE_SIG, SSO)
+                    && silicon.world.blocks.satellite.SatelliteConsole.orbitAllowed(TYPE_ION, LEO)
+                    && !silicon.world.blocks.satellite.SatelliteConsole.orbitAllowed(TYPE_ION, MEO)
+                    && !silicon.world.blocks.satellite.SatelliteConsole.orbitAllowed(TYPE_ION, GEO)
+                    && !silicon.world.blocks.satellite.SatelliteConsole.orbitAllowed(TYPE_ION, SSO);
+            check("真实 SatelliteConsole.orbitAllowed 8格矩阵正确", orbitMatrixOk, "SIG=LEO/MEO/GEO, ION=LEO");
+
+            boolean fuelOk = silicon.world.blocks.satellite.SatelliteConsole.fuelFor(LEO) == 1000
+                    && silicon.world.blocks.satellite.SatelliteConsole.fuelFor(MEO) == 2500
+                    && silicon.world.blocks.satellite.SatelliteConsole.fuelFor(GEO) == 5000
+                    && silicon.world.blocks.satellite.SatelliteConsole.fuelFor(SSO) == 8000
+                    && silicon.world.blocks.satellite.SatelliteConsole.fuelFor(-1) == 1000
+                    && silicon.world.blocks.satellite.SatelliteConsole.fuelFor(99) == 8000;
+            check("真实 SatelliteConsole.fuelFor 映射与夹取正确", fuelOk, "1000/2500/5000/8000");
+
+            boolean fuzzyOk = silicon.world.blocks.satellite.SatelliteConsole.fuzzyMatch("A1B2", "ab")
+                    && !silicon.world.blocks.satellite.SatelliteConsole.fuzzyMatch("A1B2", "ba")
+                    && silicon.world.blocks.satellite.SatelliteConsole.fuzzyMatch("A1B2", "");
+            check("真实 SatelliteConsole.fuzzyMatch 子序列匹配正确", fuzzyOk, "A1B2~ab");
+
+            float[] lockFactors = silicon.world.blocks.defense.AsatInterceptor.ORBIT_LOCK_FACTOR;
+            boolean factorOk = lockFactors != null && lockFactors.length == 4
+                    && lockFactors[LEO] == 1f && lockFactors[MEO] == 1.5f
+                    && lockFactors[GEO] == 2.5f && lockFactors[SSO] == 1f;
+            check("真实 AsatInterceptor.ORBIT_LOCK_FACTOR = {1, 1.5, 2.5, 1}", factorOk,
+                    java.util.Arrays.toString(lockFactors));
+
+            // 3c) 真实 SatelliteIntel N:N 运行期断言（用真实 UnitEntity，绕开完整引擎启动）
+            if (Vars.content == null) Vars.content = new ContentLoader();
+            if (mindustry.gen.Groups.build == null) mindustry.gen.Groups.init();
+            silicon.util.SatelliteIntel.clear();
+            Field addedField = mindustry.gen.UnitEntity.class.getDeclaredField("added");
+            addedField.setAccessible(true);
+            mindustry.gen.UnitEntity eu1 = mindustry.gen.UnitEntity.create();
+            eu1.id = 7001; eu1.team = mindustry.game.Team.crux; eu1.health = 400f; eu1.dead = false; addedField.setBoolean(eu1, true);
+            mindustry.gen.UnitEntity eu2 = mindustry.gen.UnitEntity.create();
+            eu2.id = 7002; eu2.team = mindustry.game.Team.crux; eu2.health = 400f; eu2.dead = false; addedField.setBoolean(eu2, true);
+            mindustry.gen.UnitEntity eu3 = mindustry.gen.UnitEntity.create();
+            eu3.id = 7003; eu3.team = mindustry.game.Team.crux; eu3.health = 400f; eu3.dead = false; addedField.setBoolean(eu3, true);
+
+            arc.struct.Seq<mindustry.gen.Unit> s1 = arc.struct.Seq.with(eu1, eu2);
+            arc.struct.Seq<mindustry.gen.Unit> s2 = arc.struct.Seq.with(eu2, eu3);
+            silicon.util.SatelliteIntel.publish(mindustry.game.Team.sharded, "AAAA", 11L, s1, 100f);
+            silicon.util.SatelliteIntel.publish(mindustry.game.Team.sharded, "AAAA", 22L, s2, 150f);
+            arc.struct.Seq<mindustry.gen.Unit> merged = silicon.util.SatelliteIntel.get(mindustry.game.Team.sharded, "AAAA", 200f);
+            check("真实 SatelliteIntel N:N 同编码合并去重",
+                    merged.size == 3 && merged.contains(eu1) && merged.contains(eu2) && merged.contains(eu3),
+                    "size=" + merged.size);
+            arc.struct.Seq<mindustry.gen.Unit> expired = silicon.util.SatelliteIntel.get(mindustry.game.Team.sharded, "AAAA", 281f);
+            check("真实 SatelliteIntel STALE_TICKS(180) 仅剔除过期发布者",
+                    expired.size == 2 && !expired.contains(eu1) && expired.contains(eu2) && expired.contains(eu3),
+                    "size=" + expired.size);
+            silicon.util.SatelliteIntel.publish(mindustry.game.Team.sharded, "BBBB", 33L, arc.struct.Seq.with(eu2), 281f);
+            arc.struct.Seq<mindustry.gen.Unit> allTeam = new arc.struct.Seq<>();
+            silicon.util.SatelliteIntel.getAllForTeam(mindustry.game.Team.sharded, 281f, allTeam);
+            arc.struct.Seq<String> hitCodes = new arc.struct.Seq<>();
+            silicon.util.SatelliteIntel.collectCodesForUnit(mindustry.game.Team.sharded, eu2, 281f, hitCodes);
+            int activePubs = silicon.util.SatelliteIntel.activePublisherCount(mindustry.game.Team.sharded, 281f);
+            check("真实 SatelliteIntel 跨编码聚合/反查/活跃发布者计数",
+                    allTeam.size == 2 && hitCodes.size == 2 && hitCodes.contains("AAAA") && hitCodes.contains("BBBB") && activePubs == 2,
+                    "all=" + allTeam.size + " codes=" + hitCodes + " pubs=" + activePubs);
+            silicon.util.SatelliteIntel.clearPublisher(mindustry.game.Team.sharded, "AAAA", 22L);
+            check("真实 SatelliteIntel.clearPublisher 单发布者撤稿隔离",
+                    silicon.util.SatelliteIntel.get(mindustry.game.Team.sharded, "AAAA", 281f).isEmpty()
+                            && silicon.util.SatelliteIntel.get(mindustry.game.Team.sharded, "BBBB", 281f).size == 1,
+                    "AAAA=0 BBBB=1");
+            silicon.util.SatelliteIntel.clear();
+
+            // 3d) 真实 SatelliteManager.restoreRecord + encodeState / applyState 联机镜像往返
+            silicon.util.SatelliteManager.reset();
+            silicon.util.SatelliteManager.restoreRecord(mindustry.game.Team.sharded, 8001, 2, LEO, "AAAA", 0.375f, TYPE_ION, 2.5f, false, true);
+            silicon.util.SatelliteManager.restoreRecord(mindustry.game.Team.sharded, 8002, 4, GEO, "BBBB", 0.75f, TYPE_SIG, 5f, true, false);
+            Method enc = mgr.getDeclaredMethod("encodeState", mindustry.game.Team.class);
+            enc.setAccessible(true);
+            // encodeState 需要 Vars.net 非空以读 readyCount（或 isAuthority），无头下先挂个空 Net 实例
+            if (Vars.net == null) Vars.net = new mindustry.net.Net(null);
+            String wire = (String) enc.invoke(null, mindustry.game.Team.sharded);
+            silicon.util.SatelliteManager.reset();
+            silicon.util.SatelliteManager.applyState(wire);
+            arc.struct.Seq<silicon.util.SatelliteManager.SatelliteRecord> mirror =
+                    silicon.util.SatelliteManager.satellites(mindustry.game.Team.sharded);
+            silicon.util.LoicWeapon.State mirrorLoic = silicon.util.LoicWeapon.peekState(8001);
+            boolean wireOk = mirror.size == 2
+                    && mirror.get(0).unitId == 8001 && "AAAA".equals(mirror.get(0).code)
+                    && mirror.get(0).orbit == LEO && mirror.get(0).type == TYPE_ION
+                    && Math.abs(mirror.get(0).phase - 0.375f) < 1e-4f
+                    && mirrorLoic != null && Math.abs(mirrorLoic.ammo - 2.5f) < 1e-4f
+                    && !mirrorLoic.autoFire && mirrorLoic.attackSats
+                    && mirror.get(1).unitId == 8002 && "BBBB".equals(mirror.get(1).code)
+                    && mirror.get(1).orbit == GEO && mirror.get(1).type == TYPE_SIG;
+            check("真实 SatelliteManager encodeState/applyState v4 联机镜像往返", wireOk, "wire=" + wire);
+            silicon.util.SatelliteManager.reset();
         } catch (Throwable t) {
             check("Phase-2 配套反射", false, t.toString());
         }

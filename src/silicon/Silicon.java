@@ -262,6 +262,7 @@ public class Silicon extends Mod {
                 st.attackSats = Integer.parseInt(parts[3].trim()) != 0;
                 Call.clientPacketReliable(p.con, "sat-loic-result",
                         unitId + "|" + (st.autoFire ? 1 : 0) + "|" + (st.attackSats ? 1 : 0));
+                SatelliteManager.broadcastState(p.team());
             } catch (Exception ex) {
                 SiliconLog.err("sat-loic: handler error", ex);
             }
@@ -294,6 +295,57 @@ public class Silicon extends Mod {
                 su.kill();
             } catch (Exception ex) {
                 SiliconLog.err("sat-retire: handler error", ex);
+            }
+        });
+
+        // 在轨卫星重绑信号编码请求（客机 → 服务器）：把本队一颗在轨卫星切到新的存活信号源编码（或解绑）。
+        // 鉴权与 sat-loic 同级：坐标→控制台存在→队伍匹配→enabled→rebindSignal 内校验名册归属与活源。
+        netServer.addPacketHandler("sat-rebind", (p, data) -> {
+            try {
+                String[] parts = data.split("\\|", -1);
+                if (parts.length != 3) return;
+                String[] xy = parts[0].split(",");
+                if (xy.length != 2) return;
+                mindustry.world.Tile tile = world.tile(
+                        Integer.parseInt(xy[0].trim()), Integer.parseInt(xy[1].trim()));
+                if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild)) {
+                    return;
+                }
+                silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb =
+                        (silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild) tile.build;
+                if (cb.team != p.team() || !cb.enabled) return;
+                int unitId = Integer.parseInt(parts[1].trim());
+                String newCode = parts[2].trim();
+                if (!newCode.isEmpty() && !silicon.world.meta.Signal.isValidCode(newCode)) return;
+                SatelliteManager.rebindSignal(p.team(), unitId, newCode);
+            } catch (Exception ex) {
+                SiliconLog.err("sat-rebind: handler error", ex);
+            }
+        });
+
+        // 全域 LOIC 火控批处理请求（客机 → 服务器）：一键停火 / 一键开火 / 全员对星开关。
+        // 协议：tx,ty|auto|sats（-1=不变，0=关，1=开）；服务端广播 sat-state 同步所有同队客机。
+        netServer.addPacketHandler("sat-loic-all", (p, data) -> {
+            try {
+                String[] parts = data.split("\\|", -1);
+                if (parts.length != 3) return;
+                String[] xy = parts[0].split(",");
+                if (xy.length != 2) return;
+                mindustry.world.Tile tile = world.tile(
+                        Integer.parseInt(xy[0].trim()), Integer.parseInt(xy[1].trim()));
+                if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild)) {
+                    return;
+                }
+                silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb =
+                        (silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild) tile.build;
+                if (cb.team != p.team() || !cb.enabled) return;
+                int autoCode = Integer.parseInt(parts[1].trim());
+                int satsCode = Integer.parseInt(parts[2].trim());
+                Boolean autoVal = autoCode < 0 ? null : (autoCode != 0);
+                Boolean satsVal = satsCode < 0 ? null : (satsCode != 0);
+                SatelliteManager.setAllLoic(p.team(), autoVal, satsVal);
+            } catch (Exception ex) {
+                SiliconLog.err("sat-loic-all: handler error", ex);
             }
         });
 

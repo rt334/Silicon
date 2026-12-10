@@ -165,6 +165,7 @@ public class SatelliteManager {
         producingTypeMirror.clear();
         SatelliteIntel.clear(); // 定位情报同样按世界生命周期清理（换图/读档后旧坐标无意义）
         LoicWeapon.clear();     // 清空旧局内存状态表（读档时后续由 SatelliteConsole v4 存档块恢复名册再懒加载）
+        SatelliteTrajectory.clearPins(); // 清空旧局钉选轨迹，避免跨图残留 unitId
     }
 
     /** 世界加载完成后对账（WorldLoadEvent + app.post 延迟一拍 + 控制器节流兜底）。
@@ -801,6 +802,61 @@ public class SatelliteManager {
             if (sb.signal != null && code.equals(sb.signal.name)) return sb.channel;
         }
         return -1;
+    }
+
+    /**
+     * 在轨重绑信号编码（权威端调用）：允许把已在轨的本队卫星重新指派到另一条**存活信号源**的编码
+     * （或传空串解绑），并按新编码的当前信号源刷新其固化信道。
+     * <p>
+     * 为什么需要：原先编码发射时写死，地面信号源一旦被打掉并换了新编码，天上昂贵的卫星只能
+     * 一直显示「(静默)」直到退役；在轨重绑让玩家可以在控制台把失联卫星切回可用网络。
+     *
+     * @return true = 已更新并广播；false = 目标不存在或新编码无效/无存活源
+     */
+    public static boolean rebindSignal(Team team, int unitId, String newCode) {
+        if (!isAuthority() || team == null) return false;
+        Seq<SatelliteRecord> list = satRecords.get(team);
+        if (list == null) return false;
+        SatelliteRecord target = list.find(r -> r.unitId == unitId);
+        if (target == null) return false;
+        if (newCode == null || newCode.isEmpty()) {
+            target.code = null;
+            target.channel = -1;
+        } else {
+            if (!silicon.world.meta.Signal.isValidCode(newCode)) return false;
+            if (!SignalChannel.hasLiveSource(team, newCode)) return false;
+            target.code = newCode;
+            target.channel = resolveChannel(team, newCode);
+        }
+        broadcastState(team);
+        return true;
+    }
+
+    /**
+     * 全域 LOIC 武器火控批处理（权威端调用）：一键切换本队全部在轨离子炮的「自动开火」或「对星」开关。
+     *
+     * @param autoFire   null = 保持不变，否则统一设为该值
+     * @param attackSats null = 保持不变，否则统一设为该值
+     * @return 受影响的 LOIC 数量
+     */
+    public static int setAllLoic(Team team, Boolean autoFire, Boolean attackSats) {
+        if (!isAuthority() || team == null) return 0;
+        int changed = 0;
+        for (SatelliteRecord r : satellites(team)) {
+            if (r.type != SatelliteLauncher.TYPE_ION) continue;
+            LoicWeapon.State st = LoicWeapon.state(r.unitId);
+            if (autoFire != null) {
+                st.autoFire = autoFire;
+                r.loicAutoFire = autoFire;
+            }
+            if (attackSats != null) {
+                st.attackSats = attackSats;
+                r.loicAttackSats = attackSats;
+            }
+            changed++;
+        }
+        if (changed > 0) broadcastState(team);
+        return changed;
     }
 
     /**
