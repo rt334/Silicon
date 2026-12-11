@@ -152,6 +152,15 @@ public class LoicProbe {
                     dlg.getSuperclass().getName().equals("mindustry.ui.dialogs.BaseDialog"),
                     "父类 = " + dlg.getSuperclass().getName());
 
+            Class<?> launcherDlg = Class.forName("silicon.ui.SatelliteLauncherDialog");
+            check("SatelliteLauncherDialog 类可加载", true, launcherDlg.getName());
+            check("SatelliteLauncherDialog 继承 BaseDialog",
+                    launcherDlg.getSuperclass().getName().equals("mindustry.ui.dialogs.BaseDialog"),
+                    "父类 = " + launcherDlg.getSuperclass().getName());
+
+            Class<?> theme = Class.forName("silicon.ui.SatelliteUiTheme");
+            check("SatelliteUiTheme 类可加载（无头静态初始化安全）", true, theme.getName());
+
             Class<?> traj = Class.forName("silicon.util.SatelliteTrajectory");
             Method togglePin = traj.getDeclaredMethod("togglePin", int.class);
             Method isPinned = traj.getDeclaredMethod("isPinned", int.class);

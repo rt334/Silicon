@@ -10,10 +10,8 @@ import arc.graphics.g2d.Lines;
 import arc.math.Angles;
 import arc.math.Mathf;
 import arc.scene.Element;
-import arc.scene.ui.ButtonGroup;
 import arc.scene.ui.Image;
 import arc.scene.ui.Label;
-import arc.scene.ui.TextButton;
 import arc.scene.ui.layout.Table;
 import arc.struct.Seq;
 import arc.util.Time;
@@ -24,11 +22,8 @@ import mindustry.graphics.Layer;
 import java.util.Locale;
 import mindustry.content.Items;
 import mindustry.content.Liquids;
-import mindustry.ctype.UnlockableContent;
 import mindustry.gen.Building;
-import mindustry.gen.Call;
 import mindustry.gen.Groups;
-import mindustry.gen.Tex;
 import mindustry.graphics.Pal;
 import mindustry.type.Item;
 import mindustry.type.ItemStack;
@@ -39,6 +34,8 @@ import mindustry.Vars;
 import mindustry.world.Block;
 import mindustry.world.meta.Stat;
 import mindustry.world.meta.StatUnit;
+import silicon.ui.SatelliteLauncherDialog;
+import silicon.ui.SatelliteUiTheme;
 import silicon.util.MessageSystem;
 import silicon.util.SatelliteManager;
 import silicon.world.blocks.signal.SignalChannel;
@@ -482,31 +479,23 @@ public class SatelliteLauncher extends Block {
             }
         }
 
-        /** 配置面板：选择卫星种类（生产所需种类）。面板底色与其它信号类方块一致（Styles.grayPanel） */
+        /** 点击方块直接打开卫星发射中枢终端窗口（与卫星控制台一致） */
         @Override
         public void buildConfiguration(Table table) {
             table.clearChildren();
-            table.table(Styles.grayPanel, t -> {
-                t.top();
-                ButtonGroup<TextButton> group = new ButtonGroup<>();
-                TextButton signalBtn = new TextButton(Core.bundle.get("block.silicon-satellite-launcher.type.signal"), Styles.flatTogglet);
-                signalBtn.setChecked(selectedType == TYPE_SIGNAL);
-                // configure 同步（服务器权威下发，各端选中类型一致）；乐观先设本地保证即时反馈
-                signalBtn.clicked(() -> { selectedType = TYPE_SIGNAL; configure(TYPE_SIGNAL); });
-                group.add(signalBtn);
-                t.add(signalBtn).size(200f, 44f).pad(3f);
-                t.row();
-                // 近地轨道离子炮（LOIC）：正常模式可用的对地武器卫星，轨道被限定在 LEO（见 TYPE_ION 注释）
-                TextButton ionBtn = new TextButton(Core.bundle.get("block.silicon-satellite-launcher.type.ion"), Styles.flatTogglet);
-                ionBtn.setChecked(selectedType == TYPE_ION);
-                ionBtn.clicked(() -> { selectedType = TYPE_ION; configure(TYPE_ION); });
-                group.add(ionBtn);
-                t.add(ionBtn).size(200f, 44f).pad(3f);
-                t.row();
-            });
+            table.top();
+            if (Vars.control != null && Vars.control.input != null) {
+                Vars.control.input.config.hideConfig();
+            }
+            openDialog();
         }
 
-        /** 选中面板（按原版空军工厂样式）：需求材料+石油（图标+数量角标下边缘居中）、进度条、石油条、电力条（长度与原版 bar 一致） */
+        /** 打开卫星发射中枢终端窗口 */
+        public void openDialog() {
+            new SatelliteLauncherDialog(this).show();
+        }
+
+        /** 选中面板（与控制台终端配色对齐）：当前载荷、需求材料+石油、制造进度条、石油条、缓冲电力条 */
         @Override
         public void display(Table table) {
             super.display(table);
@@ -514,6 +503,19 @@ public class SatelliteLauncher extends Block {
             // info 表撑满面板宽度，使各 bar 长度与原版（生命值等）bar 一致，而非随物品行宽度变化
             table.table(info -> {
                 info.left();
+                info.label(() -> {
+                    boolean locked = produced || progress > 0f;
+                    int type = locked ? lockedType : selectedType;
+                    String typeKey = type == TYPE_ION
+                            ? "block.silicon-satellite-console.type.short.ion"
+                            : "block.silicon-satellite-console.type.short.signal";
+                    String name = Core.bundle.get(typeKey);
+                    if (locked) {
+                        return "[#ffb35c]" + Core.bundle.format("block.silicon-satellite-console.type.locked", name) + "[]";
+                    }
+                    return "[#6fd8ff]" + Core.bundle.format("block.silicon-satellite-launcher.type.current", name) + "[]";
+                }).left().padBottom(4f);
+                info.row();
                 // 需求材料 + 石油（图标横排，需求数量角标覆盖在物品下边缘居中；切换种类即时重建）
                 info.add(materialTable);
                 info.row();
@@ -526,7 +528,7 @@ public class SatelliteLauncher extends Block {
                             return produced ? Core.bundle.get("block.silicon-satellite-launcher.ready")
                                     : Core.bundle.format("block.silicon-satellite-launcher.progress", (int) (Math.min(1f, progress / total) * 100f));
                         },
-                        () -> produced ? Pal.accent : Pal.ammo,
+                        () -> produced ? SatelliteUiTheme.COL_OK : SatelliteUiTheme.COL_CYAN,
                         () -> {
                             float total = produceTime(progress > 0f || produced ? lockedType : selectedType);
                             return produced ? 1f : Math.min(1f, progress / total);
@@ -536,7 +538,7 @@ public class SatelliteLauncher extends Block {
                 // 石油储备条（储量到最高轨道需求；实际发射消耗按控制台所选轨道）
                 info.add(new Bar(
                         () -> Core.bundle.format("block.silicon-satellite-launcher.fuel", (int) liquids.get(Liquids.oil), OIL_CAPACITY),
-                        () -> Pal.ammo,
+                        () -> SatelliteUiTheme.COL_AMBER,
                         () -> Math.min(1f, liquids.get(Liquids.oil) / OIL_CAPACITY)))
                         .height(18f).growX().padTop(8f);
                 info.row();
@@ -599,9 +601,8 @@ public class SatelliteLauncher extends Block {
             }).padRight(4f);
         }
 
-        /** 刷新石油需求显示轨道：找绑定本中枢的控制台（与控制台侧 boundHub 判定完全对称——
-         *  信号有效、控制台自身在信号范围内、且本中枢为其信号"地面覆盖"内唯一中枢），取其所选轨道 */
-        void refreshDisplayOrbit() {
+        /** 查找绑定本中枢的唯一卫星控制台（与控制台侧 boundHub 判定对称），同时刷新石油显示轨道 */
+        public SatelliteConsole.SatelliteConsoleBuild findBoundConsole() {
             displayOrbit = -1;
             for (Building b : Groups.build) {
                 if (!(b instanceof SatelliteConsole.SatelliteConsoleBuild cb) || cb.team != team) continue;
@@ -609,11 +610,17 @@ public class SatelliteLauncher extends Block {
                 if (sig == null || sig.isEmpty()) continue;
                 if (!SignalChannel.inSignalRange(team, sig, cb.x, cb.y)) continue;
                 Seq<SatelliteLauncher.SatelliteLauncherBuild> hubs = SatelliteManager.hubsInSignal(team, sig);
-                if (hubs.size == 1 && hubs.first() == this) {
+                if (hubs.size == 1 && hubs.first() == this && SatelliteManager.consolesInSignal(team, sig) == 1) {
                     displayOrbit = cb.selectedOrbit;
-                    return;
+                    return cb;
                 }
             }
+            return null;
+        }
+
+        /** 刷新石油需求显示轨道 */
+        void refreshDisplayOrbit() {
+            findBoundConsole();
         }
 
         /** 供蓝图/复制粘贴带走所选卫星种类 */

@@ -383,7 +383,7 @@ public class SatelliteConsole extends Block {
         }
 
         /** 打开卫星任务控制终端窗口 */
-        void openDialog() {
+        public void openDialog() {
             new SatelliteConsoleDialog(this).show();
         }
 

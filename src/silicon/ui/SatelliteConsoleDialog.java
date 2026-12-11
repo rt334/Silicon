@@ -10,13 +10,11 @@ import arc.graphics.g2d.TextureRegion;
 import arc.input.KeyCode;
 import arc.math.Mathf;
 import arc.math.geom.Rect;
-import arc.math.geom.Vec2;
 import arc.scene.Element;
 import arc.scene.event.InputEvent;
 import arc.scene.event.InputListener;
 import arc.scene.event.Touchable;
 import arc.scene.style.Drawable;
-import arc.scene.style.TextureRegionDrawable;
 import arc.scene.ui.ButtonGroup;
 import arc.scene.ui.Image;
 import arc.scene.ui.Label;
@@ -90,33 +88,32 @@ public class SatelliteConsoleDialog extends BaseDialog {
     private static final int FILTER_ION = 2;
     private static final int FILTER_MUTED = 3;
 
-    // —— 轨道任务控制终端配色 ——
-    private static final Color BG_DECK = Color.valueOf("0c131c");
-    private static final Color BG_CARD = Color.valueOf("131d29");
-    private static final Color BG_CARD_ALT = Color.valueOf("182536");
-    private static final Color BG_HEADER = Color.valueOf("101a26");
-    private static final Color BG_RADAR = Color.valueOf("070d14");
-    private static final Color COL_CYAN = Color.valueOf("6fd8ff");
-    private static final Color COL_AMBER = Color.valueOf("ffb35c");
-    private static final Color COL_CRIMSON = Color.valueOf("ff5a4a");
-    private static final Color COL_OK = Color.valueOf("66e38f");
-    private static final Color COL_DIM = Color.valueOf("7c8ea3");
-    private static final Color COL_GRID = Color.valueOf("21384f");
-    private static final Color COL_MAP_TINT = Color.valueOf("3f617c");
+    // —— 轨道任务控制终端配色（与 SatelliteLauncherDialog 共享 SatelliteUiTheme）——
+    private static final Color BG_DECK = SatelliteUiTheme.BG_DECK;
+    private static final Color BG_CARD = SatelliteUiTheme.BG_CARD;
+    private static final Color BG_CARD_ALT = SatelliteUiTheme.BG_CARD_ALT;
+    private static final Color BG_HEADER = SatelliteUiTheme.BG_HEADER;
+    private static final Color BG_RADAR = SatelliteUiTheme.BG_RADAR;
+    private static final Color COL_CYAN = SatelliteUiTheme.COL_CYAN;
+    private static final Color COL_AMBER = SatelliteUiTheme.COL_AMBER;
+    private static final Color COL_CRIMSON = SatelliteUiTheme.COL_CRIMSON;
+    private static final Color COL_OK = SatelliteUiTheme.COL_OK;
+    private static final Color COL_DIM = SatelliteUiTheme.COL_DIM;
+    private static final Color COL_GRID = SatelliteUiTheme.COL_GRID;
+    private static final Color COL_MAP_TINT = SatelliteUiTheme.COL_MAP_TINT;
 
-    // 懒加载 Drawable：不得在静态初始化期访问 Tex.whiteui（无头探针/服务端环境 Tex 未加载）
     private static Drawable bgDeck, bgCard, bgCardAlt, bgHeader, bgRadar, bgAccentCyan, bgAccentCrimson;
 
     private static void ensureSkins() {
         if (bgDeck != null) return;
-        TextureRegionDrawable white = (TextureRegionDrawable) Tex.whiteui;
-        bgDeck = white.tint(BG_DECK);
-        bgCard = white.tint(BG_CARD);
-        bgCardAlt = white.tint(BG_CARD_ALT);
-        bgHeader = white.tint(BG_HEADER);
-        bgRadar = white.tint(BG_RADAR);
-        bgAccentCyan = white.tint(COL_CYAN.cpy().a(0.18f));
-        bgAccentCrimson = white.tint(COL_CRIMSON.cpy().a(0.18f));
+        SatelliteUiTheme.ensureSkins();
+        bgDeck = SatelliteUiTheme.bgDeck();
+        bgCard = SatelliteUiTheme.bgCard();
+        bgCardAlt = SatelliteUiTheme.bgCardAlt();
+        bgHeader = SatelliteUiTheme.bgHeader();
+        bgRadar = SatelliteUiTheme.bgRadar();
+        bgAccentCyan = SatelliteUiTheme.bgAccentCyan();
+        bgAccentCrimson = SatelliteUiTheme.bgAccentCrimson();
     }
 
     private final SatelliteConsole.SatelliteConsoleBuild console;
@@ -954,7 +951,7 @@ public class SatelliteConsoleDialog extends BaseDialog {
     }
 
     private static String checkPill(boolean ok, String key) {
-        return (ok ? "[#66e38f]✓ " : "[#ff5a4a]✗ ") + Core.bundle.get(key) + "[]";
+        return SatelliteUiTheme.checkPill(ok, key);
     }
 
     private void rebuildSourceButtons(Table grid, String filter) {
@@ -1542,8 +1539,7 @@ public class SatelliteConsoleDialog extends BaseDialog {
     // =========================================================================
 
     private void panToWorld(float wx, float wy) {
-        if (Vars.control == null || Vars.control.input == null) return;
-        Vars.control.input.panCamera(new Vec2(wx, wy));
+        SatelliteUiTheme.panToWorld(wx, wy);
     }
 
     private void spectateUnit(Unit u) {
@@ -1799,7 +1795,7 @@ public class SatelliteConsoleDialog extends BaseDialog {
             Lines.stroke(1.2f);
             Draw.color(COL_CYAN, 0.55f * parentAlpha);
             Lines.rect(mapX, mapY, mapW, mapH);
-            drawCornerTicks(mapX, mapY, mapW, mapH, Scl.scl(9f));
+            SatelliteUiTheme.drawCornerTicks(mapX, mapY, mapW, mapH, Scl.scl(9f), parentAlpha);
 
             Draw.reset();
             clipEnd();
@@ -1900,23 +1896,6 @@ public class SatelliteConsoleDialog extends BaseDialog {
                     prevWY = Float.NaN;
                 }
             }
-        }
-
-        private void drawCornerTicks(float rx, float ry, float rw, float rh, float len) {
-            Lines.stroke(2f);
-            Draw.color(COL_CYAN, 0.9f * parentAlpha);
-            // 左下
-            Lines.line(rx, ry, rx + len, ry);
-            Lines.line(rx, ry, rx, ry + len);
-            // 右下
-            Lines.line(rx + rw, ry, rx + rw - len, ry);
-            Lines.line(rx + rw, ry, rx + rw, ry + len);
-            // 左上
-            Lines.line(rx, ry + rh, rx + len, ry + rh);
-            Lines.line(rx, ry + rh, rx, ry + rh - len);
-            // 右上
-            Lines.line(rx + rw, ry + rh, rx + rw - len, ry + rh);
-            Lines.line(rx + rw, ry + rh, rx + rw, ry + rh - len);
         }
     }
 }
