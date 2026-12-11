@@ -148,9 +148,12 @@ public class SatelliteLauncherDialog extends BaseDialog {
         float availW = Core.graphics.getWidth() / scl;
         float availH = Core.graphics.getHeight() / scl;
 
-        float totalW = Mathf.clamp(availW * 0.80f, 540f, 1120f);
-        float bodyH = Mathf.clamp(availH * 0.78f, 430f, 740f);
-        boolean wide = totalW >= 700f;
+        // 终端界面按"整屏可读"设计：宽度上限放开到 1600，高度取屏幕高减去顶栏/底栏/边距的
+        // 固定开销（实测约 150），这样常见窗口下一屏就能看完左栏自动检修与右栏三个区块，
+        // 不需要滚动。上限只防止超宽屏上对话框拉得过宽。
+        float totalW = Mathf.clamp(availW * 0.90f, 540f, 1600f);
+        float bodyH = Mathf.clamp(availH - 150f, 430f, 1400f);
+        boolean wide = totalW >= 620f;
 
         cont.clear();
         cont.setBackground(SatelliteUiTheme.bgDeck());
@@ -185,12 +188,16 @@ public class SatelliteLauncherDialog extends BaseDialog {
     private void buildLeftColumn(Table col, float width, float height) {
         col.top();
         col.setBackground(SatelliteUiTheme.bgCard());
-        col.margin(8f);
-        col.defaults().growX().padBottom(6f);
+        col.margin(6f);
+        // 左栏同样包一层 pane：正常窗口下内容高度远小于可见高度（不出现滚动条），
+        // 只有在极小窗口里才会退化成可滚动，避免内容被直接裁掉
+        col.pane(Styles.noBarPane, root -> {
+        root.top();
+        root.defaults().growX().padBottom(4f);
 
         // —— 区块 1：总装舱实时遥测 ——
-        col.table(SatelliteUiTheme.bgCardAlt(), bay -> {
-            bay.margin(8f);
+        root.table(SatelliteUiTheme.bgCardAlt(), bay -> {
+            bay.margin(6f);
             bay.top().left();
 
             bay.table(hdr -> {
@@ -205,10 +212,10 @@ public class SatelliteLauncherDialog extends BaseDialog {
                     return "[#7c8ea3]" + Core.bundle.format("block.silicon-satellite-launcher.ui.bay.next",
                             typeShortName(launcher.selectedType)) + "[]";
                 }).right();
-            }).growX().padBottom(6f).row();
+            }).growX().padBottom(4f).row();
 
             // 总装视口（正方形居中或宽条自适应）
-            float bayH = Mathf.clamp(height * 0.30f, 130f, 200f);
+            float bayH = Mathf.clamp(height * 0.28f, 120f, 180f);
             bay.table(frame -> {
                 frame.setBackground(SatelliteUiTheme.bgRadar());
                 frame.add(new AssemblyBayView()).grow();
@@ -237,8 +244,8 @@ public class SatelliteLauncherDialog extends BaseDialog {
         }).row();
 
         // —— 区块 2：发射储备与四轨道油量矩阵 ——
-        col.table(SatelliteUiTheme.bgCardAlt(), res -> {
-            res.margin(8f);
+        root.table(SatelliteUiTheme.bgCardAlt(), res -> {
+            res.margin(6f);
             res.top().left();
 
             res.table(hdr -> {
@@ -252,7 +259,7 @@ public class SatelliteLauncherDialog extends BaseDialog {
                             : Core.bundle.get("block.silicon-satellite-launcher.ui.reserves.max8k");
                     return "[#7c8ea3]" + tag + "[]";
                 }).right();
-            }).growX().padBottom(5f).row();
+            }).growX().padBottom(3f).row();
 
             // 石油储备条（总储量 0~8000，着色按配对轨道或 LEO 达标判断）
             res.add(new Bar(
@@ -260,11 +267,11 @@ public class SatelliteLauncherDialog extends BaseDialog {
                             (int) launcher.liquids.get(Liquids.oil), SatelliteLauncher.OIL_CAPACITY),
                     () -> hasTargetOrbitFuel() ? SatelliteUiTheme.COL_AMBER : SatelliteUiTheme.COL_CRIMSON,
                     () -> Mathf.clamp(launcher.liquids.get(Liquids.oil) / SatelliteLauncher.OIL_CAPACITY)))
-                    .height(20f).growX().padBottom(4f).row();
+                    .height(18f).growX().padBottom(3f).row();
 
             // 四轨道油量门槛一行矩阵
             Label orbitFuelLbl = res.label(() -> formatOrbitFuelMatrix())
-                    .left().wrap().growX().padBottom(6f).get();
+                    .left().wrap().growX().padBottom(3f).get();
             orbitFuelLbl.setFontScale(0.84f);
             res.row();
 
@@ -275,13 +282,14 @@ public class SatelliteLauncherDialog extends BaseDialog {
                     () -> launcher.battery >= SatelliteLauncher.LAUNCH_POWER
                             ? Pal.power : SatelliteUiTheme.COL_CRIMSON,
                     () -> Mathf.clamp(launcher.battery / SatelliteLauncher.LAUNCH_POWER)))
-                    .height(20f).growX().padBottom(6f).row();
+                    .height(18f).growX().padBottom(3f).row();
 
             // 四项就绪胶囊
             Label checkLbl = res.label(() -> formatReadinessChecklist())
                     .left().wrap().growX().get();
             checkLbl.setFontScale(0.88f);
         }).growY().top();
+        }).grow().top();
     }
 
     // =========================================================================
@@ -291,15 +299,15 @@ public class SatelliteLauncherDialog extends BaseDialog {
     private void buildRightColumn(Table col, float width, float height) {
         col.top();
         col.setBackground(SatelliteUiTheme.bgCard());
-        col.margin(8f);
+        col.margin(6f);
 
         col.pane(Styles.noBarPane, root -> {
             root.top().left();
-            root.defaults().growX().padBottom(6f);
+            root.defaults().growX().padBottom(4f);
 
             // —— 区块 1：载荷类型选择 ——
             root.table(SatelliteUiTheme.bgCardAlt(), typeBox -> {
-                typeBox.margin(8f);
+                typeBox.margin(6f);
                 typeBox.top().left();
 
                 typeBox.table(hdr -> {
@@ -312,7 +320,7 @@ public class SatelliteLauncherDialog extends BaseDialog {
                         }
                         return "";
                     }).right();
-                }).growX().padBottom(6f).row();
+                }).growX().padBottom(4f).row();
 
                 typeButtons.clear();
                 typeButtonIds.clear();
@@ -333,7 +341,7 @@ public class SatelliteLauncherDialog extends BaseDialog {
                         group.add(btn);
                         typeButtons.add(btn);
                         typeButtonIds.add(type);
-                        cards.add(btn).minHeight(68f);
+                        cards.add(btn).minHeight(60f);
                     }
                     cards.update(() -> {
                         for (int i = 0; i < typeButtons.size; i++) {
@@ -347,7 +355,7 @@ public class SatelliteLauncherDialog extends BaseDialog {
 
             // —— 区块 2：生产材料需求与库存 ——
             root.table(SatelliteUiTheme.bgCardAlt(), matBox -> {
-                matBox.margin(8f);
+                matBox.margin(6f);
                 matBox.top().left();
 
                 matBox.table(hdr -> {
@@ -359,7 +367,7 @@ public class SatelliteLauncherDialog extends BaseDialog {
                             (int) (SatelliteLauncher.produceTime(launcher.selectedType) / 60f)) + "[]")
                             .left().growX();
                     hdr.label(() -> formatMaterialReadySummary()).right();
-                }).growX().padBottom(6f).row();
+                }).growX().padBottom(4f).row();
 
                 materialRowsTable = new Table();
                 matBox.add(materialRowsTable).growX();
@@ -368,7 +376,7 @@ public class SatelliteLauncherDialog extends BaseDialog {
 
             // —— 区块 3：配对卫星控制台联动 ——
             root.table(SatelliteUiTheme.bgCardAlt(), linkBox -> {
-                linkBox.margin(8f);
+                linkBox.margin(6f);
                 linkBox.top().left();
 
                 linkBox.table(hdr -> {
@@ -397,7 +405,7 @@ public class SatelliteLauncherDialog extends BaseDialog {
                     });
                     openBtn.update(() -> openBtn.setDisabled(boundConsole == null || !boundConsole.isValid()));
                     hdr.add(openBtn).size(104f, 28f);
-                }).growX().padBottom(5f).row();
+                }).growX().padBottom(3f).row();
 
                 Label consoleDetail = linkBox.label(() -> formatConsoleDetails())
                         .left().wrap().growX().get();
