@@ -458,7 +458,7 @@ public class Silicon extends Mod {
 
                 // —— 界面 ——
                 addSection(st, "setting.silicon.group.ui");
-                st.checkPref("universal-junction.newUI", false);
+                st.checkPref("universal-junction.newUI", true);
 
                 // —— 更新 ——
                 addSection(st, "setting.silicon.group.update");

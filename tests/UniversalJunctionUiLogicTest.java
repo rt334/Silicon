@@ -1,0 +1,215 @@
+import silicon.world.blocks.distribution.UniversalJunctionLogic;
+
+import java.util.Arrays;
+
+/**
+ * 万向交叉器 V5 纯逻辑与几何单元测试（无头独立可运行，零 Arc/Mindustry 运行时依赖）。
+ *
+ * 用法：
+ *   javac --release 17 -d /tmp/uj_test src/silicon/world/blocks/distribution/UniversalJunctionLogic.java tests/UniversalJunctionUiLogicTest.java
+ *   java -cp /tmp/uj_test UniversalJunctionUiLogicTest
+ */
+public class UniversalJunctionUiLogicTest {
+    private static int pass = 0;
+    private static int total = 0;
+
+    private static void check(String name, boolean cond, String detail) {
+        total++;
+        if (cond) {
+            pass++;
+            System.out.println("  [PASS] " + name);
+        } else {
+            System.out.println("  [FAIL] " + name + (detail.isEmpty() ? "" : " :: " + detail));
+        }
+    }
+
+    public static void main(String[] args) {
+        // 1. 默认态与三态循环
+        int[][] def = UniversalJunctionLogic.createDefaultLanes();
+        boolean defOk = true;
+        for (int in = 0; in < 4; in++) {
+            for (int out = 0; out < 4; out++) {
+                int expect = (in == out) ? UniversalJunctionLogic.LANE_OFF : UniversalJunctionLogic.LANE_MAIN;
+                if (def[in][out] != expect) defOk = false;
+            }
+        }
+        check("默认放置态为四向均分且不原路回流", defOk, "");
+        check("三态循环 OFF -> MAIN -> OVERFLOW -> OFF",
+                UniversalJunctionLogic.nextLaneCycle(UniversalJunctionLogic.LANE_OFF) == UniversalJunctionLogic.LANE_MAIN
+                        && UniversalJunctionLogic.nextLaneCycle(UniversalJunctionLogic.LANE_MAIN) == UniversalJunctionLogic.LANE_OVERFLOW
+                        && UniversalJunctionLogic.nextLaneCycle(UniversalJunctionLogic.LANE_OVERFLOW) == UniversalJunctionLogic.LANE_OFF,
+                "");
+
+        // 2. 预设与 90° 旋转拓扑正确性
+        int[][] lanes = new int[4][4];
+        UniversalJunctionLogic.applyPreset(lanes, UniversalJunctionLogic.PRESET_STRAIGHT);
+        check("直穿预设：上->下, 右->左, 下->上, 左->右",
+                lanes[0][2] == UniversalJunctionLogic.LANE_MAIN
+                        && lanes[1][3] == UniversalJunctionLogic.LANE_MAIN
+                        && lanes[2][0] == UniversalJunctionLogic.LANE_MAIN
+                        && lanes[3][1] == UniversalJunctionLogic.LANE_MAIN
+                        && UniversalJunctionLogic.countAllActiveLanes(lanes) == 4, "");
+
+        // 自定义非对称拓扑：上->右(主送), 上->下(溢流), 左->上(主送)
+        UniversalJunctionLogic.applyPreset(lanes, UniversalJunctionLogic.PRESET_CLEAR);
+        lanes[0][1] = UniversalJunctionLogic.LANE_MAIN;
+        lanes[0][2] = UniversalJunctionLogic.LANE_OVERFLOW;
+        lanes[3][0] = UniversalJunctionLogic.LANE_MAIN;
+        int[] snap0 = UniversalJunctionLogic.snapshot(lanes);
+
+        UniversalJunctionLogic.rotateClockwise(lanes);
+        check("顺时针旋转 90°：上->右 变为 右->下(主送)", lanes[1][2] == UniversalJunctionLogic.LANE_MAIN, "");
+        check("顺时针旋转 90°：上->下 变为 右->左(溢流)", lanes[1][3] == UniversalJunctionLogic.LANE_OVERFLOW, "");
+        check("顺时针旋转 90°：左->上 变为 上->右(主送)", lanes[0][1] == UniversalJunctionLogic.LANE_MAIN, "");
+
+        UniversalJunctionLogic.rotateClockwise(lanes);
+        UniversalJunctionLogic.rotateClockwise(lanes);
+        UniversalJunctionLogic.rotateClockwise(lanes);
+        check("连续旋转 4 次严格还原原始矩阵", Arrays.equals(snap0, UniversalJunctionLogic.snapshot(lanes)), "");
+
+        // 3. 三态核心路由调度：多主送轮询均分
+        int[][] rLanes = new int[4][4];
+        rLanes[0][1] = UniversalJunctionLogic.LANE_MAIN;
+        rLanes[0][3] = UniversalJunctionLogic.LANE_MAIN;
+        rLanes[0][2] = UniversalJunctionLogic.LANE_OVERFLOW;
+        int[] rrM = new int[4], rrO = new int[4], bc = new int[4];
+        boolean[] blocked = new boolean[4];
+        boolean[] existsAll = {true, true, true, true};
+        boolean[] accAll = {true, true, true, true};
+
+        int o1 = UniversalJunctionLogic.pickOutput(rLanes, 0, existsAll, accAll, rrM, rrO, bc, blocked);
+        int o2 = UniversalJunctionLogic.pickOutput(rLanes, 0, existsAll, accAll, rrM, rrO, bc, blocked);
+        int o3 = UniversalJunctionLogic.pickOutput(rLanes, 0, existsAll, accAll, rrM, rrO, bc, blocked);
+        int o4 = UniversalJunctionLogic.pickOutput(rLanes, 0, existsAll, accAll, rrM, rrO, bc, blocked);
+        check("多条主送严格轮询均分 (1,3,1,3)", o1 == 1 && o2 == 3 && o3 == 1 && o4 == 3 && !blocked[0],
+                "got=" + o1 + "," + o2 + "," + o3 + "," + o4);
+
+        // 4. 主送满载防抖阈值后切溢流 + 主送空出即刻回切
+        boolean[] accMainFull = {true, false, true, false}; // 1 和 3 满载，2(溢流)可用
+        int waitHits = 0;
+        for (int t = 0; t < UniversalJunctionLogic.BLOCK_THRESHOLD - 1; t++) {
+            int out = UniversalJunctionLogic.pickOutput(rLanes, 0, existsAll, accMainFull, rrM, rrO, bc, blocked);
+            if (out == -1 && !blocked[0]) waitHits++;
+        }
+        check("主送暂时满载前 BLOCK_THRESHOLD-1 次防抖等待不误溢流",
+                waitHits == UniversalJunctionLogic.BLOCK_THRESHOLD - 1, "waitHits=" + waitHits);
+
+        int overflowHit = UniversalJunctionLogic.pickOutput(rLanes, 0, existsAll, accMainFull, rrM, rrO, bc, blocked);
+        check("达到堵塞阈值立刻标记堵塞并切向溢流出口(2)",
+                overflowHit == 2 && blocked[0], "out=" + overflowHit + " blocked=" + blocked[0]);
+
+        // 下一刻主送 3 空出 -> 立刻瞬时回切主送 3 并解除堵塞标记
+        boolean[] accMain3Open = {false, false, true, true};
+        int recoverHit = UniversalJunctionLogic.pickOutput(rLanes, 0, existsAll, accMain3Open, rrM, rrO, bc, blocked);
+        check("主送空出即刻无缝回切主送并清除堵塞标志",
+                recoverHit == 3 && !blocked[0] && bc[0] == 0, "out=" + recoverHit + " blocked=" + blocked[0]);
+
+        // 5. 主送方向无己方建筑时无需等待，立即切溢流
+        boolean[] noMainDest = {true, false, true, false}; // 1 和 3 没放方块
+        int[] rrM2 = new int[4], rrO2 = new int[4], bc2 = new int[4];
+        boolean[] blk2 = new boolean[4];
+        int immOut = UniversalJunctionLogic.pickOutput(rLanes, 0, noMainDest, accAll, rrM2, rrO2, bc2, blk2);
+        check("主送无己方目标时立即导流溢流出口", immOut == 2 && blk2[0], "out=" + immOut);
+
+        // 6. 输入方向公平轮询
+        int[] counts = {5, 1, 0, 2};
+        int[] inRobin = {0};
+        int i1 = UniversalJunctionLogic.pickInput(counts, inRobin);
+        counts[i1]--;
+        int i2 = UniversalJunctionLogic.pickInput(counts, inRobin);
+        counts[i2]--;
+        int i3 = UniversalJunctionLogic.pickInput(counts, inRobin);
+        check("输入轮询公平轮流服务(0,1,3)", i1 == 0 && i2 == 1 && i3 == 3, "got=" + i1 + "," + i2 + "," + i3);
+
+        // 7. 旧版 v1/v2 权重无损迁移 & 新旧配置编解码
+        int[][] oldW = {
+                {0, 4, 2, 0}, // 最高4->MAIN, 次高2->OVERFLOW
+                {3, 3, 1, 0}, // 并列3->MAIN, 1->OVERFLOW
+                {2, 2, 2, 2}, // 全相等2->全MAIN
+                {0, 0, 0, 0}  // 全0->全OFF
+        };
+        int[][] migrated = new int[4][4];
+        UniversalJunctionLogic.migrateWeightsToLanes(oldW, migrated);
+        check("旧权重无损迁移：行0(4主/2溢)",
+                migrated[0][0] == 0 && migrated[0][1] == 1 && migrated[0][2] == 2 && migrated[0][3] == 0, "");
+        check("旧权重无损迁移：行1(双3主/1溢)",
+                migrated[1][0] == 1 && migrated[1][1] == 1 && migrated[1][2] == 2 && migrated[1][3] == 0, "");
+        check("旧权重无损迁移：行2(全2均分->全主送)",
+                migrated[2][0] == 1 && migrated[2][1] == 1 && migrated[2][2] == 1 && migrated[2][3] == 1, "");
+        check("旧权重无损迁移：行3(全0->全关闭)",
+                !UniversalJunctionLogic.hasAnyOutput(migrated, 3), "");
+
+        String encoded = UniversalJunctionLogic.encodeConfig(migrated);
+        check("紧凑编码长度 18 且以 L: 开头", encoded.length() == 18 && encoded.startsWith("L:"), encoded);
+
+        int[][] decoded = new int[4][4];
+        check("紧凑编码往返解码完全一致",
+                UniversalJunctionLogic.decodeConfig(encoded, decoded)
+                        && Arrays.equals(UniversalJunctionLogic.snapshot(migrated), UniversalJunctionLogic.snapshot(decoded)), "");
+
+        // 旧版 20 整数字符串自动迁移
+        String legacy20 = "0,4,2,0,3,3,1,0,2,2,2,2,0,0,0,0,2,2,2,2";
+        int[][] decLegacy = new int[4][4];
+        check("旧版 20 值配置串自动无损迁移",
+                UniversalJunctionLogic.decodeConfig(legacy20, decLegacy)
+                        && Arrays.equals(UniversalJunctionLogic.snapshot(migrated), UniversalJunctionLogic.snapshot(decLegacy)), "");
+
+        // 畸形输入安全拦截
+        check("畸形配置字符串安全返回 false",
+                !UniversalJunctionLogic.decodeConfig("L:0123", decoded)
+                        && !UniversalJunctionLogic.decodeConfig("bad,input", decoded)
+                        && !UniversalJunctionLogic.decodeConfig(null, decoded), "");
+
+        // 8. 零分配 16 槽实时流向环形缓存
+        UniversalJunctionLogic.LiveFlowTracker<String> flow = new UniversalJunctionLogic.LiveFlowTracker<>();
+        flow.recordInbound(0, "silicon", 100f);
+        check("入料记录后立即查询到最近来料物品",
+                "silicon".equals(flow.recentInputItem(0, 120f)), "");
+        flow.recordMove(0, 1, UniversalJunctionLogic.LANE_MAIN, "silicon", 130f);
+        flow.recordMove(3, 2, UniversalJunctionLogic.LANE_OVERFLOW, "copper", 150f);
+        check("按内部传送带查询对应真实物资",
+                "silicon".equals(flow.recentLaneItem(0, 1, 160f, false))
+                        && "copper".equals(flow.recentLaneItem(3, 2, 160f, false)), "");
+        check("自动预选最近活跃来料方向 (=3)",
+                flow.mostRecentActiveInput(160f) == 3, "");
+        check("超过 3 秒记忆窗口后回落空载 (null)",
+                flow.recentInputItem(0, 130f + UniversalJunctionLogic.LIVE_ITEM_MEMORY_TICKS + 1f) == null
+                        && flow.mostRecentActiveInput(150f + UniversalJunctionLogic.LIVE_ITEM_MEMORY_TICKS + 1f) == -1, "");
+
+        // 9. 3×3 微距舞台命中测试与底部 [主|溢|关] 按钮条命中
+        float cx = 250f, cy = 250f, cHalf = 105f, kOff = 175f, kHalf = 57.5f;
+        check("命中中央交叉器 -> HIT_CENTER",
+                UniversalJunctionLogic.hitTestMacroStage(250f, 250f, cx, cy, cHalf, kOff, kHalf, kHalf) == UniversalJunctionLogic.HIT_CENTER, "");
+        check("命中四周卡片 -> 上/右/下/左",
+                UniversalJunctionLogic.hitTestMacroStage(250f, 425f, cx, cy, cHalf, kOff, kHalf, kHalf) == 0
+                        && UniversalJunctionLogic.hitTestMacroStage(425f, 250f, cx, cy, cHalf, kOff, kHalf, kHalf) == 1
+                        && UniversalJunctionLogic.hitTestMacroStage(250f, 75f, cx, cy, cHalf, kOff, kHalf, kHalf) == 2
+                        && UniversalJunctionLogic.hitTestMacroStage(75f, 250f, cx, cy, cHalf, kOff, kHalf, kHalf) == 3, "");
+        check("角落空白 -> HIT_NONE",
+                UniversalJunctionLogic.hitTestMacroStage(30f, 30f, cx, cy, cHalf, kOff, kHalf, kHalf) == UniversalJunctionLogic.HIT_NONE, "");
+
+        // 卡片中心 (425, 250), 半宽 57.5 -> X 范围 [367.5, 482.5], 底部条 Y 范围 [192.5, 231.6]
+        float stripH = kHalf * 2f * 0.34f;
+        check("底部三段条精准命中 [主 | 溢 | 关]",
+                UniversalJunctionLogic.hitTestLaneStrip(380f, 205f, 425f, 250f, kHalf, kHalf, stripH) == UniversalJunctionLogic.LANE_MAIN
+                        && UniversalJunctionLogic.hitTestLaneStrip(425f, 205f, 425f, 250f, kHalf, kHalf, stripH) == UniversalJunctionLogic.LANE_OVERFLOW
+                        && UniversalJunctionLogic.hitTestLaneStrip(470f, 205f, 425f, 250f, kHalf, kHalf, stripH) == UniversalJunctionLogic.LANE_OFF, "");
+        check("卡片上半区不触发底部按钮条 (返回 -1 用于切换来料方向)",
+                UniversalJunctionLogic.hitTestLaneStrip(425f, 270f, 425f, 250f, kHalf, kHalf, stripH) == -1, "");
+
+        // 10. 贝塞尔与全景对向双轨错位
+        check("对向直穿全景双轨对称错位",
+                UniversalJunctionLogic.laneLateralOffset(0, 2, true, 8f) == 8f
+                        && UniversalJunctionLogic.laneLateralOffset(2, 0, true, 8f) == -8f
+                        && UniversalJunctionLogic.laneLateralOffset(0, 2, false, 8f) == 0f, "");
+        check("二次贝塞尔端点与中点精确",
+                Math.abs(UniversalJunctionLogic.quadBezier(0f, 50f, 100f, 0f) - 0f) < 1e-4f
+                        && Math.abs(UniversalJunctionLogic.quadBezier(0f, 50f, 100f, 0.5f) - 50f) < 1e-4f
+                        && Math.abs(UniversalJunctionLogic.quadBezier(0f, 50f, 100f, 1f) - 100f) < 1e-4f, "");
+
+        System.out.println("\n=== UniversalJunctionUiLogicTest (V5): " + pass + " / " + total + " passed ===");
+        if (pass != total) {
+            System.exit(1);
+        }
+    }
+}

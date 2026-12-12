@@ -4,593 +4,1141 @@ import arc.Core;
 import arc.graphics.Color;
 import arc.graphics.g2d.Draw;
 import arc.graphics.g2d.Fill;
+import arc.graphics.g2d.GlyphLayout;
+import arc.graphics.g2d.Lines;
+import arc.graphics.g2d.TextureRegion;
 import arc.input.KeyCode;
 import arc.math.Mathf;
-import arc.math.geom.Vec2;
-import arc.scene.event.HandCursorListener;
+import arc.scene.Element;
 import arc.scene.event.InputEvent;
 import arc.scene.event.InputListener;
 import arc.scene.event.Touchable;
-import arc.scene.ui.*;
+import arc.scene.style.Drawable;
+import arc.scene.style.TextureRegionDrawable;
+import arc.scene.ui.Label;
+import arc.scene.ui.layout.Scl;
 import arc.scene.ui.layout.Table;
-import arc.struct.Seq;
 import arc.util.Align;
+import arc.util.Time;
 import arc.util.Tmp;
+import mindustry.Vars;
+import mindustry.game.Team;
+import mindustry.gen.Building;
 import mindustry.gen.Icon;
 import mindustry.gen.Tex;
-import mindustry.ui.Styles;
+import mindustry.type.Item;
+import mindustry.ui.Fonts;
 import mindustry.ui.dialogs.BaseDialog;
 import silicon.world.blocks.distribution.UniversalJunction;
-
-import static mindustry.Vars.ui;
+import silicon.world.blocks.distribution.UniversalJunctionLogic;
 
 /**
- * 万向交叉器配置对话框（新 UI）。
+ * 万向交叉器 V5「微距透视工作台 · 内部传送带视角」。
  * <p>
- * 布局：每个输入方向一个白色面板区域，区域内：
- * - 最上方：输入方向标题（白字，水平居中）；
- * - 标题下方：可拖动生成的 0~4 个白色槽位框（优先级分级，越靠上权重越大：槽0=4, 槽1=3, 槽2=2, 槽3=1），
- *   空槽位自动移除，最多 4 个；
- * - 区域最下方：红色框（优先级 0，即不输出），初始放置 4 个输出方向按钮（2x2 宫格）。
- * <p>
- * 交互：按住黄色按钮拖动，松手放置——拖到空白处生成新白色槽位；拖到已有槽位则并入该槽位；
- * 拖回红色框则移回红框，所在槽位空时槽位自动消失。每次放置都会同步到 weights[输入][输出] 并写入配置。
+ * 交互与视觉核心：
+ * <ol>
+ *   <li><b>3×3 微距实景舞台</b>：中央为经过暗化降噪处理的放大万向交叉器，四周直接渲染上下左右 4 个真实接触方块
+ *       （完整保留地图上的真实旋转朝向）；无方块的空位呈现为微凹暗青虚线工程蓝图槽，同样支持点选与预配置；</li>
+ *   <li><b>选中亮起并立体浮起</b>：点击四周任意方向卡片（含空位），该卡片平滑放大 1.075× 向上浮起、投射多层立体阴影、
+ *       点亮青色高光边框与 {@code 来料 IN} 标牌；</li>
+ *   <li><b>内部真实传送带 + 实时物资滚动</b>：在暗化交叉器腔室内渲染带滚动人字纹履带的弯曲传送带，把实际经手的真实物品贴图
+ *       （硅/铜/钛/任意模组物品）逐颗运送到对应出口，多条主送自动在分叉口亮起翠绿 {@code ⚖ 均分} 徽章，主送堵塞时高亮提示并导流溢流带；</li>
+ *   <li><b>精准零失误直连控制</b>：非选中出口卡片底部集成 {@code [ 主 | 溢 | 关 ]} 三态切换条，一键直达；
+ *       点击中央交叉器可一键切换「单路编辑 / 全景透视全部内部传送带」；底栏仅留 4 个高频工具键（直穿 / 均分 / ↻90° / 清空）。</li>
+ * </ol>
  */
 public class UniversalJunctionDialog extends BaseDialog {
-    /** 单个输入区域最多白色槽位数 */
-    private static final int MAX_SLOTS = 4;
-    /** 红框（优先级 0 区域）高度基准值：无论内部有无按钮都保持不变、不消失 */
-    private static final float RED_H = 140f;
-    /** 方向按钮尺寸基准值：红框与白框内一致，保证按钮大小不变 */
-    private static final float BTN_W = 140f;
-    private static final float BTN_H = 52f;
-    /** 白框左侧拖动手柄宽度（基准值） */
-    private static final float HANDLE_W = 26f;
+    /** V5 工业深灰与高对比信号色系 */
+    public static final Color BG_PANEL = Color.valueOf("141921");
+    public static final Color BG_CHAMBER = Color.valueOf("0b1017");
+    public static final Color BG_CARD_FLAT = Color.valueOf("161f2b");
+    public static final Color BG_CARD_LIFT = Color.valueOf("142838");
+    public static final Color BG_SOCKET = Color.valueOf("0e1822");
+    public static final Color COL_BORDER = Color.valueOf("2b3646");
 
-    UniversalJunction.UniversalJunctionBuild build;
-    /** 四个输入方向的区域状态，供保存按钮一次性同步全部 */
-    private final Seq<RegionState> allRegions = new Seq<>();
+    public static final Color COL_MAIN = Color.valueOf("47e6ff");
+    public static final Color COL_SPLIT = Color.valueOf("4ce69a");
+    public static final Color COL_OVERFLOW = Color.valueOf("ffb443");
+    public static final Color COL_WARN = Color.valueOf("ff5b5b");
+    public static final Color COL_DIM = Color.valueOf("7c8ea3");
 
-    public UniversalJunctionDialog(String title) {
-        this(title, Core.scene.getStyle(DialogStyle.class));
+    private static Drawable bgPanelDrawable;
+    private static Drawable bgHeaderDrawable;
+    private static Drawable bgBtnIdle;
+    private static Drawable bgBtnCyan;
+    private static Drawable bgBtnCrimson;
+
+    private static void ensureSkins() {
+        if (bgPanelDrawable != null) return;
+        TextureRegionDrawable white = (TextureRegionDrawable) Tex.whiteui;
+        bgPanelDrawable = white.tint(BG_PANEL);
+        bgHeaderDrawable = white.tint(Color.valueOf("0f151d"));
+        bgBtnIdle = white.tint(BG_CARD_FLAT);
+        bgBtnCyan = white.tint(COL_MAIN.cpy().a(0.18f));
+        bgBtnCrimson = white.tint(COL_WARN.cpy().a(0.18f));
     }
 
-    public UniversalJunctionDialog(String title, DialogStyle style) {
-        super(title, style);
-        row();
-        add(buttons).growX().name("universal-junction");
-        shown(this::setup);
+    // ============================================================
+    // Level 1: 方块旁极简预览入口卡（点击方块即出，一键进微距工作台）
+    // ============================================================
+
+    public static void buildMiniCard(UniversalJunction.UniversalJunctionBuild build, Table host) {
+        ensureSkins();
+        host.clearChildren();
+
+        Table card = new Table(bgPanelDrawable);
+        card.margin(8f);
+        host.add(card);
+
+        // 顶部精简标题栏 + 90° 快转
+        Table header = new Table(bgHeaderDrawable);
+        header.margin(5f, 8f, 5f, 6f);
+        if (build.blockIcon() != null) {
+            header.image(build.blockIcon()).size(20f).padRight(6f);
+        }
+        header.add(Core.bundle.get("universal-junction.v5.miniTitle"))
+                .color(Color.white).fontScale(0.90f).left().growX();
+
+        Table rotBtn = new Table(bgBtnIdle);
+        rotBtn.touchable = Touchable.enabled;
+        rotBtn.margin(3f, 7f, 3f, 7f);
+        rotBtn.add("↻ 90°").color(COL_MAIN).fontScale(0.80f);
+        rotBtn.clicked(() -> {
+            UniversalJunctionLogic.rotateClockwise(build.lanes);
+            build.resetRuntimeRoutingState();
+            build.flushConfig();
+        });
+        header.add(rotBtn).height(28f);
+        card.add(header).width(220f).padBottom(6f).row();
+
+        // 实时 3×3 微缩透视图（点它也能直接打开工作台）
+        MiniMacroPreview preview = new MiniMacroPreview(build, () -> openWorkbench(build));
+        card.add(preview).size(140f, 140f).padBottom(6f).row();
+
+        // 底部唯一主按钮：打开微距透视工作台
+        Table openBtn = new Table(bgBtnCyan);
+        openBtn.touchable = Touchable.enabled;
+        openBtn.margin(7f, 10f, 7f, 10f);
+        openBtn.image(Icon.resize).color(COL_MAIN).size(16f).padRight(6f);
+        openBtn.add(Core.bundle.get("universal-junction.v5.openWorkbench"))
+                .color(COL_MAIN).fontScale(0.92f);
+        openBtn.clicked(() -> openWorkbench(build));
+        card.add(openBtn).width(220f).height(44f);
     }
+
+    public static void openWorkbench(UniversalJunction.UniversalJunctionBuild build) {
+        if (build == null || build.dead()) return;
+        if (Vars.control != null && Vars.control.input != null && Vars.control.input.config != null) {
+            Vars.control.input.config.hideConfig();
+        }
+        UniversalJunctionDialog dialog = new UniversalJunctionDialog();
+        dialog.show(build);
+    }
+
+    // ============================================================
+    // Level 2: V5 微距透视工作台对话框
+    // ============================================================
+
+    private UniversalJunction.UniversalJunctionBuild build;
+    private Team ownerTeam;
+    /** 当前选中并浮起的来料方向 (0=上, 1=右, 2=下, 3=左) */
+    private int selectedIn = UniversalJunctionLogic.DIR_UP;
+    /** 是否处于全景透视模式（同屏展示四向全部内部传送带） */
+    private boolean panoramaMode = false;
+    /** 四向平滑浮起插值进度 (0=平贴, 1=完全浮起) */
+    private final float[] liftProgress = new float[4];
+    /** 单条方向点击闪光反馈 */
+    private final float[] flashPulse = new float[4];
+
+    private Label modeBadgeLabel;
+    private Label statusTipLabel;
 
     public UniversalJunctionDialog() {
-        this("@universal-junction.title");
-    }
-
-    public void setup() {
-        cont.table(grid -> {
-            grid.margin(10f);
-            for (int in = 0; in < 4; in++) {
-                final int input = in;
-                grid.table(Tex.whitePane, column -> {
-                    column.top();
-                    column.margin(14f);
-                    RegionState rs = new RegionState(input, column);
-                    allRegions.add(rs);
-
-                    // 输入方向标题（白字，水平居中）：colspan(4) 跨满整行，growX + labelAlign 居中。
-                    column.add(Core.bundle.get("universal-junction.dir" + input))
-                            .colspan(4).growX().labelAlign(Align.center).padBottom(10f).row();
-
-                    // 槽位层：标题下方，从上往下堆叠白框
-                    column.add(rs.slotLayer).growX().row();
-
-                    // 空占位拉伸，把红框推到区域最下方
-                    column.add().expandY().row();
-
-                    // 红框（优先级 0）：置于区域最下方，固定高度（空也不变/不消失）
-                    Table redBox = new Table();
-                    redBox.background(Tex.whitePane);
-                    redBox.setColor(Color.red);
-                    redBox.margin(10f);
-                    rs.redBox = redBox;
-                    column.add(redBox).growX().height(RED_H).padTop(6f).row();
-
-                    // 判定该输入方向是否已配置：全为默认值 2 视为未配置（按钮放红框）；否则按 weights 还原槽位。
-                    boolean configured = false;
-                    for (int out = 0; out < 4; out++) {
-                        if (build.weights[input][out] != 2) { configured = true; break; }
-                    }
-
-                    // 从建筑当前权重初始化布局：仅当已配置时还原槽位；未配置（默认全2）按钮放红框。
-                    // 「返回再进入」能看到已保存的配置；且未配置时不动 weights，保持默认全 2。
-                    if (configured) {
-                        for (int out = 0; out < 4; out++) {
-                            Direction d = new Direction(rs, out);
-                            int w = build.weights[input][out];
-                            if (w > 0) {
-                                rs.placeInSlotByWeight(d, w);
-                            } else {
-                                rs.redButtons.add(d);
-                            }
-                        }
-                        build.configure(build.weightsString());
-                        rs.rebuildRed();
-                        rs.pruneEmptySlots();
-                        rs.rebuildSlots();
-                    } else {
-                        for (int out = 0; out < 4; out++) {
-                            rs.redButtons.add(new Direction(rs, out));
-                        }
-                        rs.rebuildRed();
-                        // 未配置：weights 保持默认全 2（内存），不触发 configure 写回，按钮全部显示在红框
-                        for (int out = 0; out < 4; out++) {
-                            build.weights[input][out] = 2;
-                        }
-                        build.configure(build.weightsString());
-                    }
-                }).growX().grow().uniformX().pad(8f);
+        super("");
+        titleTable.clear();
+        margin(0f);
+        setFillParent(true);
+        shown(this::rebuildDialog);
+        hidden(() -> {
+            if (build != null && !build.dead() && build.isAdded()) {
+                build.flushConfig();
             }
-        }).grow();
-
-        buttons.defaults()
-                .size(280f, 60f)
-                .left()
-                .margin(10f);
-        buttons.button("@back", Icon.left, this::hide);
-        // 直接保存当前配置：立即把当前布局对应的 weights 写入建筑并持久化，无需命名模板
-//        buttons.button("@universal-junction.save", Icon.save, () -> {
-//            for (RegionState rs : allRegions) rs.syncWeights();
-//            build.configure(build.weightsString());
-//            hide();
-//        });
-        buttons.button("@edit", Icon.edit, () -> {
-            BaseDialog dialog = new BaseDialog("@edit");
-
-            dialog.cont.pane(p -> p.table(Tex.button, t -> {
-                t.defaults()
-                        .size(280f, 60f)
-                        .left()
-                        .marginLeft(12f)
-                        .margin(10f);
-                t.button("@clear", Icon.cancel, Styles.flatt, () -> {
-                    ui.showConfirm("", () -> {
-                        build.setAll(0);
-                        cont.clearChildren();
-                        buttons.clearChildren();
-                        hide();
-                        show();
-                        invalidateHierarchy();
-                    });
-                    dialog.hide();
-                }).row();
-                t.button("@copy.clipboard", Icon.copy, Styles.flatt, () -> {
-                    copyToClipboard();
-                    dialog.hide();
-                }).row();
-                t.button("@load.clipboard", Icon.download, Styles.flatt, () -> {
-                    loadFromClipboard();
-                    dialog.hide();
-                }).row();
-            }));
-            dialog.addCloseButton();
-            dialog.show();
         });
-    }
-
-    public void copyToClipboard() {
-        Core.app.setClipboardText(build.weightsString());
-    }
-
-    public void loadFromClipboard() {
-        try {
-            build.applyConfig(Core.app.getClipboardText());
-        } catch (Throwable e) {
-            ui.showException(e);
-        }
+        closeOnBack();
     }
 
     public void show(UniversalJunction.UniversalJunctionBuild build) {
         this.build = build;
+        this.ownerTeam = build != null ? build.team : null;
+        this.panoramaMode = false;
+        this.selectedIn = chooseInitialInput(build);
+        for (int i = 0; i < 4; i++) {
+            liftProgress[i] = (i == selectedIn) ? 1f : 0f;
+            flashPulse[i] = 0f;
+        }
         show();
     }
 
-    // ============================================================
-    // 单个输入区域的状态：维护按钮在红框/各槽位中的归属
-    // ============================================================
+    /** 智能自动预选来料方向：优先最近刚有货流过的方向 → 其次朝向本交叉器输入的己方方块 → 其次任意己方方块 → 默认上方 */
+    private static int chooseInitialInput(UniversalJunction.UniversalJunctionBuild b) {
+        if (b == null) return UniversalJunctionLogic.DIR_UP;
+        int live = b.mostRecentActiveInput();
+        if (live >= 0 && live < 4) return live;
 
-    public class RegionState {
-        final int input;
-        final Table column;
-        final Table slotLayer;                 // 槽位层（从上堆叠）
-        final Seq<SlotBox> slotBoxes = new Seq<>();   // 每个白框（含拖动手柄+按钮区）
-        final Seq<Seq<Direction>> slotContents = new Seq<>(); // 每个白框内的按钮
-        final Seq<Direction> redButtons = new Seq<>(); // 红框内的按钮
-        Table redBox;
-
-        RegionState(int input, Table column) {
-            this.input = input;
-            this.column = column;
-            this.slotLayer = new Table();
-        }
-
-        /** 重建红框 2x2 布局：红框高度固定，内容垂直居中 */
-        void rebuildRed() {
-            redBox.clearChildren();
-            redBox.defaults().pad(4f);
-            Table grid2x2 = new Table();
-            for (int i = 0; i < redButtons.size; i++) {
-                grid2x2.add(redButtons.get(i)).uniformX().width(BTN_W).height(BTN_H);
-                if (i % 2 == 1) grid2x2.row();
-            }
-            redBox.add(grid2x2).grow().center();
-            redBox.invalidateHierarchy();
-        }
-
-        /** 重建槽位层（按 slotBoxes 顺序从上往下堆叠，框间加大间隔便于区分/拖放） */
-        void rebuildSlots() {
-            slotLayer.clearChildren();
-            for (int i = 0; i < slotBoxes.size; i++) {
-                // 白框高度 = 按钮行数 * 单行高度 + 上下边距；最多 2 列，行数 = ceil(size/2)
-                int n = slotContents.get(i).size;
-                float rows = Mathf.ceil(n / 2f);
-                float h = rows * (BTN_H + 8f) + 14f;
-                slotLayer.add(slotBoxes.get(i)).growX().height(h).padBottom(40f).row();
-            }
-            slotLayer.invalidateHierarchy();
-        }
-
-        /** 移除全部空白槽位（无按钮即消失） */
-        void pruneEmptySlots() {
-            for (int i = slotBoxes.size - 1; i >= 0; i--) {
-                if (slotContents.get(i).size == 0) {
-                    slotBoxes.remove(i);
-                    slotContents.remove(i);
+        // 检查是否有朝向本交叉器输入的己方旋转建筑（例如传送带正对着交叉器）
+        for (int d = 0; d < 4; d++) {
+            Building near = b.neighborAt(d);
+            if (near != null && near.team == b.team && near.block.rotate) {
+                int rel = near.relativeTo(b.tile);
+                if (rel >= 0 && rel == near.rotation) {
+                    return d;
                 }
             }
-            rebuildSlots();
+        }
+        // 退而选第一个己方相邻方块
+        for (int d = 0; d < 4; d++) {
+            Building near = b.neighborAt(d);
+            if (near != null && near.team == b.team) return d;
+        }
+        return UniversalJunctionLogic.DIR_UP;
+    }
+
+    @Override
+    public void act(float delta) {
+        super.act(delta);
+        float step = Math.min(1f, delta * 12f);
+        for (int d = 0; d < 4; d++) {
+            float target = (!panoramaMode && selectedIn == d) ? 1f : 0f;
+            liftProgress[d] = Mathf.lerp(liftProgress[d], target, step);
+            if (flashPulse[d] > 0f) {
+                flashPulse[d] = Math.max(0f, flashPulse[d] - delta * 3.2f);
+            }
+        }
+        refreshDynamicText();
+
+        // 多队伍与生命周期安全守卫：方块摧毁、移除或切队时立即安全关闭
+        if (isShown() && build != null) {
+            boolean invalid = build.dead() || !build.isAdded()
+                    || (ownerTeam != null && build.team != ownerTeam)
+                    || (Vars.player != null && ownerTeam != null && Vars.player.team() != ownerTeam);
+            if (invalid) {
+                hide();
+            }
+        }
+    }
+
+    private void rebuildDialog() {
+        ensureSkins();
+        cont.clearChildren();
+        buttons.clearChildren();
+        if (build == null || build.dead()) {
+            hide();
+            return;
         }
 
-        /** 由当前布局同步 weights[input][out]：槽 i 权重 = 4-i，红框权重 = 0，并写入配置 */
-        void syncWeights() {
-            for (int i = 0; i < slotContents.size; i++) {
-                int w = MAX_SLOTS - i; // 槽0=4, 槽1=3, ...
-                for (Direction d : slotContents.get(i)) {
-                    build.weights[input][d.dir] = w;
+        float availW = Core.graphics.getWidth() / Scl.scl(1f);
+        float availH = Core.graphics.getHeight() / Scl.scl(1f);
+        float stageSize = Mathf.clamp(Math.min(availW * 0.92f - 28f, availH * 0.90f - 156f), 310f, 540f);
+        float shellW = Math.max(stageSize + 24f, Math.min(availW * 0.94f, 564f));
+
+        Table shell = new Table(bgPanelDrawable);
+        shell.margin(10f);
+        cont.add(shell).width(shellW);
+
+        // 1. 顶部精简标题与图例条
+        shell.add(buildTopHeader(shellW < 420f)).growX().padBottom(6f).row();
+
+        // 2. 3×3 微距透视交互舞台（居中主角）
+        MacroWorkbenchCanvas stage = new MacroWorkbenchCanvas();
+        shell.add(stage).size(stageSize, stageSize).center().padBottom(6f).row();
+
+        // 3. 一行极简实时提示条
+        statusTipLabel = new Label("");
+        statusTipLabel.setFontScale(0.78f);
+        statusTipLabel.setAlignment(Align.center);
+        statusTipLabel.setWrap(true);
+        shell.add(statusTipLabel).growX().padBottom(6f).row();
+
+        // 4. 底栏仅留 4 个高频一键工具键
+        shell.add(buildBottomBar()).growX();
+
+        refreshDynamicText();
+    }
+
+    private Table buildTopHeader(boolean compact) {
+        Table bar = new Table(bgHeaderDrawable);
+        bar.margin(7f, 10f, 7f, 8f);
+
+        if (build.blockIcon() != null) {
+            bar.image(build.blockIcon()).size(24f).padRight(8f);
+        }
+
+        Table titleCol = new Table();
+        titleCol.left();
+
+        Table row1 = new Table();
+        row1.left();
+        row1.add(Core.bundle.get("universal-junction.v5.title"))
+                .color(Color.white).fontScale(compact ? 0.92f : 1.02f).left();
+        row1.add(" (" + build.tileX() + "," + build.tileY() + ")")
+                .color(COL_DIM).fontScale(0.78f).left().padRight(8f);
+        modeBadgeLabel = new Label("");
+        modeBadgeLabel.setFontScale(0.78f);
+        row1.add(modeBadgeLabel).left();
+        titleCol.add(row1).left().row();
+
+        // 简洁双色图例行
+        Table legend = new Table();
+        legend.left();
+        legend.image(Tex.whiteui).color(COL_MAIN).size(12f, 3f).padRight(4f);
+        legend.add(Core.bundle.get("universal-junction.v5.legendMain"))
+                .color(COL_MAIN).fontScale(0.74f).padRight(10f);
+        legend.image(Tex.whiteui).color(COL_OVERFLOW).size(12f, 3f).padRight(4f);
+        legend.add(Core.bundle.get("universal-junction.v5.legendOverflow"))
+                .color(COL_OVERFLOW).fontScale(0.74f);
+        titleCol.add(legend).left().padTop(3f);
+
+        bar.add(titleCol).growX().left();
+
+        Table closeBtn = new Table(bgBtnCrimson);
+        closeBtn.touchable = Touchable.enabled;
+        closeBtn.margin(6f, 10f, 6f, 10f);
+        closeBtn.image(Icon.cancel).color(COL_WARN).size(16f);
+        closeBtn.clicked(this::hide);
+        bar.add(closeBtn).size(40f, 36f).right();
+
+        return bar;
+    }
+
+    private Table buildBottomBar() {
+        Table bar = new Table();
+        bar.defaults().growX().height(42f).pad(2f);
+
+        bar.add(makeQuickButton("╋ " + Core.bundle.get("universal-junction.v5.presetStraight"), Color.white, () -> {
+            UniversalJunctionLogic.applyPreset(build.lanes, UniversalJunctionLogic.PRESET_STRAIGHT);
+            build.resetRuntimeRoutingState();
+            build.flushConfig();
+            triggerAllFlash();
+        }));
+
+        bar.add(makeQuickButton("✛ " + Core.bundle.get("universal-junction.v5.presetEven"), COL_SPLIT, () -> {
+            UniversalJunctionLogic.applyPreset(build.lanes, UniversalJunctionLogic.PRESET_EVEN);
+            build.resetRuntimeRoutingState();
+            build.flushConfig();
+            triggerAllFlash();
+        }));
+
+        bar.add(makeQuickButton("↻ 90°", COL_MAIN, () -> {
+            UniversalJunctionLogic.rotateClockwise(build.lanes);
+            selectedIn = UniversalJunctionLogic.rotateDirClockwise(selectedIn);
+            build.resetRuntimeRoutingState();
+            build.flushConfig();
+            triggerAllFlash();
+        }));
+
+        bar.add(makeQuickButton("✕ " + Core.bundle.get("universal-junction.v5.presetClear"), COL_WARN, () -> {
+            UniversalJunctionLogic.applyPreset(build.lanes, UniversalJunctionLogic.PRESET_CLEAR);
+            build.resetRuntimeRoutingState();
+            build.flushConfig();
+            triggerAllFlash();
+        }));
+
+        return bar;
+    }
+
+    private Table makeQuickButton(String label, Color textColor, Runnable action) {
+        Table btn = new Table(bgBtnIdle);
+        btn.touchable = Touchable.enabled;
+        btn.margin(4f, 6f, 4f, 6f);
+        btn.add(label).color(textColor).fontScale(0.86f);
+        btn.clicked(action);
+        return btn;
+    }
+
+    private void triggerAllFlash() {
+        for (int i = 0; i < 4; i++) flashPulse[i] = 1f;
+    }
+
+    private void refreshDynamicText() {
+        if (build == null) return;
+        if (modeBadgeLabel != null) {
+            if (panoramaMode) {
+                modeBadgeLabel.setText("[" + Core.bundle.get("universal-junction.v5.modePanorama") + "]");
+                modeBadgeLabel.setColor(COL_SPLIT);
+            } else {
+                modeBadgeLabel.setText("[" + Core.bundle.format("universal-junction.v5.modeSingle", UniversalJunction.dirName(selectedIn)) + "]");
+                modeBadgeLabel.setColor(COL_MAIN);
+            }
+        }
+        if (statusTipLabel != null) {
+            if (panoramaMode) {
+                int total = UniversalJunctionLogic.countAllActiveLanes(build.lanes);
+                statusTipLabel.setText(Core.bundle.format("universal-junction.v5.tipPanorama", total));
+                statusTipLabel.setColor(COL_DIM);
+            } else {
+                int mainCnt = UniversalJunctionLogic.countLanes(build.lanes, selectedIn, UniversalJunctionLogic.LANE_MAIN);
+                int overCnt = UniversalJunctionLogic.countLanes(build.lanes, selectedIn, UniversalJunctionLogic.LANE_OVERFLOW);
+                boolean blocked = build.isMainBlocked(selectedIn);
+                if (blocked && overCnt > 0) {
+                    statusTipLabel.setText(Core.bundle.format("universal-junction.v5.tipOverflowing", UniversalJunction.dirName(selectedIn)));
+                    statusTipLabel.setColor(COL_OVERFLOW);
+                } else if (mainCnt == 0 && overCnt == 0) {
+                    statusTipLabel.setText(Core.bundle.format("universal-junction.v5.tipAllOff", UniversalJunction.dirName(selectedIn)));
+                    statusTipLabel.setColor(COL_WARN);
+                } else {
+                    statusTipLabel.setText(Core.bundle.get("universal-junction.v5.tipSingle"));
+                    statusTipLabel.setColor(COL_DIM);
                 }
-            }
-            for (Direction d : redButtons) {
-                build.weights[input][d.dir] = 0;
-            }
-            build.configure(build.weightsString());
-        }
-
-        /** 按钮当前所在：红框 offset=-1；槽位 i 返回其索引 */
-        int locate(Direction d) {
-            for (int i = 0; i < slotContents.size; i++) {
-                if (slotContents.get(i).contains(d)) return i;
-            }
-            return -1;
-        }
-
-        /** 从当前归属处移除按钮，并立即重排来源白框（删除后剩余按钮重新居中） */
-        void removeFrom(Direction d) {
-            int i = locate(d);
-            if (i >= 0) {
-                slotContents.get(i).remove(d);
-                rebuildSlotContents(i);
-            }
-            redButtons.remove(d);
-        }
-
-        /** 放入指定槽位 i */
-        void placeInSlot(Direction d, int i) {
-            removeFrom(d);
-            slotContents.get(i).add(d);
-            rebuildSlotContents(i);
-            pruneEmptySlots();
-            syncWeights();
-        }
-
-        /** 计算落点(stage坐标)应插入的槽位索引：与每个槽中心精确比较（stage y-up，越大越靠上） */
-        int insertIndexFor(float sx, float sy) {
-            for (int i = 0; i < slotBoxes.size; i++) {
-                Vec2 v = slotBoxes.get(i).localToStageCoordinates(Tmp.v1.set(0f, 0f));
-                float centerY = v.y + slotBoxes.get(i).getHeight() / 2f;
-                if (sy > centerY) return i; // 落点在该槽中心上方 → 插入到该槽位置（其前）
-            }
-            return slotBoxes.size; // 落点在所有槽中心之下 → 追加末尾
-        }
-
-        /** 生成新槽位（插入到两框之间）并放入按钮 */
-        void createSlotFor(Direction d, float sx, float sy) {
-            removeFrom(d); // 先移除按钮并重排来源框视觉
-            pruneEmptySlots(); // 立即清掉腾空的来源框，让索引基于剔除后的列表
-            if (slotBoxes.size >= MAX_SLOTS) {
-                placeInRed(d); // 仍无空位则退回红框
-                return;
-            }
-            int insert = insertIndexFor(sx, sy);
-            SlotBox box = new SlotBox(this);
-            Seq<Direction> contents = new Seq<>();
-            contents.add(d);
-            slotBoxes.insert(insert, box);
-            slotContents.insert(insert, contents);
-            rebuildSlotContents(insert);
-            rebuildSlots();
-            syncWeights();
-        }
-
-        /** 放入红框 */
-        void placeInRed(Direction d) {
-            removeFrom(d);
-            redButtons.add(d);
-            rebuildRed();
-            pruneEmptySlots();
-            syncWeights();
-        }
-
-        /** 按权重放入对应槽位（初始化时用）：w=4→槽0, 3→槽1, 2→槽2, 1→槽3；槽不存在则创建 */
-        void placeInSlotByWeight(Direction d, int w) {
-            int idx = MAX_SLOTS - w;
-            if (idx < 0 || idx >= MAX_SLOTS) {
-                placeInRed(d);
-                return;
-            }
-            while (slotBoxes.size <= idx) {
-                slotBoxes.add(new SlotBox(this));
-                slotContents.add(new Seq<Direction>());
-            }
-            removeFrom(d);
-            slotContents.get(idx).add(d);
-            rebuildSlotContents(idx);
-        }
-
-        /** 重建某个槽位的内部按钮布局：按钮组整体水平居中（用两侧expandX空白吸收剩余宽度） */
-        void rebuildSlotContents(int i) {
-            SlotBox box = slotBoxes.get(i);
-            box.rebuildButtons(slotContents.get(i));
-        }
-
-        /** 整框换位：把 srcIdx 的白框整体移动到落点位置（拖动手柄触发） */
-        void reorderBox(int srcIdx, float sx, float sy) {
-            int insert = insertIndexFor(sx, sy); // 当前含来源框的列表中的插入点
-            SlotBox box = slotBoxes.remove(srcIdx);
-            Seq<Direction> contents = slotContents.remove(srcIdx);
-            if (insert > srcIdx) insert--; // 移除后索引前移
-            insert = Mathf.clamp(insert, 0, slotBoxes.size);
-            slotBoxes.insert(insert, box);
-            slotContents.insert(insert, contents);
-            rebuildSlotContents(insert);
-            rebuildSlots();
-            syncWeights();
-        }
-
-        /** 单个白框：左侧拖动手柄（整框排序），右侧按钮区（按钮可单独拖出/拖入） */
-        class SlotBox extends Table {
-            /** 按钮区：只有按钮会被重排，手柄常驻不受影响 */
-            final Table content = new Table();
-            /** 拖动手柄 */
-            final Table handle = new Table();
-
-            SlotBox(RegionState rs) {
-                // 白框底
-                background(Tex.whitePane);
-                setColor(Color.white);
-                margin(2f);
-
-                // 拖动手柄：三横杠抓手，拖动整框换位
-                handle.background(Tex.whiteui);
-                handle.setColor(Color.gray);
-                handle.touchable = Touchable.enabled;
-                handle.margin(4f);
-                handle.defaults().growX().height(3f).pad(2f);
-                for (int i = 0; i < 3; i++) {
-                    Table bar = new Table();
-                    bar.background(Tex.whitePane);
-                    bar.setColor(Color.lightGray);
-                    handle.add(bar).row();
-                }
-
-                handle.addListener(new InputListener() {
-                    private Table ghost; // 整框拖拽影（仅拖动时创建，单击不出现）
-                    private float downX, downY; // 按下时的指针(stage)坐标，用于判定是否开始拖动
-
-                    @Override
-                    public boolean touchDown(InputEvent event, float x, float y, int pointer, KeyCode button) {
-                        if (button == KeyCode.mouseMiddle) return false;
-                        downX = event.stageX;
-                        downY = event.stageY;
-                        return true;
-                    }
-
-                    @Override
-                    public void touchDragged(InputEvent event, float x, float y, int pointer) {
-                        // 指针移动超过阈值才判定为「拖动」，此时才生成整框影并开始换位
-                        if (ghost == null) {
-                            if (Math.abs(event.stageX - downX) + Math.abs(event.stageY - downY) < 8f) return;
-                            ghost = new Table();
-                            ghost.background(Tex.whitePane);
-                            ghost.setColor(1f, 1f, 1f, 0.7f);
-                            ghost.setSize(SlotBox.this.getWidth(), SlotBox.this.getHeight());
-                            ghost.touchable = Touchable.disabled;
-                            ghost.setPosition(event.stageX - ghost.getWidth() / 2f,
-                                    event.stageY - ghost.getHeight() / 2f);
-                            Core.scene.root.addChild(ghost);
-                            ghost.toFront();
-                        } else {
-                            ghost.setPosition(event.stageX - ghost.getWidth() / 2f,
-                                    event.stageY - ghost.getHeight() / 2f);
-                        }
-                    }
-
-                    @Override
-                    public void touchUp(InputEvent event, float x, float y, int pointer, KeyCode button) {
-                        if (ghost == null) return; // 单击（未拖动）：不换位、无痕迹
-                        float sx = event.stageX;
-                        float sy = event.stageY;
-                        ghost.remove();
-                        ghost = null;
-                        int srcIdx = slotBoxes.indexOf(SlotBox.this);
-                        if (srcIdx >= 0) reorderBox(srcIdx, sx, sy);
-                    }
-                });
-
-                // 布局：左手柄 + 右按钮区
-                content.touchable = Touchable.childrenOnly;
-                add(handle).width(HANDLE_W).growY().padRight(6f);
-                add(content).grow();
-            }
-
-            /** 重建按钮区（手柄不受影响）：按钮按 2 列宫格排列，宽度有上限，避免多按钮撑宽整列 */
-            void rebuildButtons(Seq<Direction> buttons) {
-                content.clearChildren();
-                Table grid = new Table();
-                for (int i = 0; i < buttons.size; i++) {
-                    grid.add(buttons.get(i)).width(BTN_W).height(BTN_H).pad(2f);
-                    if (i % 2 == 1) grid.row();
-                }
-                // 左右弹性空白：把按钮宫格整体推向正中
-                Table holder = new Table();
-                holder.add().expandX();
-                holder.add(grid);
-                holder.add().expandX();
-                content.add(holder).grow();
-                content.invalidateHierarchy();
-                invalidateHierarchy();
             }
         }
     }
 
     // ============================================================
-    // 黄色按钮：可按住拖动，松手按落点放置
+    // 公共绘图工具（居中文字、虚线框、弯曲履带传送带与实时物品渲染）
     // ============================================================
 
-    public class Direction extends Table {
-        final RegionState rs;
-        final int dir;
-        Table ghost; // 拖拽中的浮动影子
+    private static void drawCenteredText(String text, float cx, float cy, Color col, float scale, float alpha) {
+        if (text == null || text.isEmpty() || Fonts.outline == null) return;
+        Color prevColor = Tmp.c2.set(Fonts.outline.getColor());
+        float prevScaleX = Fonts.outline.getData().scaleX;
+        float prevScaleY = Fonts.outline.getData().scaleY;
+        GlyphLayout layout = GlyphLayout.obtain();
+        try {
+            Fonts.outline.getData().setScale(scale);
+            layout.setText(Fonts.outline, text);
+            Fonts.outline.setColor(col.r, col.g, col.b, col.a * alpha);
+            Fonts.outline.draw(text, cx - layout.width * 0.5f, cy + layout.height * 0.5f, Align.left);
+        } finally {
+            layout.free();
+            Fonts.outline.setColor(prevColor);
+            Fonts.outline.getData().setScale(prevScaleX, prevScaleY);
+        }
+    }
 
-        public Direction(RegionState rs, int dir) {
-            this.rs = rs;
-            this.dir = dir;
+    /** 绘制带虚线效果的矩形边框（用于空位蓝图槽与全景提示框） */
+    private static void drawDashedRect(float rx, float ry, float rw, float rh, float dash, float gap) {
+        drawDashedLine(rx, ry, rx + rw, ry, dash, gap);
+        drawDashedLine(rx + rw, ry, rx + rw, ry + rh, dash, gap);
+        drawDashedLine(rx + rw, ry + rh, rx, ry + rh, dash, gap);
+        drawDashedLine(rx, ry + rh, rx, ry, dash, gap);
+    }
 
-            background(Tex.whitePane);
-            setColor(Color.gold);
-            margin(0f);
+    private static void drawDashedLine(float x0, float y0, float x1, float y1, float dash, float gap) {
+        float dist = Mathf.dst(x0, y0, x1, y1);
+        if (dist <= 0.01f) return;
+        float ux = (x1 - x0) / dist;
+        float uy = (y1 - y0) / dist;
+        float step = dash + gap;
+        for (float d = 0f; d < dist; d += step) {
+            float end = Math.min(dist, d + dash);
+            Lines.line(x0 + ux * d, y0 + uy * d, x0 + ux * end, y0 + uy * end);
+        }
+    }
+
+    /** 绘制单条内部弯曲传送带（护槽暗影 + 履带床 + 双侧导轨 + 滚动人字纹 + 真实运输物品图标） */
+    private static void drawConveyorBelt(float x0, float y0, float cx, float cy, float x2, float y2,
+                                         int laneType, float beltWidth, float alpha,
+                                         boolean mainBlocked, Item liveItem, boolean showItems) {
+        boolean isOverflow = laneType == UniversalJunctionLogic.LANE_OVERFLOW;
+        Color railCol = isOverflow ? COL_OVERFLOW : COL_MAIN;
+        float effectiveAlpha = isOverflow
+                ? (mainBlocked ? 0.98f * alpha : 0.62f * alpha)
+                : 0.96f * alpha;
+
+        int segs = 22;
+
+        // 1. 底部深色护槽阴影（确保履带在放大交叉器底景上极度锐利）
+        Lines.stroke(beltWidth * 1.48f);
+        Draw.color(0.03f, 0.05f, 0.08f, 0.84f * effectiveAlpha);
+        drawQuadPath(x0, y0, cx, cy, x2, y2, segs, false);
+
+        // 2. 履带暗色底床
+        Lines.stroke(beltWidth * 0.92f);
+        if (isOverflow) {
+            Draw.color(0.16f, 0.12f, 0.06f, 0.92f * effectiveAlpha);
+        } else {
+            Draw.color(0.06f, 0.14f, 0.20f, 0.92f * effectiveAlpha);
+        }
+        drawQuadPath(x0, y0, cx, cy, x2, y2, segs, false);
+
+        // 3. 两侧发光导轨（主送实线青光 / 溢流虚线琥珀）
+        float railHalf = beltWidth * 0.46f;
+        Lines.stroke(Math.max(1.5f, beltWidth * 0.13f));
+        Draw.color(railCol, 0.88f * effectiveAlpha);
+        drawOffsetQuadRails(x0, y0, cx, cy, x2, y2, segs, railHalf, isOverflow);
+
+        // 4. 滚动人字纹履带花纹（>>> 沿切线方向连续推进）
+        float beltSpeed = isOverflow ? (mainBlocked ? 0.0098f : 0.0040f) : 0.0085f;
+        int chevrons = 7;
+        float chevSize = beltWidth * 0.34f;
+        Lines.stroke(Math.max(1.4f, beltWidth * 0.12f));
+        Draw.color(railCol, (isOverflow && !mainBlocked ? 0.55f : 0.82f) * effectiveAlpha);
+        for (int k = 0; k < chevrons; k++) {
+            float t = (Time.time * beltSpeed + k / (float) chevrons) % 1f;
+            if (t < 0.06f || t > 0.94f) continue;
+            float px = UniversalJunctionLogic.quadBezier(x0, cx, x2, t);
+            float py = UniversalJunctionLogic.quadBezier(y0, cy, y2, t);
+            float dx = UniversalJunctionLogic.quadBezierDeriv(x0, cx, x2, t);
+            float dy = UniversalJunctionLogic.quadBezierDeriv(y0, cy, y2, t);
+            float len = Mathf.len(dx, dy);
+            if (len < 0.001f) continue;
+            float ux = dx / len;
+            float uy = dy / len;
+            float nx = -uy;
+            float ny = ux;
+            // 人字纹尖端朝前进方向
+            float tipX = px + ux * chevSize * 0.65f;
+            float tipY = py + uy * chevSize * 0.65f;
+            float tailX = px - ux * chevSize * 0.55f;
+            float tailY = py - uy * chevSize * 0.55f;
+            Lines.line(tailX + nx * chevSize, tailY + ny * chevSize, tipX, tipY);
+            Lines.line(tailX - nx * chevSize, tailY - ny * chevSize, tipX, tipY);
+        }
+
+        // 5. 出口末端方向箭头
+        float ax = UniversalJunctionLogic.quadBezier(x0, cx, x2, 0.92f);
+        float ay = UniversalJunctionLogic.quadBezier(y0, cy, y2, 0.92f);
+        float adx = UniversalJunctionLogic.quadBezierDeriv(x0, cx, x2, 0.92f);
+        float ady = UniversalJunctionLogic.quadBezierDeriv(y0, cy, y2, 0.92f);
+        float ang = Mathf.atan2(adx, ady) * Mathf.radDeg;
+        Draw.color(railCol, 0.96f * effectiveAlpha);
+        Fill.poly(ax, ay, 3, Math.max(Scl.scl(3.2f), beltWidth * 0.52f), ang);
+
+        // 6. 堵塞脉动警示（主送满载堵塞时在主送出口末端脉动）
+        if (!isOverflow && mainBlocked) {
+            float bx = UniversalJunctionLogic.quadBezier(x0, cx, x2, 0.82f);
+            float by = UniversalJunctionLogic.quadBezier(y0, cy, y2, 0.82f);
+            float pulse = 0.55f + 0.45f * Mathf.absin(Time.time, 5f, 1f);
+            Draw.color(COL_WARN, 0.88f * pulse * alpha);
+            Fill.circle(bx, by, beltWidth * 0.46f);
+            Lines.stroke(2f);
+            Draw.color(COL_OVERFLOW, 0.9f * pulse * alpha);
+            Lines.circle(bx, by, beltWidth * (0.55f + 0.2f * pulse));
+        }
+
+        // 7. 实时运输物资图标（有真实经手物品时画真实贴图，空载时画柔和流光点）
+        if (showItems) {
+            boolean hasSprite = liveItem != null && liveItem.uiIcon != null && liveItem.uiIcon.found();
+            int itemSlots = 3;
+            float itemSpeed = isOverflow ? (mainBlocked ? 0.0092f : 0.0036f) : 0.0078f;
+            float iconSize = beltWidth * 1.06f;
+
+            for (int m = 0; m < itemSlots; m++) {
+                float t = (Time.time * itemSpeed + m / (float) itemSlots) % 1f;
+                if (t < 0.08f || t > 0.92f) continue;
+                float ix = UniversalJunctionLogic.quadBezier(x0, cx, x2, t);
+                float iy = UniversalJunctionLogic.quadBezier(y0, cy, y2, t);
+                if (hasSprite) {
+                    // 物品微投影增强立体感
+                    Draw.color(0f, 0f, 0f, 0.52f * effectiveAlpha);
+                    Fill.circle(ix + 1f, iy - 1.5f, iconSize * 0.44f);
+                    Draw.color(Color.white, effectiveAlpha);
+                    Draw.rect(liveItem.uiIcon, ix, iy, iconSize, iconSize);
+                } else {
+                    // 空载态：柔和几何光点，绝不伪造虚假物资
+                    Draw.color(railCol, 0.40f * effectiveAlpha);
+                    Fill.circle(ix, iy, beltWidth * 0.24f);
+                    Draw.color(Color.white, 0.55f * effectiveAlpha);
+                    Fill.circle(ix, iy, beltWidth * 0.12f);
+                }
+            }
+        }
+    }
+
+    private static void drawQuadPath(float x0, float y0, float cx, float cy, float x2, float y2, int segs, boolean dashed) {
+        float px = x0;
+        float py = y0;
+        for (int i = 1; i <= segs; i++) {
+            float t = i / (float) segs;
+            float nx = UniversalJunctionLogic.quadBezier(x0, cx, x2, t);
+            float ny = UniversalJunctionLogic.quadBezier(y0, cy, y2, t);
+            if (!dashed || (i & 1) == 1) {
+                Lines.line(px, py, nx, ny);
+            }
+            px = nx;
+            py = ny;
+        }
+    }
+
+    private static void drawOffsetQuadRails(float x0, float y0, float cx, float cy, float x2, float y2,
+                                            int segs, float halfWidth, boolean dashed) {
+        float plx = 0f, ply = 0f, prx = 0f, pry = 0f;
+        for (int i = 0; i <= segs; i++) {
+            float t = i / (float) segs;
+            float px = UniversalJunctionLogic.quadBezier(x0, cx, x2, t);
+            float py = UniversalJunctionLogic.quadBezier(y0, cy, y2, t);
+            float dx = UniversalJunctionLogic.quadBezierDeriv(x0, cx, x2, t);
+            float dy = UniversalJunctionLogic.quadBezierDeriv(y0, cy, y2, t);
+            float len = Mathf.len(dx, dy);
+            float nx = len > 0.001f ? (-dy / len) * halfWidth : 0f;
+            float ny = len > 0.001f ? (dx / len) * halfWidth : 0f;
+            float lx = px + nx, ly = py + ny;
+            float rx = px - nx, ry = py - ny;
+            if (i > 0 && (!dashed || (i % 3 != 0))) {
+                Lines.line(plx, ply, lx, ly);
+                Lines.line(prx, pry, rx, ry);
+            }
+            plx = lx;
+            ply = ly;
+            prx = rx;
+            pry = ry;
+        }
+    }
+
+    /** 绘制原路回流 U 形内部传送带 */
+    private static void drawUturnConveyor(float cx, float cy, float centerHalf, int dir,
+                                          int laneType, float beltWidth, float alpha,
+                                          boolean mainBlocked, Item liveItem, boolean showItems) {
+        float dx = UniversalJunctionLogic.DIR_DX[dir];
+        float dy = UniversalJunctionLogic.DIR_DY[dir];
+        float px = -dy;
+        float py = dx;
+        float edgeX = cx + dx * (centerHalf - beltWidth * 0.25f);
+        float edgeY = cy + dy * (centerHalf - beltWidth * 0.25f);
+        float spread = centerHalf * 0.34f;
+        float x0 = edgeX + px * spread;
+        float y0 = edgeY + py * spread;
+        float x2 = edgeX - px * spread;
+        float y2 = edgeY - py * spread;
+        float ctrlX = cx + dx * (centerHalf * 0.12f);
+        float ctrlY = cy + dy * (centerHalf * 0.12f);
+        drawConveyorBelt(x0, y0, ctrlX, ctrlY, x2, y2, laneType, beltWidth * 0.86f, alpha, mainBlocked, liveItem, showItems);
+    }
+
+    // ============================================================
+    // 核心 3×3 微距透视交互舞台
+    // ============================================================
+
+    private final class MacroWorkbenchCanvas extends Element {
+        MacroWorkbenchCanvas() {
             touchable = Touchable.enabled;
-
-            table(Tex.whiteui, t -> {
-                t.color.set(color);
-                t.addListener(new HandCursorListener());
-                t.margin(6f);
-                t.touchable = Touchable.enabled;
-                t.add("@universal-junction.dir" + dir).style(Styles.outlineLabel).name("statement-name").color(color).padRight(8f);
-            }).growX().height(38f);
-
-            row();
-
             addListener(new InputListener() {
                 @Override
-                public boolean touchDown(InputEvent event, float x, float y, int pointer, KeyCode button) {
-                    // 不响应菜单按钮内的按压
-                    if (event.targetActor instanceof Image) return false;
-                    if (button == KeyCode.mouseMiddle) return false;
-                    return dragStart(event);
-                }
-
-                @Override
-                public void touchDragged(InputEvent event, float x, float y, int pointer) {
-                    if (ghost != null) {
-                        ghost.setPosition(event.stageX - ghost.getWidth() / 2f,
-                                event.stageY - ghost.getHeight() / 2f);
-                    }
-                }
-
-                @Override
-                public void touchUp(InputEvent event, float x, float y, int pointer, KeyCode button) {
-                    if (ghost == null) return;
-                    float sx = event.stageX;
-                    float sy = event.stageY;
-                    Table slot = hitSlot(sx, sy);
-                    boolean inRed = inRect(rs.redBox, sx, sy);
-                    clearGhost();
-                    visible = true;
-
-                    int idx = -1;
-                    for (int i = 0; i < rs.slotBoxes.size; i++) {
-                        if (rs.slotBoxes.get(i) == slot) { idx = i; break; }
-                    }
-                    if (slot != null && idx >= 0) {
-                        rs.placeInSlot(Direction.this, idx);
-                    } else if (inRed) {
-                        rs.placeInRed(Direction.this);
-                    } else if (rs.slotBoxes.size < MAX_SLOTS) {
-                        rs.createSlotFor(Direction.this, sx, sy);
-                    } else {
-                        // 槽位已满且未落在任何目标：放回原位（重放当前归属）
-                        int cur = rs.locate(Direction.this);
-                        if (cur >= 0) rs.placeInSlot(Direction.this, cur);
-                        else rs.placeInRed(Direction.this);
-                    }
+                public boolean touchDown(InputEvent event, float lx, float ly, int pointer, KeyCode button) {
+                    if (button == KeyCode.mouseMiddle || build == null) return false;
+                    handleStageClick(lx, ly);
+                    return true;
                 }
             });
         }
 
-        private boolean dragStart(InputEvent event) {
-            if (build == null) return false;
-            // 生成拖拽影子（同外观、不可交互），隐藏本体，影子跟随指针
-            ghost = new Table();
-            ghost.background(Tex.whitePane);
-            ghost.setColor(color);
-            ghost.margin(0f);
-            ghost.table(Tex.whiteui, t -> {
-                t.color.set(color);
-                t.margin(6f);
-                t.touchable = Touchable.disabled;
-                t.add("@universal-junction.dir" + dir).style(Styles.outlineLabel).color(color).padRight(8f);
-            }).growX().height(38f);
-            ghost.setSize(getWidth(), getHeight());
-            ghost.touchable = Touchable.disabled;
-            ghost.setPosition(event.stageX - getWidth() / 2f, event.stageY - getHeight() / 2f);
-            Core.scene.root.addChild(ghost);
-            toFront();
-            ghost.toFront();
-            visible = false;
-            return true;
+        private float centerHalf() {
+            return Math.min(width, height) * 0.21f;
         }
 
-        private void clearGhost() {
-            if (ghost != null) {
-                ghost.remove();
-                ghost = null;
+        private float cardHalf() {
+            return Math.min(width, height) * 0.115f;
+        }
+
+        private float cardOffset() {
+            return Math.min(width, height) * 0.35f;
+        }
+
+        private void handleStageClick(float lx, float ly) {
+            float cx = width * 0.5f;
+            float cy = height * 0.5f;
+            float cHalf = centerHalf();
+            float kHalf = cardHalf();
+            float kOff = cardOffset();
+
+            // 1. 先检查当前浮起来料卡的精确命中（包含右上角 ↩ 回流小开关）
+            if (!panoramaMode) {
+                float lift = liftProgress[selectedIn];
+                float scale = 1f + 0.075f * lift;
+                float liftY = Scl.scl(7f) * lift;
+                float sx = cx + UniversalJunctionLogic.DIR_DX[selectedIn] * kOff;
+                float sy = cy + UniversalJunctionLogic.DIR_DY[selectedIn] * kOff + liftY;
+                float hw = kHalf * scale;
+                float hh = kHalf * scale;
+                if (Math.abs(lx - sx) <= hw && Math.abs(ly - sy) <= hh) {
+                    // 右上角小区域：切换原路回流（关 → 主送 → 溢流 → 关）
+                    float uturnSize = hw * 0.58f;
+                    if (lx >= sx + hw - uturnSize && ly >= sy + hh - uturnSize) {
+                        int cur = build.getLane(selectedIn, selectedIn);
+                        build.setLaneAndSync(selectedIn, selectedIn, UniversalJunctionLogic.nextLaneCycle(cur));
+                        flashPulse[selectedIn] = 1f;
+                        refreshDynamicText();
+                    }
+                    return;
+                }
             }
-        }
 
-        /** 命中测试：指针(stage坐标)落在哪个槽位内 */
-        private Table hitSlot(float sx, float sy) {
-            for (Table box : rs.slotBoxes) {
-                if (inRect(box, sx, sy)) return box;
+            // 2. 命中检测：四周卡片或中央交叉器
+            int hit = UniversalJunctionLogic.hitTestMacroStage(lx, ly, cx, cy, cHalf, kOff, kHalf, kHalf);
+            if (hit == UniversalJunctionLogic.HIT_CENTER) {
+                panoramaMode = !panoramaMode;
+                refreshDynamicText();
+                return;
             }
-            return null;
-        }
+            if (hit < 0 || hit >= 4) return;
 
-        private boolean inRect(Table t, float sx, float sy) {
-            if (t == null) return false;
-            Vec2 v = t.localToStageCoordinates(Tmp.v1.set(0f, 0f));
-            float x = v.x, y = v.y;
-            return sx >= x && sx <= x + t.getWidth() && sy >= y && sy <= y + t.getHeight();
+            // 全景模式下点击任意外围方向：立即切回单路编辑并浮起该方向
+            if (panoramaMode) {
+                panoramaMode = false;
+                selectedIn = hit;
+                flashPulse[hit] = 0.8f;
+                refreshDynamicText();
+                return;
+            }
+
+            // 单路编辑模式下点击非选中方向卡片：
+            // 底部 34% 为精准 [主 | 溢 | 关] 按钮条；上部 66% 为切换来料方向（点哪边哪边亮起浮起）
+            float kx = cx + UniversalJunctionLogic.DIR_DX[hit] * kOff;
+            float ky = cy + UniversalJunctionLogic.DIR_DY[hit] * kOff;
+            float stripH = kHalf * 2f * 0.34f;
+            int lanePick = UniversalJunctionLogic.hitTestLaneStrip(lx, ly, kx, ky, kHalf, kHalf, stripH);
+            if (lanePick != -1) {
+                build.setLaneAndSync(selectedIn, hit, lanePick);
+                flashPulse[hit] = 1f;
+                refreshDynamicText();
+            } else {
+                selectedIn = hit;
+                flashPulse[hit] = 0.8f;
+                refreshDynamicText();
+            }
         }
 
         @Override
         public void draw() {
-            float pad = 5f;
-            Fill.dropShadow(x + width / 2f, y + height / 2f, width + pad, height + pad, 10f, 0.9f * parentAlpha);
+            if (build == null || build.dead()) return;
 
-            Draw.color(0, 0, 0, 0.3f * parentAlpha);
-            Fill.crect(x, y, width, height);
-            Draw.reset();
+            float cx = x + width * 0.5f;
+            float cy = y + height * 0.5f;
+            float cHalf = centerHalf();
+            float cSize = cHalf * 2f;
+            float kHalf = cardHalf();
+            float kOff = cardOffset();
+            float beltW = Math.max(Scl.scl(11f), cSize * 0.082f);
 
-            super.draw();
+            // 1. 整体 3×3 微距暗蓝工程底板与淡网格
+            Draw.color(0.05f, 0.08f, 0.12f, 0.96f * parentAlpha);
+            Fill.rect(cx, cy, width, height);
+            Lines.stroke(1f);
+            Draw.color(COL_BORDER, 0.35f * parentAlpha);
+            Lines.rect(x, y, width, height);
+            // 柔和 3×3 参考格线
+            Draw.color(COL_BORDER, 0.22f * parentAlpha);
+            Lines.line(cx - cHalf, y + 6f, cx - cHalf, y + height - 6f);
+            Lines.line(cx + cHalf, y + 6f, cx + cHalf, y + height - 6f);
+            Lines.line(x + 6f, cy - cHalf, x + width - 6f, cy - cHalf);
+            Lines.line(x + 6f, cy + cHalf, x + width - 6f, cy + cHalf);
+
+            // 2. 中央放大的万向交叉器底景（暗化降噪 + 内部腔室透视感）
+            Draw.color(BG_CHAMBER, 0.98f * parentAlpha);
+            Fill.rect(cx, cy, cSize, cSize);
+
+            TextureRegion jIcon = build.blockIcon();
+            if (jIcon != null && jIcon.found()) {
+                // 压低亮度与饱和度至深冷蓝灰，保留标志性结构轮廓而不干扰前景传送带
+                Draw.color(0.26f, 0.34f, 0.44f, 0.68f * parentAlpha);
+                Draw.rect(jIcon, cx, cy, cSize * 0.94f, cSize * 0.94f);
+            }
+            // 叠加轻微腔室暗化滤层进一步确保前景对比度
+            Draw.color(BG_CHAMBER, 0.42f * parentAlpha);
+            Fill.rect(cx, cy, cSize * 0.88f, cSize * 0.88f);
+
+            // 中央交叉器边框（全景模式高亮青色虚线框）
+            if (panoramaMode) {
+                Lines.stroke(2f);
+                Draw.color(COL_SPLIT, 0.85f * parentAlpha);
+                drawDashedRect(cx - cHalf, cy - cHalf, cSize, cSize, Scl.scl(8f), Scl.scl(5f));
+            } else {
+                Lines.stroke(1.8f);
+                Draw.color(COL_BORDER, 0.92f * parentAlpha);
+                Lines.rect(cx - cHalf, cy - cHalf, cSize, cSize);
+                SatelliteUiTheme.drawCornerTicks(cx - cHalf, cy - cHalf, cSize, cSize, Scl.scl(10f), parentAlpha * 0.65f);
+            }
+
+            // 3. 中央内部传送带层（先画溢流，再画主送，让主送清晰压在上方）
+            if (panoramaMode) {
+                drawAllBeltsPanorama(cx, cy, cHalf, beltW * 0.82f);
+            } else {
+                drawSingleInputBelts(cx, cy, cHalf, beltW, selectedIn);
+            }
+
+            // 中心小提示：点击中央切换全景 / 返回单路
+            String centerHint = Core.bundle.get(panoramaMode
+                    ? "universal-junction.v5.centerHintExit"
+                    : "universal-junction.v5.centerHintPanorama");
+            drawCenteredText(centerHint, cx, cy - cHalf + Scl.scl(11f),
+                    panoramaMode ? COL_SPLIT : COL_DIM, 0.66f, 0.78f * parentAlpha);
+
+            // 4. 四周真实接触方块卡片（先画平贴的，最后画浮起选中的以保证投影和层级在最顶）
+            for (int d = 0; d < 4; d++) {
+                if (!panoramaMode && d == selectedIn) continue;
+                drawNeighborCard(d, cx, cy, kOff, kHalf, false);
+            }
+            if (!panoramaMode) {
+                drawNeighborCard(selectedIn, cx, cy, kOff, kHalf, true);
+            }
+
+            Draw.color();
+            Lines.stroke(1f);
+        }
+
+        /** 单路编辑模式：只画当前选中浮起方向的内部传送带、真实物品与多主送均分徽章 */
+        private void drawSingleInputBelts(float cx, float cy, float cHalf, float beltW, int inDir) {
+            boolean blocked = build.isMainBlocked(inDir);
+            float inEdgeX = cx + UniversalJunctionLogic.DIR_DX[inDir] * (cHalf - beltW * 0.15f);
+            float inEdgeY = cy + UniversalJunctionLogic.DIR_DY[inDir] * (cHalf - beltW * 0.15f);
+
+            // 第一遍：溢流带（琥珀）
+            for (int out = 0; out < 4; out++) {
+                if (build.getLane(inDir, out) != UniversalJunctionLogic.LANE_OVERFLOW) continue;
+                Item item = build.recentLaneItem(inDir, out, blocked);
+                if (out == inDir) {
+                    drawUturnConveyor(cx, cy, cHalf, inDir, UniversalJunctionLogic.LANE_OVERFLOW, beltW, parentAlpha, blocked, item, true);
+                } else {
+                    float outEdgeX = cx + UniversalJunctionLogic.DIR_DX[out] * (cHalf - beltW * 0.15f);
+                    float outEdgeY = cy + UniversalJunctionLogic.DIR_DY[out] * (cHalf - beltW * 0.15f);
+                    drawConveyorBelt(inEdgeX, inEdgeY, cx, cy, outEdgeX, outEdgeY,
+                            UniversalJunctionLogic.LANE_OVERFLOW, beltW, parentAlpha, blocked, item, true);
+                }
+            }
+
+            // 第二遍：主送带（青色）
+            int mainCount = 0;
+            for (int out = 0; out < 4; out++) {
+                if (build.getLane(inDir, out) != UniversalJunctionLogic.LANE_MAIN) continue;
+                mainCount++;
+                Item item = build.recentLaneItem(inDir, out, true);
+                if (out == inDir) {
+                    drawUturnConveyor(cx, cy, cHalf, inDir, UniversalJunctionLogic.LANE_MAIN, beltW, parentAlpha, blocked, item, true);
+                } else {
+                    float outEdgeX = cx + UniversalJunctionLogic.DIR_DX[out] * (cHalf - beltW * 0.15f);
+                    float outEdgeY = cy + UniversalJunctionLogic.DIR_DY[out] * (cHalf - beltW * 0.15f);
+                    drawConveyorBelt(inEdgeX, inEdgeY, cx, cy, outEdgeX, outEdgeY,
+                            UniversalJunctionLogic.LANE_MAIN, beltW, parentAlpha, blocked, item, true);
+                }
+            }
+
+            // 入口接口发光节点（连接浮起来料卡与内部履带）
+            Draw.color(COL_MAIN, 0.92f * parentAlpha);
+            Fill.circle(inEdgeX, inEdgeY, beltW * 0.34f);
+
+            // 多条主送自动亮起翠绿「⚖ 均分」分叉徽章
+            if (mainCount >= 2) {
+                float pillW = Scl.scl(56f);
+                float pillH = Scl.scl(20f);
+                Draw.color(0.05f, 0.12f, 0.10f, 0.94f * parentAlpha);
+                Fill.rect(cx, cy, pillW, pillH);
+                Lines.stroke(1.6f);
+                Draw.color(COL_SPLIT, 0.96f * parentAlpha);
+                Lines.rect(cx - pillW * 0.5f, cy - pillH * 0.5f, pillW, pillH);
+                drawCenteredText(Core.bundle.get("universal-junction.v5.splitBadge"), cx, cy, COL_SPLIT, 0.72f, parentAlpha);
+            }
+        }
+
+        /** 全景透视模式：同屏绘制四向全部内部传送带（带对向双轨错位与真实物资） */
+        private void drawAllBeltsPanorama(float cx, float cy, float cHalf, float beltW) {
+            float halfTrack = beltW * 0.72f;
+            for (int pass = 0; pass < 2; pass++) {
+                int targetLane = pass == 0 ? UniversalJunctionLogic.LANE_OVERFLOW : UniversalJunctionLogic.LANE_MAIN;
+                for (int in = 0; in < 4; in++) {
+                    boolean blocked = build.isMainBlocked(in);
+                    for (int out = 0; out < 4; out++) {
+                        if (build.getLane(in, out) != targetLane) continue;
+                        Item item = build.recentLaneItem(in, out, targetLane == UniversalJunctionLogic.LANE_MAIN || blocked);
+                        if (out == in) {
+                            drawUturnConveyor(cx, cy, cHalf, in, targetLane, beltW, 0.88f * parentAlpha, blocked, item, true);
+                        } else {
+                            float lat = UniversalJunctionLogic.laneLateralOffset(in, out, true, halfTrack);
+                            float px = -UniversalJunctionLogic.DIR_DY[in] * lat;
+                            float py = UniversalJunctionLogic.DIR_DX[in] * lat;
+                            float x0 = cx + UniversalJunctionLogic.DIR_DX[in] * (cHalf - beltW * 0.15f) + px;
+                            float y0 = cy + UniversalJunctionLogic.DIR_DY[in] * (cHalf - beltW * 0.15f) + py;
+                            float x2 = cx + UniversalJunctionLogic.DIR_DX[out] * (cHalf - beltW * 0.15f) + px;
+                            float y2 = cy + UniversalJunctionLogic.DIR_DY[out] * (cHalf - beltW * 0.15f) + py;
+                            drawConveyorBelt(x0, y0, cx + px, cy + py, x2, y2,
+                                    targetLane, beltW, 0.88f * parentAlpha, blocked, item, true);
+                        }
+                    }
+                }
+            }
+        }
+
+        /** 渲染单个四周方向卡片（真实接触方块或空位蓝图槽 + 浮起阴影 + 底部控制/状态条） */
+        private void drawNeighborCard(int dir, float cx, float cy, float kOff, float kHalf, boolean isSelected) {
+            float lift = liftProgress[dir];
+            float scale = 1f + 0.075f * lift;
+            float liftY = Scl.scl(7f) * lift;
+            float kx = cx + UniversalJunctionLogic.DIR_DX[dir] * kOff;
+            float ky = cy + UniversalJunctionLogic.DIR_DY[dir] * kOff + liftY;
+            float hw = kHalf * scale;
+            float hh = kHalf * scale;
+            float w = hw * 2f;
+            float h = hh * 2f;
+            float stripH = h * 0.32f;
+            float upperCenterY = ky + stripH * 0.5f;
+            float upperH = h - stripH;
+
+            Building near = build.neighborAt(dir);
+            boolean empty = near == null;
+            boolean enemy = near != null && near.team != build.team;
+            int outLane = (!panoramaMode && !isSelected) ? build.getLane(selectedIn, dir) : UniversalJunctionLogic.LANE_OFF;
+
+            // 1. 浮起多层立体投影（视觉清晰传达「亮起并浮起」）
+            if (lift > 0.02f) {
+                for (int s = 3; s >= 1; s--) {
+                    float spread = Scl.scl(2.2f) * s * lift;
+                    float drop = Scl.scl(3.0f) * s * lift;
+                    Draw.color(0f, 0f, 0f, 0.24f * lift * parentAlpha);
+                    Fill.rect(kx, ky - drop, w + spread, h + spread);
+                }
+                // 外围柔和青光晕
+                Lines.stroke(Scl.scl(4.5f) * lift);
+                Draw.color(COL_MAIN, 0.22f * lift * parentAlpha);
+                Lines.rect(kx - hw - 1f, ky - hh - 1f, w + 2f, h + 2f);
+            }
+
+            // 2. 卡片底面（空位蓝图槽 vs 真实方块底座）
+            if (empty) {
+                Draw.color(isSelected ? Color.valueOf("102433") : BG_SOCKET, 0.96f * parentAlpha);
+            } else {
+                Draw.color(isSelected ? BG_CARD_LIFT : BG_CARD_FLAT, 0.96f * parentAlpha);
+            }
+            Fill.rect(kx, ky, w, h);
+
+            // 3. 上半区内容：真实接触方块贴图（保留真实朝向）或 空位工程蓝图槽
+            if (empty) {
+                // 微凹虚线蓝图准星
+                float crossR = Math.min(w, upperH) * 0.22f;
+                Lines.stroke(1.6f);
+                Draw.color(isSelected ? COL_MAIN : COL_DIM, (isSelected ? 0.85f : 0.45f) * parentAlpha);
+                Lines.line(kx - crossR, upperCenterY + Scl.scl(4f), kx + crossR, upperCenterY + Scl.scl(4f));
+                Lines.line(kx, upperCenterY + Scl.scl(4f) - crossR, kx, upperCenterY + Scl.scl(4f) + crossR);
+                drawCenteredText(
+                        Core.bundle.format("universal-junction.v5.emptySlot", UniversalJunction.dirName(dir)),
+                        kx, upperCenterY - upperH * 0.28f,
+                        isSelected ? COL_MAIN : COL_DIM, 0.68f, (isSelected ? 0.95f : 0.78f) * parentAlpha
+                );
+            } else {
+                TextureRegion icon = (near.block.fullIcon != null && near.block.fullIcon.found())
+                        ? near.block.fullIcon
+                        : near.block.uiIcon;
+                float iconDim = Math.min(w * 0.68f, upperH * 0.78f);
+                float rot = near.block.rotate ? near.rotation * 90f : 0f;
+                if (icon != null && icon.found()) {
+                    float bright = isSelected ? 1.0f : (outLane == UniversalJunctionLogic.LANE_OFF && !panoramaMode ? 0.66f : 0.90f);
+                    Draw.color(bright, bright, bright, parentAlpha);
+                    Draw.rect(icon, kx, upperCenterY, iconDim, iconDim, rot);
+                }
+                // 左上角极简方位字标
+                drawCenteredText(UniversalJunction.dirName(dir),
+                        kx - hw + Scl.scl(11f), ky + hh - Scl.scl(10f),
+                        isSelected ? COL_MAIN : COL_DIM, 0.64f, 0.90f * parentAlpha);
+                // 敌方建筑醒目标记
+                if (enemy) {
+                    drawCenteredText(Core.bundle.get("universal-junction.v5.enemy"),
+                            kx + hw - Scl.scl(16f), ky + hh - Scl.scl(10f),
+                            COL_WARN, 0.62f, parentAlpha);
+                }
+            }
+
+            // 4. 浮起来料卡右上角：低调的 ↩ 原路回流小开关
+            if (isSelected && !panoramaMode) {
+                int uLane = build.getLane(dir, dir);
+                float uSize = Scl.scl(18f);
+                float ux = kx + hw - uSize * 0.62f;
+                float uy = ky + hh - uSize * 0.62f;
+                Color uCol = uLane == UniversalJunctionLogic.LANE_MAIN ? COL_MAIN
+                        : (uLane == UniversalJunctionLogic.LANE_OVERFLOW ? COL_OVERFLOW : COL_DIM);
+                Draw.color(0.06f, 0.10f, 0.14f, 0.88f * parentAlpha);
+                Fill.rect(ux, uy, uSize, uSize);
+                Lines.stroke(1.2f);
+                Draw.color(uCol, (uLane == UniversalJunctionLogic.LANE_OFF ? 0.45f : 0.95f) * parentAlpha);
+                Lines.rect(ux - uSize * 0.5f, uy - uSize * 0.5f, uSize, uSize);
+                drawCenteredText("↩", ux, uy, uCol, 0.68f, (uLane == UniversalJunctionLogic.LANE_OFF ? 0.55f : 1f) * parentAlpha);
+            }
+
+            // 5. 底部集成功能/状态条
+            float stripBottom = ky - hh;
+            float stripCy = stripBottom + stripH * 0.5f;
+            if (!panoramaMode && isSelected) {
+                // 来料 IN 高亮状态条 + 实时来料物品图标
+                Draw.color(COL_MAIN, 0.24f * parentAlpha);
+                Fill.rect(kx, stripCy, w, stripH);
+                Lines.stroke(1.2f);
+                Draw.color(COL_MAIN, 0.70f * parentAlpha);
+                Lines.line(kx - hw, stripBottom + stripH, kx + hw, stripBottom + stripH);
+
+                Item inItem = build.recentInputItem(dir);
+                if (inItem != null && inItem.uiIcon != null && inItem.uiIcon.found()) {
+                    float iSz = stripH * 0.72f;
+                    Draw.color(Color.white, parentAlpha);
+                    Draw.rect(inItem.uiIcon, kx - hw + iSz * 0.85f, stripCy, iSz, iSz);
+                    drawCenteredText(Core.bundle.get("universal-junction.v5.inBadge"),
+                            kx + iSz * 0.42f, stripCy, COL_MAIN, 0.70f, parentAlpha);
+                } else {
+                    drawCenteredText(Core.bundle.get("universal-junction.v5.inBadge"),
+                            kx, stripCy, COL_MAIN, 0.72f, parentAlpha);
+                }
+            } else if (!panoramaMode) {
+                // 非选中出口：精准三段式 [ 主 | 溢 | 关 ] 按钮条
+                Draw.color(0.06f, 0.09f, 0.13f, 0.95f * parentAlpha);
+                Fill.rect(kx, stripCy, w, stripH);
+                Lines.stroke(1f);
+                Draw.color(COL_BORDER, 0.80f * parentAlpha);
+                Lines.line(kx - hw, stripBottom + stripH, kx + hw, stripBottom + stripH);
+
+                float segW = w / 3f;
+                int[] laneIds = {UniversalJunctionLogic.LANE_MAIN, UniversalJunctionLogic.LANE_OVERFLOW, UniversalJunctionLogic.LANE_OFF};
+                String[] labels = {
+                        Core.bundle.get("universal-junction.v5.shortMain"),
+                        Core.bundle.get("universal-junction.v5.shortOverflow"),
+                        Core.bundle.get("universal-junction.v5.shortOff")
+                };
+                Color[] cols = {COL_MAIN, COL_OVERFLOW, COL_DIM};
+
+                for (int s = 0; s < 3; s++) {
+                    float sx = (kx - hw) + segW * (s + 0.5f);
+                    boolean active = outLane == laneIds[s];
+                    if (active) {
+                        Draw.color(cols[s], s == 2 ? 0.20f * parentAlpha : 0.32f * parentAlpha);
+                        Fill.rect(sx, stripCy, segW - 1f, stripH - 1f);
+                    }
+                    if (s > 0) {
+                        Lines.stroke(1f);
+                        Draw.color(COL_BORDER, 0.7f * parentAlpha);
+                        float divX = (kx - hw) + segW * s;
+                        Lines.line(divX, stripBottom + 2f, divX, stripBottom + stripH - 2f);
+                    }
+                    drawCenteredText(labels[s], sx, stripCy,
+                            active ? (s == 2 ? Color.white : cols[s]) : COL_DIM,
+                            0.72f, (active ? 1.0f : 0.65f) * parentAlpha);
+                }
+            } else {
+                // 全景模式：底部显示该来料方向的精简统计与来料图标
+                Draw.color(0.06f, 0.09f, 0.13f, 0.90f * parentAlpha);
+                Fill.rect(kx, stripCy, w, stripH);
+                int mCnt = UniversalJunctionLogic.countLanes(build.lanes, dir, UniversalJunctionLogic.LANE_MAIN);
+                int oCnt = UniversalJunctionLogic.countLanes(build.lanes, dir, UniversalJunctionLogic.LANE_OVERFLOW);
+                String tag = (mCnt == 0 && oCnt == 0)
+                        ? Core.bundle.get("universal-junction.v5.shortOff")
+                        : Core.bundle.format("universal-junction.v5.panoTag", mCnt, oCnt);
+                Item inItem = build.recentInputItem(dir);
+                if (inItem != null && inItem.uiIcon != null && inItem.uiIcon.found()) {
+                    float iSz = stripH * 0.70f;
+                    Draw.color(Color.white, parentAlpha);
+                    Draw.rect(inItem.uiIcon, kx - hw + iSz * 0.82f, stripCy, iSz, iSz);
+                    drawCenteredText(tag, kx + iSz * 0.42f, stripCy, mCnt > 0 ? COL_MAIN : COL_DIM, 0.66f, parentAlpha);
+                } else {
+                    drawCenteredText(tag, kx, stripCy, mCnt > 0 ? COL_MAIN : (oCnt > 0 ? COL_OVERFLOW : COL_DIM), 0.68f, parentAlpha);
+                }
+            }
+
+            // 6. 卡片外框（空位未选中=虚线蓝图槽；选中=实线发光青框；敌方=红警示框）
+            Color borderCol;
+            if (enemy) {
+                borderCol = COL_WARN;
+            } else if (isSelected) {
+                borderCol = COL_MAIN;
+            } else if (!panoramaMode && outLane == UniversalJunctionLogic.LANE_MAIN) {
+                borderCol = COL_MAIN;
+            } else if (!panoramaMode && outLane == UniversalJunctionLogic.LANE_OVERFLOW) {
+                borderCol = COL_OVERFLOW;
+            } else {
+                borderCol = empty ? Color.valueOf("366882") : COL_BORDER;
+            }
+
+            float flash = flashPulse[dir];
+            Lines.stroke(isSelected ? 2.4f : (outLane != UniversalJunctionLogic.LANE_OFF ? 1.8f : 1.4f));
+            Draw.color(borderCol, (isSelected || flash > 0.1f ? 0.98f : 0.78f) * parentAlpha);
+            if (empty && !isSelected) {
+                drawDashedRect(kx - hw, ky - hh, w, h, Scl.scl(6f), Scl.scl(4f));
+            } else {
+                Lines.rect(kx - hw, ky - hh, w, h);
+            }
+        }
+    }
+
+    // ============================================================
+    // 迷你弹窗实时 3×3 微缩透视图
+    // ============================================================
+
+    private static final class MiniMacroPreview extends Element {
+        private final UniversalJunction.UniversalJunctionBuild build;
+
+        MiniMacroPreview(UniversalJunction.UniversalJunctionBuild build, Runnable onTap) {
+            this.build = build;
+            touchable = Touchable.enabled;
+            clicked(onTap);
+        }
+
+        @Override
+        public void draw() {
+            if (build == null || build.dead()) return;
+            float cx = x + width * 0.5f;
+            float cy = y + height * 0.5f;
+            float cHalf = Math.min(width, height) * 0.25f;
+            float cSize = cHalf * 2f;
+            float nSize = Math.min(width, height) * 0.19f;
+            float nOff = cHalf + nSize * 0.62f;
+
+            // 暗化交叉器底板
+            Draw.color(BG_CHAMBER, 0.96f * parentAlpha);
+            Fill.rect(cx, cy, cSize, cSize);
+            TextureRegion jIcon = build.blockIcon();
+            if (jIcon != null && jIcon.found()) {
+                Draw.color(0.28f, 0.36f, 0.46f, 0.65f * parentAlpha);
+                Draw.rect(jIcon, cx, cy, cSize * 0.92f, cSize * 0.92f);
+            }
+            Lines.stroke(1.4f);
+            Draw.color(COL_BORDER, 0.9f * parentAlpha);
+            Lines.rect(cx - cHalf, cy - cHalf, cSize, cSize);
+
+            // 微缩内部传送带
+            float beltW = Math.max(Scl.scl(4.5f), cSize * 0.11f);
+            for (int in = 0; in < 4; in++) {
+                boolean blocked = build.isMainBlocked(in);
+                for (int out = 0; out < 4; out++) {
+                    int lane = build.getLane(in, out);
+                    if (lane == UniversalJunctionLogic.LANE_OFF) continue;
+                    Item item = build.recentLaneItem(in, out, lane == UniversalJunctionLogic.LANE_MAIN || blocked);
+                    if (in == out) {
+                        drawUturnConveyor(cx, cy, cHalf, in, lane, beltW, 0.9f * parentAlpha, blocked, item, false);
+                    } else {
+                        float lat = UniversalJunctionLogic.laneLateralOffset(in, out, true, beltW * 0.65f);
+                        float px = -UniversalJunctionLogic.DIR_DY[in] * lat;
+                        float py = UniversalJunctionLogic.DIR_DX[in] * lat;
+                        float x0 = cx + UniversalJunctionLogic.DIR_DX[in] * cHalf + px;
+                        float y0 = cy + UniversalJunctionLogic.DIR_DY[in] * cHalf + py;
+                        float x2 = cx + UniversalJunctionLogic.DIR_DX[out] * cHalf + px;
+                        float y2 = cy + UniversalJunctionLogic.DIR_DY[out] * cHalf + py;
+                        drawConveyorBelt(x0, y0, cx + px, cy + py, x2, y2,
+                                lane, beltW, 0.88f * parentAlpha, blocked, item, true);
+                    }
+                }
+            }
+
+            // 四周真实相邻方块小缩略图 / 空位虚线框
+            for (int d = 0; d < 4; d++) {
+                float nx = cx + UniversalJunctionLogic.DIR_DX[d] * nOff;
+                float ny = cy + UniversalJunctionLogic.DIR_DY[d] * nOff;
+                Building near = build.neighborAt(d);
+                if (near == null) {
+                    Draw.color(BG_SOCKET, 0.88f * parentAlpha);
+                    Fill.rect(nx, ny, nSize, nSize);
+                    Lines.stroke(1f);
+                    Draw.color(COL_DIM, 0.55f * parentAlpha);
+                    drawDashedRect(nx - nSize * 0.5f, ny - nSize * 0.5f, nSize, nSize, 3f, 3f);
+                } else {
+                    Draw.color(BG_CARD_FLAT, 0.92f * parentAlpha);
+                    Fill.rect(nx, ny, nSize, nSize);
+                    TextureRegion icon = (near.block.fullIcon != null && near.block.fullIcon.found())
+                            ? near.block.fullIcon
+                            : near.block.uiIcon;
+                    if (icon != null && icon.found()) {
+                        Draw.color(Color.white, 0.92f * parentAlpha);
+                        Draw.rect(icon, nx, ny, nSize * 0.82f, nSize * 0.82f, near.block.rotate ? near.rotation * 90f : 0f);
+                    }
+                    Lines.stroke(1f);
+                    Draw.color(near.team != build.team ? COL_WARN : COL_BORDER, 0.85f * parentAlpha);
+                    Lines.rect(nx - nSize * 0.5f, ny - nSize * 0.5f, nSize, nSize);
+                }
+            }
+            Draw.color();
+            Lines.stroke(1f);
         }
     }
 }
