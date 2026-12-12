@@ -154,23 +154,29 @@ public class SatelliteManager {
                 && u.type == SatelliteUnits.targetSatellite;
     }
 
-    /** 卫星发射特效：巨大光柱尾焰 + 向上喷射粒子 + 烟柱（配合方块自绘动画，1.5 秒） */
-    public static final Effect launchFx = new Effect(90f, e -> {
-        // 特效层（盖过方块，确保可见）
+    private static final Color LAUNCH_FX_CYAN = Color.valueOf("6fd8ff");
+
+    /**
+     * 卫星发射辅助世界特效（配合 {@link SatelliteLaunchVfx} 方块五阶段主特效）：
+     * 简洁干净的高速地面冲击环 + 发射井闪光 + 距离衰减震屏，不再用爆破黑烟遮挡运载火箭升空。
+     */
+    public static final Effect launchFx = new Effect(75f, 260f, e -> {
         Draw.z(Layer.effect);
-        // 底部光柱（大而明显）
-        Draw.color(Pal.lightOrange, Pal.ammo, e.fin());
-        Fill.circle(e.x, e.y, 5f + e.finpow() * 12f);
-        // 向上喷射粒子（大半径）
-        for (int i = 0; i < 12; i++) {
-            float ang = 90f + Mathf.range(25f);
-            float len = e.fin() * 55f;
-            Draw.color(Pal.ammo, Pal.lightOrange, e.fin());
-            Fill.circle(e.x + Angles.trnsx(ang, len) * 0.7f, e.y + Angles.trnsy(ang, len) * 0.8f, e.fout() * 6f);
+        float f = e.fin();
+        float fout = e.fout();
+        arc.graphics.g2d.Lines.stroke(0.8f + 3.2f * fout);
+        Draw.color(Pal.lightOrange, Color.white, fout * 0.5f);
+        arc.graphics.g2d.Lines.circle(e.x, e.y, 8f + arc.math.Interp.pow3Out.apply(f) * 86f);
+        arc.graphics.g2d.Lines.stroke(0.6f + 1.8f * fout);
+        Draw.color(LAUNCH_FX_CYAN, fout * 0.85f);
+        arc.graphics.g2d.Lines.circle(e.x, e.y, 12f + arc.math.Interp.pow2Out.apply(f) * 112f);
+        if (f < 0.25f) {
+            float fl = 1f - f / 0.25f;
+            Draw.color(Color.white, fl * 0.7f);
+            Fill.circle(e.x, e.y, 6f + (1f - fl) * 18f);
         }
-        // 烟柱：向上漂散
-        Draw.color(Color.gray, Color.lightGray, e.fin());
-        Fill.circle(e.x + Mathf.range(2f), e.y + e.fin() * 45f, e.fout() * 8f);
+        arc.graphics.g2d.Lines.stroke(1f);
+        Draw.reset();
     });
 
     /** 世界卸载/重置时清空（ResetEvent：存档读入前、返回主菜单、新开局都会触发——
@@ -217,9 +223,8 @@ public class SatelliteManager {
                     // 只判 null 不够：存档 entity id 重复被引擎重新分配时（本方法注释里记的场景），
                     // 该 id 可能落到**别的单位**身上——那行记录既不会被剪除，覆盖判定还会改用那个单位的
                     // 位置（幽灵卫星覆盖 + launchedCount 虚高），且每 30 tick 广播给客机、不会自愈。
-                    // 因此还要求该实体确实是卫星（按机型判定——不能用 controller：玩家接管后
-                    // controller 会被换成 Player 对象，按 controller 判会把接管中的卫星误剪掉）。
-                    if (su == null || !SatelliteUnits.isSatellite(su)) list.remove(i);
+                    // 因此还要求该实体确实是卫星且仍归属本队（单位若被换队，旧队记录需摘除并由下方补建归入新队）。
+                    if (su == null || !SatelliteUnits.isSatellite(su) || su.team != t) list.remove(i);
                 }
                 if (list.isEmpty()) satRecords.remove(t);
             }
@@ -284,9 +289,11 @@ public class SatelliteManager {
                 // 所有击落来源统一从 UnitDestroyEvent 进入这里，避免只在某个攻击器的 shoot() 里播报而漏报。
                 if (isAuthority()) {
                     String name = unit.type == null ? "Satellite" : unit.type.localizedName;
-                    MessageSystem.instance.post(MessageSystem.info(
-                            Core.bundle.get("satellite.destroyed.title"),
-                            Core.bundle.format("satellite.destroyed", name), 8f));
+                    if (!Vars.headless) {
+                        MessageSystem.instance.post(MessageSystem.info(
+                                Core.bundle.get("satellite.destroyed.title"),
+                                Core.bundle.format("satellite.destroyed", name), 8f));
+                    }
                     Call.sendMessage(Core.bundle.format("satellite.destroyed", name));
                 }
                 list.remove(r);
@@ -904,8 +911,24 @@ public class SatelliteManager {
         int fuel = SatelliteConsole.fuelFor(orbit);
         int reason = launcher.checkLaunchResources(fuel);
         if (reason != LAUNCH_OK) return reason;
-        // 启动方块自绘发射动画（绕开 Effect 渲染管线，方块可见即特效可见）
-        launcher.launchAnim = 0f;
+        // 启动方块五阶段电影级发射动画（本地权威端立即播放，多人同步广播给全员客机）
+        launcher.triggerLaunchAnim(type, orbit);
+        int consoleTx = Math.round(consoleX / 8f), consoleTy = Math.round(consoleY / 8f);
+        mindustry.world.Tile cTile = Vars.world != null ? Vars.world.tile(consoleTx, consoleTy) : null;
+        if (cTile != null && cTile.build instanceof SatelliteConsole.SatelliteConsoleBuild cb && cb.team == team) {
+            cb.triggerUplinkPulse();
+        }
+        if (Vars.net.server()) {
+            // 敌方客户端只同步发射中枢升空特效（与 Call.effect(launchFx, launcher.x, launcher.y) 一致），
+            // 不下发控制台坐标，防止泄露己方控制台位置。
+            String fxPublic = launcher.tileX() + "," + launcher.tileY() + "|" + type + "|" + orbit;
+            String fxTeam = fxPublic + "|" + consoleTx + "," + consoleTy;
+            for (Player p : Groups.player) {
+                if (p.con != null) {
+                    Call.clientPacketReliable(p.con, "sat-launch-fx", p.team() == team ? fxTeam : fxPublic);
+                }
+            }
+        }
         // 扣该轨道所需石油与缓冲电力，重置该中枢使其可再生产
         launcher.consumeLaunchResources(fuel);
         Seq<SatelliteLauncher.SatelliteLauncherBuild> list = readyLaunchers.get(team);
@@ -941,18 +964,10 @@ public class SatelliteManager {
         unit.add();
         rec.unitId = unit.id;
         satRecords.get(team, Seq::new).add(rec);
-        // 发射特效（在发射中枢位置，全图广播）：原版火箭发射喷发 + 原版发射舱升空 + 原版大范围
-        // 冲击环（launchAccelerator 160px / launch 120px——launchPod 的细条纹会被光柱淹没，用大环保证
-        // 原版特效可辨识）+ 自定义尾焰 + 冲击波/烟雾
-        Call.effect(Fx.padlaunch, launcher.x, launcher.y, 0f, null);
-        Call.effect(Fx.launchPod, launcher.x, launcher.y, 0f, null); // 原版发射舱上升（舱体+烟迹升空）
-        Call.effect(Fx.launchAccelerator, launcher.x, launcher.y, 0f, null); // 原版加速器大环（160px 扩散）
-        Call.effect(Fx.launch, launcher.x, launcher.y, 0f, null); // 原版发射环（120px 扩散）
-        Call.effect(launchFx, launcher.x, launcher.y + 10f, 0f, null);
-        Call.effect(Fx.shockwave, launcher.x, launcher.y, 0f, null);
-        Call.effect(Fx.explosion, launcher.x, launcher.y, 0f, null);
-        Call.effect(Fx.smokeCloud, launcher.x, launcher.y, 0f, null);
+        // 辅助世界级冲击波（与方块五阶段电影级主特效互补，去除杂乱的旧爆炸黑烟堆叠）
+        Call.effect(Fx.launchAccelerator, launcher.x, launcher.y, 0f, null);
         Call.effect(Fx.bigShockwave, launcher.x, launcher.y, 0f, null);
+        Call.effect(launchFx, launcher.x, launcher.y, 0f, null);
         // 发射音效（核心发射音，全图可听）
         Call.soundAt(Sounds.coreLaunch, launcher.x, launcher.y, 1f, 1f);
         // 全图播报：xx队发射了一颗xx卫星到xx轨道

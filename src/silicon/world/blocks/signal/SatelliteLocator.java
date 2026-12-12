@@ -80,6 +80,7 @@ public class SatelliteLocator extends Block {
         super(name);
         buildType = SatelliteLocatorBuild::new;
         size = 2;
+        clipSize = DETECT_RANGE_TILES * 16f + 64f;
         solid = true;
         destructible = true;
         update = true;
@@ -196,6 +197,7 @@ public class SatelliteLocator extends Block {
             // 必须在 super.changeTeam 之前撤掉旧队下本座定位器的贡献：
             // super 会把 this.team 改成 next，之后再清会误伤新队的情报。
             SatelliteIntel.clearPublisher(team, selectedSignal, id);
+            selectedSignal = null;
             detected.clear();
             lastCount = 0;
             super.changeTeam(next);
@@ -248,19 +250,23 @@ public class SatelliteLocator extends Block {
             if (el >= 0f && el < pingTicks) {
                 float f = el / pingTicks;               // 0 → 1
                 float pingR = DETECT_RANGE_TILES * 8f;
-                Lines.stroke(2.4f * (1f - f), PING_COLOR.a(0.85f * (1f - f)));
+                Draw.color(PING_COLOR, 0.85f * (1f - f));
+                Lines.stroke(2.4f * (1f - f));
                 Lines.circle(x, y, f * pingR);
             }
 
             if (detected.size > 0) {
                 // 指向已定位目标的连线（细、常驻，表示"情报在持续刷新"）
-                Lines.stroke(1.2f, PING_COLOR.a(0.6f));
+                Draw.color(PING_COLOR, 0.6f);
+                Lines.stroke(1.2f);
                 for (Unit u : detected) {
+                    if (u == null || !u.isValid()) continue;
                     Lines.line(x, y, u.x, u.y);
                 }
             }
 
             Lines.stroke(1f);
+            Draw.reset();
             Draw.z(prevZ);
         }
 

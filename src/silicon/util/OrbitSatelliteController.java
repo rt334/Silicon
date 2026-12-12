@@ -78,19 +78,34 @@ public class OrbitSatelliteController extends AIController {
         u.set(SatelliteManager.scanX(rec), SatelliteManager.scanY(rec));
         u.vel.set(0f, 0f);
         if (orbit == SatelliteConsole.ORBIT_GEO) return; // 定点：朝向不更新
-        // 切线方向（装饰）：星下点轨迹的解析导数（EW：dx 恒定、dy 余弦；SSO 对偶）
-        float T = SatelliteManager.orbitPeriod(orbit);
-        float wave = Mathf.PI2 * (1f + SatelliteManager.SCAN_DRIFT) * SatelliteManager.scanU(rec);
+        // 切线方向（装饰）：与 SatelliteManager.scanXAt/scanYAt 完全一致的解析导数
+        // （旧实现误用 SCAN_MARGIN 替代 scanInset(orbit)，导致正弦摆动幅度偏大、卫星相对轨迹侧滑）
+        u.rotation = tangentAngle(
+                orbit,
+                SatelliteManager.scanU(rec),
+                Vars.world.unitWidth(),
+                Vars.world.unitHeight(),
+                SatelliteManager.scanInset(orbit));
+    }
+
+    /**
+     * 星下点轨迹在进度 {@code u} 处的解析切线角（度，与 {@code scanXAt/scanYAt} 严格一致）。
+     * GEO 定点轨道返回 90°（正北）。
+     */
+    public static float tangentAngle(int orbit, float u, float worldW, float worldH, float inset) {
+        if (orbit == SatelliteConsole.ORBIT_GEO) return 90f;
+        float k = Mathf.PI2 * (1f + SatelliteManager.SCAN_DRIFT);
+        float wave = k * u;
         float dx, dy;
         if (orbit == SatelliteConsole.ORBIT_SSO) {
-            dx = (Vars.world.unitWidth() / 2f - SatelliteManager.SCAN_MARGIN) * Mathf.PI2
-                    * (1f + SatelliteManager.SCAN_DRIFT) / T * Mathf.cos(wave);
-            dy = Vars.world.unitHeight() / T;
+            float amp = Math.max(worldW / 2f - inset, SatelliteManager.SCAN_MARGIN);
+            dx = amp * k * Mathf.cos(wave);
+            dy = worldH;
         } else {
-            dx = Vars.world.unitWidth() / T;
-            dy = (Vars.world.unitHeight() / 2f - SatelliteManager.SCAN_MARGIN) * Mathf.PI2
-                    * (1f + SatelliteManager.SCAN_DRIFT) / T * Mathf.cos(wave);
+            float amp = Math.max(worldH / 2f - inset, SatelliteManager.SCAN_MARGIN);
+            dx = worldW;
+            dy = amp * k * Mathf.cos(wave);
         }
-        u.rotation = Mathf.atan2(dy, dx) * 180f / Mathf.pi;
+        return Mathf.atan2(dy, dx) * 180f / Mathf.pi;
     }
 }

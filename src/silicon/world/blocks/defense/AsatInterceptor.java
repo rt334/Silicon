@@ -98,6 +98,7 @@ public class AsatInterceptor extends Turret {
         // 射程单位是**世界像素**（1 格 = 8 像素）：这里取 80 格 = 640px。
         // 早先写成 80f 实际只有 10 格——卫星从头顶掠过时几乎来不及锁定，塔形同虚设。
         range = 80f * 8f;
+        clipSize = range * 2f + 64f;
         reload = 180f;      // 3 秒/发 → 两发 6 秒
         shootCone = 8f;
         rotateSpeed = 3f;
@@ -342,6 +343,7 @@ public class AsatInterceptor extends Turret {
             target = null;
             lockTimer = 0f;
             inRange = 0;
+            selectedSignal = null;
             super.changeTeam(next);
         }
 
@@ -462,20 +464,25 @@ public class AsatInterceptor extends Turret {
             // 塔自身的锁定进度环（以方块中心为圆心，方块层之上）
             float prog = lockProgress();
             if (prog > 0f) {
-                Lines.stroke(2.2f, LOCK_COLOR.a(0.9f));
+                Draw.color(LOCK_COLOR, 0.9f);
+                Lines.stroke(2.2f);
                 Lines.arc(x, y, size * 4f + 3f, prog, -90f);
-                Lines.stroke(1f, LOCK_COLOR.a(0.25f));
+                Draw.color(LOCK_COLOR, 0.25f);
+                Lines.stroke(1f);
                 Lines.circle(x, y, size * 4f + 3f);
             }
 
             if (target instanceof Unit u && u.isValid()) {
                 // 瞄准线：虚线更像"瞄准"而不是"已经打出去"
-                Lines.stroke(1.2f, LOCK_COLOR.a(0.45f));
+                Draw.color(LOCK_COLOR, 0.45f);
+                Lines.stroke(1.2f);
                 Lines.dashLine(x, y, u.x, u.y, 10);
                 // 目标上的锁定环：进度满了就变亮，提示"下一发就是它"
-                Lines.stroke(2f, prog >= 1f ? LOCK_COLOR : LOCK_COLOR.a(0.7f));
+                Draw.color(LOCK_COLOR, prog >= 1f ? 1f : 0.7f);
+                Lines.stroke(2f);
                 Lines.arc(u.x, u.y, 10f, prog, -90f);
-                Lines.stroke(1f, LOCK_COLOR.a(0.35f));
+                Draw.color(LOCK_COLOR, 0.35f);
+                Lines.stroke(1f);
                 Lines.circle(u.x, u.y, 10f);
             }
 
@@ -485,16 +492,19 @@ public class AsatInterceptor extends Turret {
             if (ea >= 0f && ea < acquireTicks && target instanceof Unit tu && tu.isValid()) {
                 float fa = ea / acquireTicks;
                 float r = 22f - 10f * fa;
-                Lines.stroke(2.2f * (1f - fa), LOCK_COLOR);
+                Draw.color(LOCK_COLOR, 1f - fa);
+                Lines.stroke(2.2f * (1f - fa));
                 Lines.line(tu.x - r, tu.y - r, tu.x - r * 0.55f, tu.y - r);
                 Lines.line(tu.x - r, tu.y + r, tu.x - r * 0.55f, tu.y + r);
                 Lines.line(tu.x + r, tu.y - r, tu.x + r * 0.55f, tu.y - r);
                 Lines.line(tu.x + r, tu.y + r, tu.x + r * 0.55f, tu.y + r);
-                Lines.stroke(2f * (1f - fa), LOCK_COLOR.a(0.6f * (1f - fa)));
+                Draw.color(LOCK_COLOR, 0.6f * (1f - fa));
+                Lines.stroke(2f * (1f - fa));
                 Lines.circle(x, y, fa * size * 14f);
             }
 
             Lines.stroke(1f);
+            Draw.reset();
             Draw.z(prevZ);
         }
 

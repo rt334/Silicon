@@ -222,6 +222,14 @@ tasks.register('deploy', Jar) {
     }
 }
 
+tasks.register('assembleDebug') {
+    dependsOn 'jar'
+}
+
+tasks.register('lint') {
+    dependsOn 'compileJava'
+}
+
 /**
  * 判断文件是否为 zip（jar 也是 zip）：只读头两个字节是否为 "PK"。
  * 用于 R8 下载完整性校验——没有校验时，代理返回的 HTML 错误页或中断产生的截断文件

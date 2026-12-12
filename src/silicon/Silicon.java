@@ -488,6 +488,34 @@ public class Silicon extends Mod {
             // 卫星状态广播（服务器 → 客机）：应用主机权威状态（在轨数/归属信号/待发射数镜像）。
             // 包处理器在网络线程回调——一切状态/UI 操作必须 post 回主线程
             netClient.addPacketHandler("sat-state", s -> Core.app.post(() -> SatelliteManager.applyState(s)));
+            // 卫星发射五阶段动画同步（服务器 → 全员客机）：格式 "ltx,lty|type|orbit|ctx,cty"
+            netClient.addPacketHandler("sat-launch-fx", s -> Core.app.post(() -> {
+                try {
+                    String[] parts = s.split("\\|", -1);
+                    if (parts.length < 3 || world == null) return;
+                    String[] lxy = parts[0].split(",");
+                    if (lxy.length != 2) return;
+                    int ltx = Integer.parseInt(lxy[0].trim());
+                    int lty = Integer.parseInt(lxy[1].trim());
+                    int type = Integer.parseInt(parts[1].trim());
+                    int orbit = Integer.parseInt(parts[2].trim());
+                    mindustry.world.Tile lt = world.tile(ltx, lty);
+                    if (lt != null && lt.build instanceof silicon.world.blocks.satellite.SatelliteLauncher.SatelliteLauncherBuild lb) {
+                        lb.triggerLaunchAnim(type, orbit);
+                    }
+                    if (parts.length >= 4) {
+                        String[] cxy = parts[3].split(",");
+                        if (cxy.length == 2) {
+                            mindustry.world.Tile ct = world.tile(
+                                    Integer.parseInt(cxy[0].trim()), Integer.parseInt(cxy[1].trim()));
+                            if (ct != null && ct.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb) {
+                                cb.triggerUplinkPulse();
+                            }
+                        }
+                    }
+                } catch (NumberFormatException ignoredBadFx) {
+                }
+            }));
             // 离子炮开关回执（服务器 → 请求者）：用权威值覆盖客机的乐观更新
             netClient.addPacketHandler("sat-loic-result", s -> Core.app.post(() -> {
                 try {

@@ -1,0 +1,837 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Silicon 卫星贴图与发射特效预览台</title>
+  <meta name="description" content="像素工厂 Silicon 模组卫星控制台、卫星发射中枢原版画风贴图鉴赏与五阶段卫星发射特效实时预览台。" />
+  <meta property="og:title" content="Silicon 卫星贴图与发射特效预览台" />
+  <meta property="og:description" content="像素工厂 Silicon 模组卫星控制台、卫星发射中枢原版画风贴图鉴赏与五阶段卫星发射特效实时预览台。" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans:wght@400;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg-canvas: #0b0e17;
+      --bg-panel: #111827;
+      --bg-panel-alt: #161f30;
+      --border: #1e293b;
+      --border-strong: #334155;
+      --text-primary: #f1f5f9;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+      --accent-cyan: #06b6d4;
+      --accent-cyan-bright: #6fd8ff;
+      --accent-amber: #f59e0b;
+      --accent-crimson: #ef4444;
+      --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+
+    body {
+      margin: 0;
+      background-color: var(--bg-canvas);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.55;
+      letter-spacing: 0.01em;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Strict 3-zone Top Bar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 32px;
+      padding: 14px 28px;
+      background-color: rgba(11, 14, 23, 0.94);
+      border-bottom: 1px solid var(--border);
+      backdrop-filter: blur(8px);
+    }
+
+    .brand {
+      font-size: 17px;
+      font-weight: 700;
+      color: var(--text-primary);
+      text-decoration: none;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .topnav {
+      display: flex;
+      align-items: center;
+      gap: 28px;
+    }
+
+    .topnav a {
+      color: var(--text-secondary);
+      text-decoration: none;
+      font-size: 14px;
+      font-weight: 600;
+      white-space: nowrap;
+      flex-shrink: 0;
+      padding: 4px 0;
+      border-bottom: 2px solid transparent;
+      transition: color 150ms ease, border-color 150ms ease;
+    }
+
+    .topnav a:hover,
+    .topnav a:focus-visible {
+      color: var(--text-primary);
+      border-bottom-color: var(--accent-cyan);
+      outline: none;
+    }
+
+    .btn-primary {
+      background-color: var(--accent-amber);
+      color: #0b0e17;
+      border: none;
+      border-radius: 6px;
+      padding: 9px 18px;
+      font-family: var(--font-sans);
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1), background-color 150ms ease;
+    }
+
+    .btn-primary:hover {
+      background-color: #fbbf24;
+    }
+
+    .btn-primary:active {
+      transform: translateY(1px);
+    }
+
+    .btn-primary:focus-visible,
+    button:focus-visible,
+    input:focus-visible,
+    a:focus-visible {
+      outline: 2px solid var(--accent-cyan-bright);
+      outline-offset: 2px;
+    }
+
+    .page-shell {
+      max-width: 1400px;
+      margin: 0 auto;
+      padding: 28px 28px 64px;
+    }
+
+    /* Section 1: Asymmetric Split Console */
+    .workspace {
+      display: grid;
+      grid-template-columns: 340px minmax(0, 1fr);
+      gap: 24px;
+      align-items: stretch;
+    }
+
+    .panel {
+      background-color: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+
+    .control-col {
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .section-title {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      color: var(--text-primary);
+      text-wrap: balance;
+    }
+
+    .section-sub {
+      margin: 4px 0 0;
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+
+    .control-group {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .control-label {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+
+    .seg-bar {
+      display: grid;
+      grid-auto-flow: column;
+      grid-auto-columns: 1fr;
+      gap: 4px;
+      padding: 4px;
+      background-color: var(--bg-canvas);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+
+    .seg-btn {
+      background: transparent;
+      border: none;
+      border-radius: 4px;
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 600;
+      padding: 8px 10px;
+      min-height: 36px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 150ms ease, color 150ms ease;
+    }
+
+    .seg-btn:hover {
+      color: var(--text-primary);
+    }
+
+    .seg-btn[aria-pressed="true"] {
+      background-color: var(--bg-panel-alt);
+      color: var(--accent-cyan-bright);
+    }
+
+    .seg-btn.amber[aria-pressed="true"] {
+      color: #ffd37f;
+    }
+
+    .range-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    input[type="range"] {
+      flex: 1;
+      accent-color: var(--accent-cyan);
+      cursor: pointer;
+      height: 6px;
+    }
+
+    .btn-ghost {
+      background-color: var(--bg-panel-alt);
+      color: var(--text-primary);
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      padding: 8px 14px;
+      min-height: 38px;
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: border-color 150ms ease, background-color 150ms ease;
+    }
+
+    .btn-ghost:hover {
+      border-color: var(--accent-cyan);
+      background-color: #1c283d;
+    }
+
+    .action-row {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 10px;
+      margin-top: auto;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }
+
+    .stage-jumps {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 4px;
+    }
+
+    .jump-btn {
+      background-color: var(--bg-canvas);
+      color: var(--text-secondary);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 7px 4px;
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: border-color 150ms ease, color 150ms ease;
+    }
+
+    .jump-btn:hover,
+    .jump-btn[aria-current="step"] {
+      border-color: var(--accent-cyan);
+      color: var(--accent-cyan-bright);
+    }
+
+    /* Stage Viewport */
+    .stage-col {
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .stage-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 14px 20px;
+      border-bottom: 1px solid var(--border);
+      background-color: var(--bg-panel);
+    }
+
+    .phase-readout {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .phase-name {
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+
+    .phase-desc {
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .telemetry-strip {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+
+    .telemetry-item {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+    }
+
+    .telemetry-label {
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .telemetry-value {
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .canvas-wrap {
+      position: relative;
+      flex: 1;
+      min-height: 540px;
+      background-color: #1c2028;
+      cursor: crosshair;
+    }
+
+    canvas#simCanvas {
+      display: block;
+      width: 100%;
+      height: 540px;
+    }
+
+    .canvas-caption {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      padding: 10px 20px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    /* Section 2: Sprite Gallery */
+    .block-section {
+      margin-top: 48px;
+    }
+
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 20px;
+    }
+
+    .sprite-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .sprite-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 20px;
+    }
+
+    .sprite-card {
+      background-color: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .sprite-stage {
+      position: relative;
+      height: 280px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background-image:
+        linear-gradient(45deg, #242833 25%, transparent 25%),
+        linear-gradient(-45deg, #242833 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, #242833 75%),
+        linear-gradient(-45deg, transparent 75%, #242833 75%);
+      background-size: 32px 32px;
+      background-position: 0 0, 0 16px, 16px -16px, -16px 0;
+      background-color: #1e212b;
+      overflow: hidden;
+    }
+
+    .sprite-stage.show-grid::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background-image:
+        linear-gradient(to right, rgba(111, 216, 255, 0.12) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(111, 216, 255, 0.12) 1px, transparent 1px);
+      background-size: 32px 32px;
+    }
+
+    .sprite-img {
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+      transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
+      filter: drop-shadow(0 8px 18px rgba(0, 0, 0, 0.45));
+    }
+
+    .sprite-meta {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .sprite-name {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+
+    .sprite-specs {
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .sprite-desc {
+      margin: 4px 0 0;
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+
+    .sprite-actions {
+      margin-top: auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }
+
+    .download-link {
+      color: var(--accent-cyan-bright);
+      text-decoration: none;
+      font-size: 13px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .download-link:hover {
+      text-decoration: underline;
+    }
+
+    /* Section 3: Timeline Table */
+    .timeline-table {
+      width: 100%;
+      border-collapse: collapse;
+      background-color: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+
+    .timeline-table th,
+    .timeline-table td {
+      text-align: left;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+    }
+
+    .timeline-table th {
+      color: var(--text-secondary);
+      font-weight: 600;
+      background-color: var(--bg-panel-alt);
+    }
+
+    .timeline-table tr:last-child td {
+      border-bottom: none;
+    }
+
+    .timeline-row {
+      cursor: pointer;
+      transition: background-color 140ms ease;
+    }
+
+    .timeline-row:hover {
+      background-color: var(--bg-panel-alt);
+    }
+
+    .timeline-row.active-row {
+      background-color: rgba(6, 182, 212, 0.12);
+    }
+
+    @media (max-width: 1024px) {
+      .workspace {
+        grid-template-columns: 1fr;
+      }
+      .sprite-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    @media (max-width: 640px) {
+      .topbar {
+        padding: 12px 16px;
+        gap: 12px;
+      }
+      .topnav {
+        display: none;
+      }
+      .page-shell {
+        padding: 16px 16px 48px;
+      }
+      canvas#simCanvas {
+        height: 440px;
+      }
+      .canvas-wrap {
+        min-height: 440px;
+      }
+      .telemetry-strip {
+        gap: 12px;
+      }
+    }
+  </style>
+</head>
+<body data-state="ready">
+  <header class="topbar">
+    <a href="#simulator" class="brand">Silicon 卫星视觉工坊</a>
+    <nav class="topnav" aria-label="主导航">
+      <a href="#simulator">发射演练场</a>
+      <a href="#sprites">贴图鉴赏</a>
+      <a href="#timeline">阶段拆解</a>
+    </nav>
+    <button type="button" id="topLaunchBtn" class="btn-primary">发射卫星</button>
+  </header>
+
+  <main class="page-shell">
+    <section id="simulator" class="workspace" aria-label="卫星发射特效演练场">
+      <aside class="panel control-col">
+        <div>
+          <h1 class="section-title">卫星发射与方块动态预览</h1>
+          <p class="section-sub">1:1 复现模组贴图、机械爪动画与五阶段轨道发射特效</p>
+        </div>
+
+        <div class="control-group">
+          <div class="control-label">
+            <span>载荷种类</span>
+            <span id="payloadMeta" class="mono">信号卫星</span>
+          </div>
+          <div class="seg-bar" role="group" aria-label="选择载荷种类">
+            <button type="button" class="seg-btn" data-payload="0" aria-pressed="true">信号卫星</button>
+            <button type="button" class="seg-btn amber" data-payload="2" aria-pressed="false">LOIC 离子炮</button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <div class="control-label">
+            <span>目标轨道</span>
+            <span id="orbitMeta" class="mono">LEO · 1000 石油</span>
+          </div>
+          <div class="seg-bar" role="group" aria-label="选择目标轨道">
+            <button type="button" class="seg-btn" data-orbit="0" aria-pressed="true">LEO</button>
+            <button type="button" class="seg-btn" data-orbit="1" aria-pressed="false">MEO</button>
+            <button type="button" class="seg-btn amber" data-orbit="2" aria-pressed="false">GEO</button>
+            <button type="button" class="seg-btn" data-orbit="3" aria-pressed="false">SSO</button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <div class="control-label">
+            <span>中枢常态</span>
+            <span id="siloStateMeta" class="mono">已就绪</span>
+          </div>
+          <div class="seg-bar" role="group" aria-label="选择发射中枢状态">
+            <button type="button" class="seg-btn" data-silo="idle" aria-pressed="false">待机</button>
+            <button type="button" class="seg-btn" data-silo="producing" aria-pressed="false">制造中</button>
+            <button type="button" class="seg-btn" data-silo="ready" aria-pressed="true">已就绪</button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <div class="control-label">
+            <span>播放倍速</span>
+            <span id="speedMeta" class="mono">1.00×</span>
+          </div>
+          <div class="seg-bar" role="group" aria-label="选择播放倍速">
+            <button type="button" class="seg-btn" data-speed="0.25" aria-pressed="false">0.25×</button>
+            <button type="button" class="seg-btn" data-speed="0.5" aria-pressed="false">0.5×</button>
+            <button type="button" class="seg-btn" data-speed="1" aria-pressed="true">1×</button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <label class="control-label" for="timelineScrubber">
+            <span>发射时间轴</span>
+            <span id="timeReadout" class="mono">T+0.00 s / 3.50 s</span>
+          </label>
+          <div class="range-row">
+            <input id="timelineScrubber" type="range" min="0" max="210" step="1" value="0" aria-label="发射时间轴进度" />
+          </div>
+          <div class="stage-jumps" aria-label="快速跳转发射阶段">
+            <button type="button" class="jump-btn" data-jump="15">点火</button>
+            <button type="button" class="jump-btn" data-jump="58">升空</button>
+            <button type="button" class="jump-btn" data-jump="102">音爆</button>
+            <button type="button" class="jump-btn" data-jump="168">入轨</button>
+            <button type="button" class="jump-btn" data-jump="192">冷却</button>
+          </div>
+        </div>
+
+        <div class="action-row">
+          <button type="button" id="launchBtn" class="btn-primary">发射卫星</button>
+          <button type="button" id="pauseBtn" class="btn-ghost">暂停</button>
+        </div>
+      </aside>
+
+      <div class="panel stage-col">
+        <div class="stage-header">
+          <div class="phase-readout">
+            <span id="phaseName" class="phase-name">待命就绪</span>
+            <span id="phaseDesc" class="phase-desc">四臂机械爪锁紧载荷，电容缓冲满电</span>
+          </div>
+          <div class="telemetry-strip">
+            <div class="telemetry-item">
+              <span class="telemetry-label">爬升高度</span>
+              <span id="altValue" class="telemetry-value mono">0.0 px</span>
+            </div>
+            <div class="telemetry-item">
+              <span class="telemetry-label">机械爪退避</span>
+              <span id="clampValue" class="telemetry-value mono">0%</span>
+            </div>
+            <div class="telemetry-item">
+              <span class="telemetry-label">发射井余热</span>
+              <span id="heatValue" class="telemetry-value mono">0%</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="canvas-wrap">
+          <canvas id="simCanvas" data-testid="launch-canvas" width="960" height="540"></canvas>
+        </div>
+
+        <div class="canvas-caption">
+          <span>左：卫星控制台（3×3 · 实时雷达扫描与上行指令脉冲） · 右：卫星发射中枢（3×3 · 动态开井与五阶段发射特效）</span>
+          <span class="mono">clipSize = 900 · 60 FPS</span>
+        </div>
+      </div>
+    </section>
+
+    <section id="sprites" class="block-section" aria-label="方块贴图鉴赏">
+      <div class="section-head">
+        <div>
+          <h2 class="section-title">原版画风方块贴图鉴赏</h2>
+          <p class="section-sub">参考像素工厂 Serpulo 45° 斜切光照与钛钢铜色工业材质，无卡通黑边，96×96 标准 3×3 像素尺寸</p>
+        </div>
+        <div class="sprite-toolbar">
+          <div class="seg-bar" role="group" aria-label="贴图缩放比例">
+            <button type="button" class="seg-btn" data-zoom="1" aria-pressed="false">1× 原尺寸</button>
+            <button type="button" class="seg-btn" data-zoom="2" aria-pressed="true">2×</button>
+            <button type="button" class="seg-btn" data-zoom="2.5" aria-pressed="false">2.5× 细节</button>
+          </div>
+          <button type="button" id="gridToggleBtn" class="btn-ghost" aria-pressed="false">显示地格线</button>
+        </div>
+      </div>
+
+      <div class="sprite-grid">
+        <article class="sprite-card">
+          <div class="sprite-stage" data-sprite-stage>
+            <img
+              src="/sprites/blocks/satellite-console.png"
+              alt="卫星控制台 96x96 像素贴图"
+              width="96"
+              height="96"
+              class="sprite-img"
+              referrerPolicy="no-referrer"
+            />
+          </div>
+          <div class="sprite-meta">
+            <h3 class="sprite-name">卫星控制台</h3>
+            <div class="sprite-specs mono">satellite-console.png · 96×96 px · 3×3 格</div>
+            <p class="sprite-desc">顶部轨道上行天线阵列、中央正弦轨战术雷达屏、左侧指令按键组与右下琥珀色发射授权触发器。</p>
+          </div>
+          <div class="sprite-actions">
+            <span class="sprite-specs">四角铜质包边 · 实机叠加旋转雷达</span>
+            <a class="download-link" href="/sprites/blocks/satellite-console.png?download=1">下载 PNG</a>
+          </div>
+        </article>
+
+        <article class="sprite-card">
+          <div class="sprite-stage" data-sprite-stage>
+            <img
+              src="/sprites/blocks/satellite-launcher.png"
+              alt="卫星发射中枢 96x96 完整图标贴图"
+              width="96"
+              height="96"
+              class="sprite-img"
+              referrerPolicy="no-referrer"
+            />
+          </div>
+          <div class="sprite-meta">
+            <h3 class="sprite-name">卫星发射中枢（建造栏图标）</h3>
+            <div class="sprite-specs mono">satellite-launcher.png · 96×96 px · 3×3 格</div>
+            <p class="sprite-desc">上方冷冻液观察窗、下方石油燃料管路、左右 10k 电力缓冲电容翼片，四臂机械爪抱紧井内待发卫星。</p>
+          </div>
+          <div class="sprite-actions">
+            <span class="sprite-specs">用于建造栏、图鉴与蓝图预览</span>
+            <a class="download-link" href="/sprites/blocks/satellite-launcher.png?download=1">下载 PNG</a>
+          </div>
+        </article>
+
+        <article class="sprite-card">
+          <div class="sprite-stage" data-sprite-stage>
+            <img
+              src="/sprites/blocks/satellite-launcher-base.png"
+              alt="卫星发射中枢 96x96 开井动态底座贴图"
+              width="96"
+              height="96"
+              class="sprite-img"
+              referrerPolicy="no-referrer"
+            />
+          </div>
+          <div class="sprite-meta">
+            <h3 class="sprite-name">发射中枢开井底座</h3>
+            <div class="sprite-specs mono">satellite-launcher-base.png · 96×96 px · 3×3 格</div>
+            <p class="sprite-desc">敞开式深井导流槽底座，供实机实时渲染全息组装光束、信号星/LOIC 涂装切换与可伸缩机械爪。</p>
+          </div>
+          <div class="sprite-actions">
+            <span class="sprite-specs">实机底座 · 缺图自动回落主贴图</span>
+            <a class="download-link" href="/sprites/blocks/satellite-launcher-base.png?download=1">下载 PNG</a>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section id="timeline" class="block-section" aria-label="五阶段发射特效拆解">
+      <div class="section-head">
+        <div>
+          <h2 class="section-title">五阶段发射特效时间轴拆解</h2>
+          <p class="section-sub">点击任意阶段行可立即定格并跳转到画布中的对应瞬间</p>
+        </div>
+      </div>
+
+      <table class="timeline-table">
+        <thead>
+          <tr>
+            <th>阶段</th>
+            <th>时间窗</th>
+            <th>核心视觉元素</th>
+            <th>联机与性能机制</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="timeline-row" data-row-jump="15" data-row-stage="1">
+            <td><strong>01. 点火蓄能与机械爪退避</strong></td>
+            <td class="mono">0.00s – 0.49s (0–29t)</td>
+            <td>四角电容高压折线电弧汇聚、冷冻液四向白雾泄压、四臂机械爪平滑外退、井心聚能收缩环</td>
+            <td>触发近场震屏与控制台顶部天线青色上行指令脉冲</td>
+          </tr>
+          <tr class="timeline-row" data-row-jump="58" data-row-stage="2">
+            <td><strong>02. 重型升空与马赫钻石尾焰</strong></td>
+            <td class="mono">0.49s – 1.47s (29–88t)</td>
+            <td>四向导流槽横喷烈焰、三次方加速升空、5 颗脉动马赫激波节、18 团暖底冷灰烟云与 26 颗螺旋火星</td>
+            <td>确定性种子粒子，零逐帧随机抖动、零 Color 内存分配</td>
+          </tr>
+          <tr class="timeline-row" data-row-jump="102" data-row-stage="3">
+            <td><strong>03. Max-Q 音爆与助推器分离</strong></td>
+            <td class="mono">1.47s – 1.96s (88–118t)</td>
+            <td>俯视椭圆透视跨音速音爆激波盘、箭首白雾圆锥、双侧挂助推器对称翻滚坠落与残烟尾迹</td>
+            <td>绘制在飞行单位层之上，绝不被空中单位遮挡</td>
+          </tr>
+          <tr class="timeline-row" data-row-jump="168" data-row-stage="4">
+            <td><strong>04. 二级等离子点火与入轨星芒</strong></td>
+            <td class="mono">1.96s – 3.08s (118–185t)</td>
+            <td>尾焰切换轨道等离子（信号青 / LOIC 赤橙）、太阳翼平滑展开、高空四角星芒跃迁与轨道色锁轨环</td>
+            <td>clipSize 扩至 900px，高空星芒随镜头微移不提前裁切</td>
+          </tr>
+          <tr class="timeline-row" data-row-jump="192" data-row-stage="5">
+            <td><strong>05. 发射井冷却与机械爪复位</strong></td>
+            <td class="mono">2.66s – 3.50s (160–210t)</td>
+            <td>发射井熔岩余热平滑消退、导流槽飘起残余蒸汽、四臂机械爪平缓合拢回归待命位</td>
+            <td>经 sat-launch-fx 联机包广播全员，主机与客机表现完全一致</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+  </main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -3,6 +3,7 @@ package silicon.world.blocks.satellite;
 import arc.Core;
 import arc.scene.ui.layout.Table;
 import arc.struct.Seq;
+import arc.util.Time;
 import arc.util.io.Reads;
 import arc.util.io.Writes;
 import mindustry.Vars;
@@ -13,6 +14,7 @@ import mindustry.world.Block;
 import silicon.content.SatelliteUnits;
 import silicon.ui.SatelliteConsoleDialog;
 import silicon.util.LoicWeapon;
+import silicon.util.SatelliteLaunchVfx;
 import silicon.util.SatelliteManager;
 import silicon.world.blocks.signal.SignalChannel;
 import silicon.world.blocks.signal.SignalSource;
@@ -107,6 +109,8 @@ public class SatelliteConsole extends Block {
         destructible = true;
         update = true;
         configurable = true;
+        // 发射时顶部天线发出上行指令光束与波纹，留足裁剪边界
+        clipSize = 240f;
         // 需要供电：100 电力/秒（选中面板显示原版电力条）
         consumePower(POWER_CONSUMPTION);
         // 卫星所属信号走原版 configure 机制同步（服务器 tileConfig 权威下发，各端 selectedSignal 一致）；
@@ -139,6 +143,28 @@ public class SatelliteConsole extends Block {
         public float lastLaunchRequest = Float.NEGATIVE_INFINITY;
         /** 上次收到 sat-retire 请求的时间（tick；与发射同一套限流，挡客机重放） */
         public float lastRetireRequest = Float.NEGATIVE_INFINITY;
+        /** 发射瞬间控制台顶部天线发出的轨道上行脉冲计时（纯视觉，不落存档） */
+        public float uplinkPulse = -1f;
+
+        /** 触发控制台发射上行指令脉冲动画 */
+        public void triggerUplinkPulse() {
+            this.uplinkPulse = 0f;
+        }
+
+        @Override
+        public void draw() {
+            super.draw();
+            boolean hasPow = power != null && power.status > 0.001f;
+            boolean ready = boundHub != null && boundHub.isValid() && boundHub.produced;
+            boolean producing = boundHub != null && boundHub.isValid() && !boundHub.produced && boundHub.progress > 0f;
+            if (uplinkPulse >= 0f) {
+                uplinkPulse += Time.delta;
+                if (uplinkPulse >= SatelliteLaunchVfx.UPLINK_PULSE_TICKS) {
+                    uplinkPulse = -1f;
+                }
+            }
+            SatelliteLaunchVfx.drawConsoleOverlay(x, y, hasPow, enabled, ready, producing, uplinkPulse);
+        }
 
         /**
          * 绑定信号自动失效：绑定的编码在本队已无任何存活信号源（源被拆掉/被打掉）时自动清除绑定，
@@ -154,6 +180,17 @@ public class SatelliteConsole extends Block {
                 selectedSignal = null;
                 configure("");
             }
+        }
+
+        @Override
+        public void changeTeam(mindustry.game.Team next) {
+            // 夺取/换队时清空旧队信号绑定与中枢配对缓存，防止跨队沿用旧绑定
+            selectedSignal = null;
+            boundHub = null;
+            hubCount = 0;
+            consoleCount = 0;
+            consoleInRange = false;
+            super.changeTeam(next);
         }
 
         /** 当前绑定的唯一发射中枢（多台/未绑定返回 null） */
@@ -224,6 +261,12 @@ public class SatelliteConsole extends Block {
                 Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }
+            // 仅允许切换本队在轨 LOIC 的火控开关（防跨队/非离子炮误改）
+            SatelliteManager.SatelliteRecord rec = SatelliteManager.satellites(team).find(r -> r.unitId == unitId);
+            if (rec == null || rec.type != SatelliteLauncher.TYPE_ION) return;
+            mindustry.gen.Unit su = Groups.unit.getByID(unitId);
+            if (su != null && su.team != team) return;
+
             LoicWeapon.State s = LoicWeapon.state(unitId);
             boolean nextAuto = autoFire ? !s.autoFire : s.autoFire;
             boolean nextSats = autoFire ? s.attackSats : !s.attackSats;
@@ -236,6 +279,8 @@ public class SatelliteConsole extends Block {
             }
             s.autoFire = nextAuto;
             s.attackSats = nextSats;
+            rec.loicAutoFire = nextAuto;
+            rec.loicAttackSats = nextSats;
             SatelliteManager.broadcastState(team);
         }
 
@@ -320,7 +365,7 @@ public class SatelliteConsole extends Block {
                 return;
             }
             mindustry.gen.Unit u = Groups.unit.getByID(unitId);
-            if (u == null || u.team != team) return;
+            if (u == null || u.team != team || !SatelliteUnits.isSatellite(u)) return;
             u.kill();
         }
 

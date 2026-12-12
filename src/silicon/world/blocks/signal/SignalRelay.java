@@ -97,7 +97,7 @@ public class SignalRelay extends Block {
         if (list.size > 0) {
             for (int i = list.size - 1; i >= 0; i--) {
                 SignalRelayBuild rb = list.get(i);
-                if (rb.removed || !rb.isValid()) {
+                if (rb.removed || !rb.isValid() || rb.team != team) {
                     list.remove(i);
                 }
             }
@@ -149,9 +149,10 @@ public class SignalRelay extends Block {
 
         @Override
         public void changeTeam(Team next) {
+            // 夺取/换队：立即停止沿用旧队编码转发，并失效分队缓存
+            active = false;
+            selectedSource = null;
             super.changeTeam(next);
-            // 夺取/换队：recache 按队分桶，不失效会让旧队仍把本中继当发射机（参与信号/CCI）、
-            // 新队列表却漏掉它（级联断一环）。与 SignalSource / SignalJammer 同款防护。
             SignalRelay.markDirty();
         }
 

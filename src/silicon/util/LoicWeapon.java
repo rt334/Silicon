@@ -94,6 +94,8 @@ public class LoicWeapon extends Weapon {
     /** 换图/读档时清空（与 SatelliteIntel 同步，见 SatelliteManager.reset） */
     public static void clear() {
         states.clear();
+        debugTick.clear();
+        debugHadTarget.clear();
     }
 
     /** 该单位是不是"低轨卫星"（LEO 或 SSO：SSO 与 LEO 同属低轨，只是倾角不同） */
@@ -281,11 +283,10 @@ public class LoicWeapon extends Weapon {
         // 对低轨卫星目标走 scripted 伤害，和 ASAT 拦截塔使用同一条可靠路径。
         if (mount.target instanceof Unit target && isLowOrbitSatellite(target)) {
             float hitX = target.x, hitY = target.y;
-            float midX = (shootX + hitX) * 0.5f, midY = (shootY + hitY) * 0.5f;
-            // 卫星目标不生成可碰撞子弹：补齐同一条视觉链，避免 scripted 伤害看起来像"无动画瞬移"。
-            bullet.shootEffect.at(shootX, shootY, rotation);
-            Fx.artilleryTrail.at(midX, midY, rotation);
-            Fx.massiveExplosion.at(hitX, hitY);
+            // 卫星目标不生成可碰撞子弹：补齐完整轨道离子束 + 命中爆裂视觉链
+            SatelliteUnits.ionShootFx.at(shootX, shootY, rotation);
+            SatelliteUnits.ionOrbitalBeamFx.at(shootX, shootY, rotation, new float[]{hitX, hitY});
+            SatelliteUnits.ionHitFx.at(hitX, hitY, rotation);
             Fx.shockwave.at(hitX, hitY);
             if (!SatelliteManager.isAuthority()) return;
             float beforeHealth = target.health;
@@ -299,7 +300,8 @@ public class LoicWeapon extends Weapon {
             }
             if (target.health <= 0f && target.isValid()) target.kill();
             if (!target.isValid()) {
-                Fx.blastExplosion.at(hitX, hitY);
+                Call.effect(Fx.blastExplosion, hitX, hitY, 0f, null);
+                Call.effect(Fx.sparkExplosion, hitX, hitY, 0f, null);
             }
             return;
         }

@@ -175,9 +175,11 @@ public class SatelliteConsoleDialog extends BaseDialog {
         buttons.setBackground(bgHeader);
         buildFooterBar(buttons);
 
-        // 周期刷新绑定状态与防空快照；若控制台在打开期间被摧毁，自动关闭窗口
+        // 周期刷新绑定状态与防空快照；若控制台被摧毁、换队或玩家切队，自动关闭窗口
         update(() -> {
-            if (console.dead() || !console.isValid() || Vars.state == null || Vars.state.isMenu()) {
+            if (console.dead() || !console.isValid() || console.team != team
+                    || (Vars.player != null && Vars.player.team() != team)
+                    || Vars.state == null || Vars.state.isMenu()) {
                 hide();
                 return;
             }
@@ -1554,7 +1556,7 @@ public class SatelliteConsoleDialog extends BaseDialog {
     private boolean canPossess(Unit u) {
         if (u == null || !u.isValid() || u.dead) return false;
         if (u.team != team) return false;
-        if (Vars.player == null || Vars.state == null || Vars.state.rules == null) return false;
+        if (Vars.player == null || Vars.player.team() != team || Vars.state == null || Vars.state.rules == null) return false;
         if (!Vars.state.rules.possessionAllowed) return false;
         return u.playerControllable() && u.isAI();
     }

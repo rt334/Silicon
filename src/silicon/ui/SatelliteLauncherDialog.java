@@ -85,9 +85,11 @@ public class SatelliteLauncherDialog extends BaseDialog {
         buttons.setBackground(SatelliteUiTheme.bgHeader());
         buildFooterBar(buttons);
 
-        // 周期刷新配对控制台与材料行（若方块在打开期间被拆毁，自动关闭）
+        // 周期刷新配对控制台与材料行（若方块被拆毁、换队或玩家切队，自动关闭）
         update(() -> {
-            if (launcher.dead() || !launcher.isValid() || Vars.state == null || Vars.state.isMenu()) {
+            if (launcher.dead() || !launcher.isValid() || launcher.team != team
+                    || (Vars.player != null && Vars.player.team() != team)
+                    || Vars.state == null || Vars.state.isMenu()) {
                 hide();
                 return;
             }

@@ -88,7 +88,18 @@ public class SatelliteTrajectory {
         Events.run(EventType.Trigger.drawOver, SatelliteTrajectory::update);
     }
 
+    /**
+     * 判断观察者队伍是否有权预览某颗卫星的世界轨迹/覆盖圈。
+     * 仅允许预览己方在轨卫星（无玩家上下文如无头测试传 null 时放行），
+     * 防止在多人对抗中通过鼠标悬停直接透视敌方卫星的 ±50s 航迹、信号覆盖或 LOIC 射程。
+     */
+    public static boolean canPreview(Unit u, mindustry.game.Team viewerTeam) {
+        if (u == null || !u.isValid() || !SatelliteUnits.isSatellite(u)) return false;
+        return viewerTeam == null || u.team == viewerTeam;
+    }
+
     static void update() {
+        mindustry.game.Team viewerTeam = Vars.player == null ? null : Vars.player.team();
         hoveredUnit = pick();
         int hoveredId = hoveredUnit == null ? -1 : hoveredUnit.id;
         boolean hoveredDrawn = false;
@@ -100,7 +111,7 @@ public class SatelliteTrajectory {
                 int id = it.next();
                 Unit u = Groups.unit.getByID(id);
                 SatelliteManager.SatelliteRecord r = SatelliteManager.recordOf(id);
-                if (u == null || !u.isValid() || r == null) {
+                if (u == null || !u.isValid() || r == null || !canPreview(u, viewerTeam)) {
                     pruneBuf.add(id);
                     continue;
                 }
@@ -118,14 +129,15 @@ public class SatelliteTrajectory {
         }
     }
 
-    /** 鼠标下最近的卫星（判定窗：视觉尺寸的一半 + 少量容差） */
+    /** 鼠标下最近的己方卫星（判定窗：视觉尺寸的一半 + 少量容差；过滤敌方卫星防航迹泄露） */
     static Unit pick() {
         if (Vars.state == null || Vars.state.isMenu() || Vars.world == null) return null;
+        mindustry.game.Team viewerTeam = Vars.player == null ? null : Vars.player.team();
         Vec2 m = Core.input.mouseWorld();
         Unit best = null;
         float bestDst = Float.MAX_VALUE;
         for (Unit u : Groups.unit) {
-            if (!SatelliteUnits.isSatellite(u)) continue;
+            if (!canPreview(u, viewerTeam)) continue;
             float pad = u.type.hitSize / 2f + HOVER_PAD;
             float dst = Mathf.dst(m.x, m.y, u.x, u.y);
             if (dst > pad || dst >= bestDst) continue;
@@ -161,7 +173,8 @@ public class SatelliteTrajectory {
             // GEO 的覆盖是全图（对角线），画出来会糊满屏幕，因此跳过；
             // LOIC 是武器卫星、不提供信号覆盖（见 SatelliteManager.satelliteRawAt），同样跳过。
             if (!loic) {
-                Lines.stroke(1.4f, RANGE_COLOR.a(pinned ? 0.38f : 0.5f));
+                Draw.color(RANGE_COLOR, pinned ? 0.38f : 0.5f);
+                Lines.stroke(1.4f);
                 Lines.circle(x0, y0, SatelliteManager.coverageRadius(orbit));
             }
         }
@@ -169,23 +182,39 @@ public class SatelliteTrajectory {
         // 攻击范围：只对挂武器的机型（LOIC）画。这是**武器索敌射程**，与信号覆盖是两回事。
         if (loic) {
             float attackRange = SatelliteUnits.ION_RANGE_TILES * 8f;
-            Lines.stroke(2f, ATTACK_COLOR.a(pinned ? 0.72f : 0.85f));
+            Draw.color(ATTACK_COLOR, pinned ? 0.72f : 0.85f);
+            Lines.stroke(2f);
             Lines.circle(x0, y0, attackRange);
             // 内侧一圈淡描，让边界在亮色地形上也看得清
-            Lines.stroke(1f, ATTACK_COLOR.a(0.35f));
+            Draw.color(ATTACK_COLOR, 0.35f);
+            Lines.stroke(1f);
             Lines.circle(x0, y0, attackRange - 3f);
         }
 
         // 当前位置标记（定点轨道也画，它至少告诉玩家"这颗在这儿"）
-        Lines.stroke(2.2f, pinned ? FUTURE_COLOR : Color.white);
+        Draw.color(pinned ? FUTURE_COLOR : Color.white, 1f);
+        Lines.stroke(2.2f);
         Lines.circle(x0, y0, pinned ? 9f : 7f);
         if (pinned) {
-            Lines.stroke(1.2f, Color.white);
+            Draw.color(Color.white, 1f);
+            Lines.stroke(1.2f);
             Lines.poly(x0, y0, 4, 13f, 45f);
         }
         Lines.stroke(1f);
+        Draw.reset();
 
         Draw.z(prevZ);
+    }
+
+    /**
+     * 判断相邻采样点是否在同一条连续轨迹段内（未跨越主回绕轴：LEO/MEO 查 X 轴，SSO 查 Y 轴）。
+     */
+    public static boolean isSegmentContiguous(int orbit, float prevX, float prevY,
+                                              float x, float y, float worldW, float worldH) {
+        if (Float.isNaN(prevX) || Float.isNaN(prevY)) return false;
+        boolean wrapX = orbit != SatelliteConsole.ORBIT_SSO;
+        float wrapLimit = (wrapX ? worldW : worldH) * 0.5f;
+        return wrapX ? Math.abs(x - prevX) < wrapLimit : Math.abs(y - prevY) < wrapLimit;
     }
 
     /**
@@ -196,9 +225,6 @@ public class SatelliteTrajectory {
                             float fromSec, float toSec, float duPerSecond, Color color, float alpha) {
         float u0 = SatelliteManager.scanU(r);
         float w = Vars.world.unitWidth(), h = Vars.world.unitHeight();
-        // 回绕轴：LEO/MEO 走 X，SSO 走 Y；另一轴是正弦摆动，不存在回绕
-        boolean wrapX = orbit != SatelliteConsole.ORBIT_SSO;
-        float wrapLimit = (wrapX ? w : h) * 0.5f;
 
         float prevX = Float.NaN, prevY = Float.NaN;
         for (float t = fromSec; t <= toSec + 0.0001f; t += SAMPLE_STEP) {
@@ -209,10 +235,10 @@ public class SatelliteTrajectory {
             float fade = SatelliteManager.presence(orbit, u);
             // 边界裁剪：越出地图矩形的采样点不画（回绕轴允许贴边，但不出界）
             boolean inside = x >= 0f && x <= w && y >= 0f && y <= h;
-            boolean contiguous = !Float.isNaN(prevX)
-                    && (!wrapX || Math.abs(x - prevX) < wrapLimit);
+            boolean contiguous = isSegmentContiguous(orbit, prevX, prevY, x, y, w, h);
             if (inside && contiguous && fade > 0.02f) {
-                Lines.stroke(2f, color.a(alpha * fade));
+                Draw.color(color, alpha * fade);
+                Lines.stroke(2f);
                 Lines.line(prevX, prevY, x, y);
             }
             // 出界后重置链头，避免用一条长线跨过缺口
@@ -224,5 +250,6 @@ public class SatelliteTrajectory {
                 prevY = Float.NaN;
             }
         }
+        Draw.reset();
     }
 }

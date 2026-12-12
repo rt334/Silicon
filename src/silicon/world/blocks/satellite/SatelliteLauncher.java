@@ -2,12 +2,8 @@ package silicon.world.blocks.satellite;
 
 import arc.Core;
 import arc.func.Boolp;
-import arc.graphics.Blending;
-import arc.graphics.Color;
 import arc.graphics.g2d.Draw;
-import arc.graphics.g2d.Fill;
-import arc.graphics.g2d.Lines;
-import arc.math.Angles;
+import arc.graphics.g2d.TextureRegion;
 import arc.math.Mathf;
 import arc.scene.Element;
 import arc.scene.ui.Image;
@@ -17,7 +13,7 @@ import arc.struct.Seq;
 import arc.util.Time;
 import arc.util.io.Reads;
 import arc.util.io.Writes;
-import mindustry.graphics.Layer;
+import mindustry.entities.Effect;
 
 import java.util.Locale;
 import mindustry.content.Items;
@@ -37,6 +33,7 @@ import mindustry.world.meta.StatUnit;
 import silicon.ui.SatelliteLauncherDialog;
 import silicon.ui.SatelliteUiTheme;
 import silicon.util.MessageSystem;
+import silicon.util.SatelliteLaunchVfx;
 import silicon.util.SatelliteManager;
 import silicon.world.blocks.signal.SignalChannel;
 
@@ -164,6 +161,9 @@ public class SatelliteLauncher extends Block {
         }
     }
 
+    /** 开井底座贴图（用于实机内动态绘制机械爪、组装全息与发射井余热；缺图时回落到默认 region） */
+    public TextureRegion baseRegion;
+
     public SatelliteLauncher(String name) {
         super(name);
         buildType = SatelliteLauncherBuild::new;
@@ -172,6 +172,8 @@ public class SatelliteLauncher extends Block {
         destructible = true;
         update = true;
         configurable = true;
+        // 卫星升空光柱与入轨星芒高达 380px+，放大裁剪半径防止镜头微移时特效被提前裁切
+        clipSize = 900f;
         // 生产阶段耗电（电网直耗）；发射用 10000 缓冲由本方块充电积累
         consumePower(POWER_CONSUMPTION);
         // 材料储存（物品 + 液体：石油/冷冻液）
@@ -189,6 +191,15 @@ public class SatelliteLauncher extends Block {
                 b.selectedType = Math.max(TYPE_SIGNAL, Math.min(TYPE_COUNT - 1, v == null ? TYPE_SIGNAL : v)));
         // 运行时快照（battery|progress|produced|lockedType）：服务器周期下发，客机应用镜像，使面板/提示与主机一致
         config(String.class, (SatelliteLauncherBuild b, String s) -> b.applySnapshot(s));
+    }
+
+    @Override
+    public void load() {
+        super.load();
+        baseRegion = Core.atlas.find(name + "-base");
+        if (!baseRegion.found()) {
+            baseRegion = Core.atlas.find("satellite-launcher-base");
+        }
     }
 
     /** 快照字段分隔符 */
@@ -229,8 +240,21 @@ public class SatelliteLauncher extends Block {
         public float battery = 0f;
         /** 本中枢是否已生产完成一颗（待发射） */
         public boolean produced = false;
-        /** 发射动画计时（tick，-1=未在发射）：由 SatelliteManager 在发射成功时启动，方块自绘特效（绕开 Effect 渲染管线，保证可见） */
+        /** 发射动画计时（tick，-1=未在发射）：权威端发射成功时启动，联机客机由 sat-launch-fx 同步启动 */
         public float launchAnim = -1f;
+        /** 本次发射动画对应的卫星种类与轨道（纯客户端表现字段，不落存档） */
+        public int launchType = TYPE_SIGNAL;
+        public int launchOrbit = SatelliteConsole.ORBIT_LEO;
+
+        /** 启动五阶段发射特效并触发近场震屏（单机/主机/客机统一入口） */
+        public void triggerLaunchAnim(int type, int orbit) {
+            this.launchType = isValidType(type) ? type : TYPE_SIGNAL;
+            this.launchOrbit = Mathf.clamp(orbit, SatelliteConsole.ORBIT_LEO, SatelliteConsole.ORBIT_SSO);
+            this.launchAnim = 0f;
+            if (!Vars.headless) {
+                Effect.shake(7.5f, 45f, x, y);
+            }
+        }
         /** 石油需求显示用轨道：绑定本中枢的唯一控制台的所选轨道（无唯一绑定控制台为 -1 → 面板显示区间） */
         private int displayOrbit = -1;
         /** 控制台轨道扫描节流（显示面板帧） */
@@ -317,10 +341,13 @@ public class SatelliteLauncher extends Block {
                 String typeKey = lockedType == TYPE_ION
                         ? "block.silicon-satellite-launcher.type.ion"
                         : "block.silicon-satellite-launcher.type.signal";
-                MessageSystem.instance.post(MessageSystem.info(
-                        Core.bundle.get("block.silicon-satellite-launcher.complete.title"),
-                        Core.bundle.format("block.silicon-satellite-launcher.complete",
-                                Core.bundle.get(typeKey)), 8f));
+                // 生产完成提示属于队内私有情报：仅在本地玩家同队（或单机无玩家上下文）时弹出，避免泄露敌方产星时机
+                if (!Vars.headless && (Vars.player == null || Vars.player.team() == team)) {
+                    MessageSystem.instance.post(MessageSystem.info(
+                            Core.bundle.get("block.silicon-satellite-launcher.complete.title"),
+                            Core.bundle.format("block.silicon-satellite-launcher.complete",
+                                    Core.bundle.get(typeKey)), 8f));
+                }
                 register();
             }
         }
@@ -408,73 +435,38 @@ public class SatelliteLauncher extends Block {
             unregister();
         }
 
-        /** 绘制：生产完成时方块上方悬浮「可发射」提示；发射时自绘光柱尾焰发射特效（方块可见即特效可见） */
+        @Override
+        public void changeTeam(mindustry.game.Team next) {
+            // 必须在 super.changeTeam 之前从旧队待发射列表摘除，再按新队重新登记，
+            // 否则旧队 readyLaunchers 永久残留幽灵项且新队看不到这台已就绪中枢。
+            unregister();
+            displayOrbit = -1;
+            super.changeTeam(next);
+            if (produced) register();
+        }
+
+        /** 绘制：开井底座 + 井内实时生产/就绪载荷与四臂机械爪 + 五阶段电影级发射特效 */
         @Override
         public void draw() {
-            super.draw();
-            // 发射特效：方块自绘（光柱尾焰 + 向上粒子 + 烟柱），绕开引擎 Effect 渲染管线
+            if (baseRegion != null && baseRegion.found()) {
+                Draw.rect(baseRegion, x, y);
+            } else {
+                super.draw();
+            }
+            boolean hasPow = power != null && power.status > 0.001f;
+            int shownType = (produced || progress > 0f) ? lockedType : selectedType;
+            float total = produceTime(shownType);
+            float prodFrac = produced ? 1f : (total > 0f ? Mathf.clamp(progress / total) : 0f);
+            float batFrac = Mathf.clamp(battery / LAUNCH_POWER);
+
+            SatelliteLaunchVfx.drawSiloState(x, y, hasPow, enabled, produced, prodFrac, batFrac, shownType, launchAnim);
+
             if (launchAnim >= 0f) {
                 launchAnim += Time.delta;
-                if (launchAnim > 90f) {
+                if (launchAnim >= SatelliteLaunchVfx.DURATION_TICKS) {
                     launchAnim = -1f;
                 } else {
-                    float t = Math.min(1f, launchAnim / 90f);
-                    Draw.z(Layer.effect);
-
-                    // —— 地面段：起喷白闪 + 扩散冲击环（前 45%，加色混合）——
-                    if (t < 0.45f) {
-                        float rt = t / 0.45f;
-                        Draw.blend(Blending.additive);
-                        Draw.color(Color.white, 0.55f * (1f - rt));
-                        Fill.circle(x, y, 4f + rt * 16f);
-                        Draw.color(Pal.lightOrange, 0.7f * (1f - rt));
-                        Lines.stroke(0.5f + 3f * (1f - rt));
-                        Lines.circle(x, y, 6f + rt * 36f);
-                        Draw.blend(Blending.normal);
-                    }
-
-                    // —— 垂直光柱：外层辉光 → 橙色主体 → 白色内核，底宽顶窄、随时间收束（加色混合）——
-                    float bh = 130f * Mathf.pow(t, 0.3f);          // 柱高快速长成
-                    float bw = 5.5f * (1f - t * 0.55f);            // 底半宽随时间收束
-                    Draw.blend(Blending.additive);
-                    Draw.color(Pal.lightOrange, 0.22f * (1f - t * 0.35f));
-                    Fill.quad(x - bw, y, x + bw, y, x + bw * 0.55f, y + bh, x - bw * 0.55f, y + bh);
-                    Draw.color(Pal.lightOrange, 0.65f * (1f - t * 0.45f));
-                    Fill.quad(x - bw * 0.42f, y, x + bw * 0.42f, y, x + bw * 0.16f, y + bh, x - bw * 0.16f, y + bh);
-                    Draw.color(Color.white, 0.5f * (1f - t));
-                    Fill.quad(x - bw * 0.14f, y, x + bw * 0.14f, y, x + bw * 0.05f, y + bh * 0.9f, x - bw * 0.05f, y + bh * 0.9f);
-
-                    // —— 上升粒子流：种子化确定性轨迹（初相错落 + 正弦横漂 + 升高缩小），替代逐帧随机抖动 ——
-                    for (int i = 0; i < 14; i++) {
-                        float pt = (t * 1.7f + i * 0.37f) % 1f;    // 粒子生命周期 0..1（初相错落）
-                        float px = x + Mathf.sin((pt * 7f + i * 1.9f) * Mathf.pi) * (1.5f + pt * 4.5f);
-                        float py = y + 2f + pt * bh;
-                        float pr = 0.6f + (1f - pt) * 2.8f;
-                        float pa = (pt < 0.1f ? pt / 0.1f : 1f) * (1f - pt);
-                        Draw.color(i % 3 == 0 ? Pal.ammo : Pal.lightOrange, pa * 0.8f);
-                        Fill.circle(px, py, pr);
-                    }
-                    Draw.blend(Blending.normal);
-
-                    // —— 上升卫星体（15%~85%）：星体+双太阳翼剪影沿柱升空，渐远渐小渐淡，带锥形尾迹 ——
-                    if (t > 0.15f && t < 0.85f) {
-                        float st = (t - 0.15f) / 0.7f;
-                        float sy = y + 10f + st * (bh + 26f);
-                        float ss = 1.25f - st * 0.65f;             // 渐小=升远
-                        float sa = st < 0.18f ? st / 0.18f : 1f - (st - 0.18f) / 0.82f; // 淡出于天际
-                        Draw.color(Pal.lightOrange, sa * 0.45f);
-                        Fill.quad(x - 1.8f * ss, y + 8f, x + 1.8f * ss, y + 8f, x + 0.5f * ss, sy, x - 0.5f * ss, sy);
-                        Draw.color(Color.lightGray, sa);
-                        Fill.square(x, sy, 3.2f * ss, 0f);                  // 星体
-                        Fill.rect(x - 5.6f * ss, sy, 4.2f * ss, 1.6f * ss); // 左太阳翼
-                        Fill.rect(x + 5.6f * ss, sy, 4.2f * ss, 1.6f * ss); // 右太阳翼
-                    }
-
-                    // —— 贴地喷射云（全程，普通混合）：两侧翻腾扩张 ——
-                    Draw.color(Color.lightGray, 0.45f * (1f - t));
-                    Fill.circle(x - 5f, y + 1f, 3f + t * 10f);
-                    Fill.circle(x + 5f, y + 1f, 2.5f + t * 8f);
-                    Draw.reset();
+                    SatelliteLaunchVfx.drawLaunchSequence(x, y, launchAnim, launchType, launchOrbit);
                 }
             }
         }

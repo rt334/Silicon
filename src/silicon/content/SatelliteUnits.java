@@ -8,15 +8,21 @@ import arc.graphics.g2d.Draw;
 import arc.graphics.g2d.Fill;
 import arc.graphics.g2d.Lines;
 import arc.graphics.g2d.TextureRegion;
+import arc.math.Angles;
+import arc.math.Interp;
 import arc.math.Mathf;
 import arc.struct.ObjectMap;
 import arc.util.Time;
 import mindustry.Vars;
+import mindustry.entities.Effect;
+import mindustry.gen.Bullet;
 import mindustry.gen.Unit;
+import mindustry.graphics.Drawf;
 import mindustry.graphics.Layer;
 import mindustry.type.UnitType;
 import mindustry.world.meta.Env;
 import silicon.world.blocks.satellite.SatelliteConsole;
+import silicon.util.LoicWeapon;
 import silicon.util.OrbitSatelliteController;
 import silicon.util.SatelliteManager;
 
@@ -106,6 +112,11 @@ public class SatelliteUnits {
         return u == null || u.type == null ? -1 : ORBIT_BY_TYPE.get(u.type, -1);
     }
 
+    /** 是否允许向当前观察队伍展示 LOIC 的实时弹药/自动开火遥测弧（敌方不可窥探弹夹与火控状态） */
+    public static boolean canShowLoicTelemetry(Unit u, mindustry.game.Team viewerTeam) {
+        return u != null && (viewerTeam == null || u.team == viewerTeam);
+    }
+
     public static void load() {
         // 名字不带 mod 前缀：MappableContent 构造时会经 content.transformName 无条件加 "silicon-" 前缀
         // （与 Blocks 同一惯例）；带前缀传入会变成 silicon-silicon-*，导致 bundle/贴图键全部落空
@@ -165,32 +176,142 @@ public class SatelliteUnits {
     /** 每恢复 1 发所需时间（tick）：30 秒 */
     public static final float ION_RECHARGE_TICKS = 30f * 60f;
 
+    private static final Color ORBIT_COL_LEO = Color.valueOf("6fd8ff");
+    private static final Color ORBIT_COL_MEO = Color.valueOf("7ef2a6");
+    private static final Color ORBIT_COL_GEO = Color.valueOf("f2c968");
+    private static final Color ORBIT_COL_SSO = Color.valueOf("c88cff");
+    private static final Color ION_COL_CORE = Color.valueOf("ffe5b8");
+    private static final Color ION_COL_MID = Color.valueOf("ff8a4c");
+    private static final Color ION_COL_OUT = Color.valueOf("ff4238");
+    private static final Color TARGET_COL = Color.valueOf("ff524d");
+
+    /** LOIC 炮口离子脉冲特效 */
+    public static final Effect ionShootFx = new Effect(24f, 64f, e -> {
+        Draw.z(Layer.flyingUnit + 3f);
+        float f = e.fin(), fout = e.fout();
+        Draw.color(ION_COL_OUT, ION_COL_CORE, fout * 0.7f);
+        Lines.stroke(0.8f + 2.2f * fout);
+        Lines.circle(e.x, e.y, 4f + Interp.pow2Out.apply(f) * 18f);
+        Drawf.tri(e.x, e.y, 6f * fout, 22f * (0.4f + 0.6f * fout), e.rotation);
+        Draw.color(ION_COL_CORE, fout);
+        Fill.circle(e.x, e.y, 4.5f * fout);
+        Lines.stroke(1f);
+        Draw.reset();
+    });
+
+    /** LOIC 轨道离子弹飞行尾迹 */
+    public static final Effect ionTrailFx = new Effect(18f, 40f, e -> {
+        Draw.z(Layer.effect);
+        float fout = e.fout();
+        Draw.color(ION_COL_OUT, ION_COL_MID, fout);
+        Fill.circle(e.x, e.y, 2.8f * fout);
+        Draw.color(ION_COL_CORE, fout * 0.85f);
+        Fill.circle(e.x, e.y, 1.3f * fout);
+        Draw.reset();
+    });
+
+    /** LOIC 命中爆炸：轨道离子冲击光柱 + 双层电磁环 + 高能火花 */
+    public static final Effect ionHitFx = new Effect(48f, 220f, e -> {
+        Draw.z(Layer.effect + 1f);
+        float f = e.fin(), fout = e.fout();
+        // 垂直天基离子残影光柱
+        if (f < 0.45f) {
+            float bf = 1f - f / 0.45f;
+            float w = 14f * bf;
+            Draw.color(ION_COL_OUT, bf * 0.55f);
+            Fill.rect(e.x, e.y + 90f, w * 1.9f, 180f);
+            Draw.color(ION_COL_CORE, bf * 0.9f);
+            Fill.rect(e.x, e.y + 90f, w * 0.65f, 180f);
+        }
+        // 双层扩散冲击环
+        Draw.color(ION_COL_OUT, fout * 0.9f);
+        Lines.stroke(1.2f + 4.0f * fout);
+        Lines.circle(e.x, e.y, 8f + Interp.pow3Out.apply(f) * (ION_RADIUS_TILES * 8f));
+        Draw.color(ION_COL_CORE, fout * 0.85f);
+        Lines.stroke(0.8f + 2.0f * fout);
+        Lines.circle(e.x, e.y, 4f + Interp.pow2Out.apply(f) * (ION_RADIUS_TILES * 5.2f));
+        // 高能火花四射
+        Angles.randLenVectors(e.id, 14, 10f + Interp.pow3Out.apply(f) * (ION_RADIUS_TILES * 7.2f), (vx, vy) -> {
+            Draw.color(ION_COL_MID, ION_COL_CORE, fout);
+            Lines.stroke(1.6f * fout);
+            Lines.lineAngle(e.x + vx, e.y + vy, Mathf.angle(vx, vy), 5f + 7f * fout);
+        });
+        if (f < 0.35f) {
+            float fl = 1f - f / 0.35f;
+            Draw.color(ION_COL_CORE, fl * 0.9f);
+            Fill.circle(e.x, e.y, 16f * fl);
+        }
+        Lines.stroke(1f);
+        Draw.reset();
+    });
+
+    /** LOIC 轨道对星离子光束（e.data 传入目标坐标 float[]{tx, ty}） */
+    public static final Effect ionOrbitalBeamFx = new Effect(26f, 960f, e -> {
+        if (!(e.data instanceof float[] target) || target.length < 2) return;
+        float tx = target[0], ty = target[1];
+        float fout = e.fout();
+        Draw.z(Layer.flyingUnit + 4f);
+        Draw.color(ION_COL_OUT, fout * 0.65f);
+        Lines.stroke(7.5f * fout);
+        Lines.line(e.x, e.y, tx, ty);
+        Draw.color(ION_COL_MID, fout * 0.9f);
+        Lines.stroke(3.8f * fout);
+        Lines.line(e.x, e.y, tx, ty);
+        Draw.color(ION_COL_CORE, fout);
+        Lines.stroke(1.8f * fout);
+        Lines.line(e.x, e.y, tx, ty);
+        Fill.circle(e.x, e.y, 5f * fout);
+        Fill.circle(tx, ty, 8f * fout);
+        Lines.stroke(1f);
+        Draw.reset();
+    });
+
     static silicon.util.LoicWeapon ionWeapon() {
-        mindustry.entities.bullet.BulletType shot = new mindustry.entities.bullet.BulletType() {{
-            damage = ION_DAMAGE;
-            splashDamage = ION_DAMAGE;
-            splashDamageRadius = ION_RADIUS_TILES * 8f;
-            collidesGround = true;   // 打地面目标（建筑）
-            collidesAir = true;      // 也要能打低轨卫星（引擎的单位索敌靠 isFlying 放行）
-            collidesTiles = true;
-            speed = 12f;             // 从轨道砸下：够快，但保留可见的坠落过程
-            lifetime = 90f;
-            // ★ 索敌射程必须用 rangeOverride，**不能**直接赋给 range：
-            //   BulletType.init()（引擎 BulletType.java:854）与 afterPatch()（:402）都会
-            //   无条件执行 `range = calculateRange()`，把直接赋给 range 的值覆盖掉；
-            //   而 calculateRange() 的第一行就是 `if(rangeOverride > 0) return rangeOverride`。
-            //   实测踩过：设 range = 320 之后，诊断日志里索敌射程仍是 speed×lifetime = 1080
-            //   （135 格），于是 LOIC 会在半个地图外锁定目标 —— 表现为"异常锁定"。
-            //   原版单位同样走这个入口（UnitTypes.java 里的 rangeOverride = 385f 等）。
-            rangeOverride = ION_RANGE_TILES * 8f;
-            // 四段表现：发射闪光、飞行尾迹、命中爆炸、未命中/寿命结束的爆裂。
-            shootEffect = mindustry.content.Fx.shootBig2;
-            smokeEffect = mindustry.content.Fx.shootBigSmoke2;
-            trailEffect = mindustry.content.Fx.artilleryTrail;
-            trailInterval = 2f;
-            hitEffect = mindustry.content.Fx.massiveExplosion;
-            despawnEffect = mindustry.content.Fx.blastExplosion;
-        }};
+        mindustry.entities.bullet.BulletType shot = new mindustry.entities.bullet.BulletType() {
+            {
+                damage = ION_DAMAGE;
+                splashDamage = ION_DAMAGE;
+                splashDamageRadius = ION_RADIUS_TILES * 8f;
+                collidesGround = true;   // 打地面目标（建筑）
+                collidesAir = true;      // 也要能打低轨卫星（引擎的单位索敌靠 isFlying 放行）
+                collidesTiles = true;
+                speed = 12f;             // 从轨道砸下：够快，但保留可见的坠落过程
+                lifetime = 90f;
+                // ★ 索敌射程必须用 rangeOverride，**不能**直接赋给 range：
+                //   BulletType.init()（引擎 BulletType.java:854）与 afterPatch()（:402）都会
+                //   无条件执行 `range = calculateRange()`，把直接赋给 range 的值覆盖掉；
+                //   而 calculateRange() 的第一行就是 `if(rangeOverride > 0) return rangeOverride`。
+                rangeOverride = ION_RANGE_TILES * 8f;
+                shootEffect = ionShootFx;
+                smokeEffect = mindustry.content.Fx.shootBigSmoke2;
+                trailEffect = ionTrailFx;
+                trailInterval = 1.5f;
+                hitEffect = ionHitFx;
+                despawnEffect = ionHitFx;
+                hitShake = 5.5f;
+            }
+
+            @Override
+            public void draw(Bullet b) {
+                float rot = b.rotation();
+                float backX = b.x - Angles.trnsx(rot, 16f);
+                float backY = b.y - Angles.trnsy(rot, 16f);
+                Draw.z(Layer.bullet + 1f);
+                Draw.color(ION_COL_OUT, 0.55f);
+                Lines.stroke(6.5f);
+                Lines.line(backX, backY, b.x, b.y);
+                Draw.color(ION_COL_MID, 0.92f);
+                Lines.stroke(3.4f);
+                Lines.line(backX, backY, b.x, b.y);
+                Draw.color(ION_COL_CORE, 1f);
+                Lines.stroke(1.6f);
+                Lines.line(backX, backY, b.x, b.y);
+                Drawf.tri(b.x, b.y, 6f, 11f, rot);
+                Fill.circle(b.x, b.y, 3.2f);
+                Lines.stroke(1f);
+                Draw.reset();
+            }
+        };
         return new silicon.util.LoicWeapon("silicon-ion-cannon") {{
             reload = ION_COOLDOWN_TICKS;
             maxAmmo = ION_MAGAZINE;
@@ -346,38 +467,175 @@ public class SatelliteUnits {
                 // 存在度：回绕进出场淡入淡出（与信号强度同一个系数，见 SatelliteManager.presence）
                 float p = SatelliteManager.presenceOf(unit.id);
                 if (p <= 0.004f) return;
+                float prevZ = Draw.z();
+
+                // 1) 高空轨道投影：按轨道高度区分偏移与透明度，增强"居高临下俯瞰地面"的立体感
+                drawOrbitalShadow(unit, orbit, p);
+
+                Draw.z(Layer.flyingUnit + 2.5f);
                 // 无贴图兜底：程序化卫星造型（队色环+核心+太阳能板线）；
                 // 交付 sprites/units/<机型名>.png 后自动切换为贴图绘制（load() 里的兜底负责命名兼容）
                 if (!region.found()) {
-                    // 无贴图兜底造型本身就是队色绘制（队色环 + 核心），不需要再叠外置标记
                     drawFallback(unit, p);
                 } else {
+                    // 2) 移动轨道微推进尾焰（画在卫星本体之下，GEO 定点不画）
+                    if (orbit != SatelliteConsole.ORBIT_GEO && unit.type != targetSatellite) {
+                        drawIonThrusterGlow(unit, orbit, p);
+                    }
                     Draw.color(1f, 1f, 1f, p);
                     Draw.rect(region, unit.x, unit.y, unit.rotation - 90f);
                     Draw.color();
-                    // 贴图不含队伍信息：补一圈**外置**队伍标记（画在贴图之外，不遮挡本体）
+                    // 3) 轨道角色实时状态光效（信号星呼吸信标 / LOIC 反应堆与5格弹药电容弧 / 靶标脉冲）
+                    drawOrbitalTelemetry(unit, orbit, p);
+                    // 4) 贴图不含队伍信息：外置四角战术队伍标框（画在 96×96 贴图半径 12px 之外，零遮挡）
                     drawTeamMarker(unit, p);
+                }
+                Draw.reset();
+                Draw.z(prevZ);
+            }
+
+            void drawOrbitalShadow(Unit unit, int satOrbit, float alpha) {
+                float off;
+                float shadowAlpha;
+                switch (satOrbit) {
+                    case SatelliteConsole.ORBIT_GEO:
+                        off = 20f;
+                        shadowAlpha = 0.14f;
+                        break;
+                    case SatelliteConsole.ORBIT_MEO:
+                        off = 15f;
+                        shadowAlpha = 0.18f;
+                        break;
+                    default:
+                        off = 10f;
+                        shadowAlpha = 0.22f;
+                        break;
+                }
+                Draw.z(Layer.flyingUnitLow - 1f);
+                Draw.color(0f, 0f, 0f, shadowAlpha * alpha);
+                Fill.circle(unit.x + off, unit.y - off, 9.5f);
+                Draw.color(0f, 0f, 0f, shadowAlpha * 0.55f * alpha);
+                Fill.circle(unit.x + off, unit.y - off, 13.5f);
+                Draw.reset();
+            }
+
+            void drawIonThrusterGlow(Unit unit, int satOrbit, float alpha) {
+                Color accent = accentFor(unit, satOrbit);
+                float pulse = 0.72f + 0.28f * Mathf.sin(Time.time * 0.22f + unit.id * 0.7f);
+                float backAngle = unit.rotation + 180f;
+                float bx = unit.x + Angles.trnsx(backAngle, 9.5f);
+                float by = unit.y + Angles.trnsy(backAngle, 9.5f);
+                Draw.color(accent, alpha * 0.45f * pulse);
+                Drawf.tri(bx, by, 4.2f, 8.5f * pulse, backAngle);
+                Draw.color(Color.white, alpha * 0.55f * pulse);
+                Drawf.tri(bx, by, 2.0f, 4.2f * pulse, backAngle);
+                Draw.reset();
+            }
+
+            void drawOrbitalTelemetry(Unit unit, int satOrbit, float alpha) {
+                float pulse = 0.5f + 0.5f * Mathf.sin(Time.time * 0.08f + unit.id * 1.13f);
+                if (unit.type == ionLeo) {
+                    // LOIC 离子炮：中枢反应堆脉动（敌我可见），外圈 5 段弹夹/火控遥测弧仅己方可见
+                    mindustry.game.Team viewerTeam = Vars.player == null ? null : Vars.player.team();
+                    boolean showTelemetry = canShowLoicTelemetry(unit, viewerTeam);
+                    if (!showTelemetry) {
+                        Draw.color(ION_COL_MID, alpha * (0.42f + 0.25f * pulse));
+                        Fill.circle(unit.x, unit.y, 2.8f + 0.9f * pulse);
+                        Draw.reset();
+                        return;
+                    }
+                    LoicWeapon.State st = LoicWeapon.peekState(unit.id);
+                    float ammo = st != null ? st.ammo : ION_MAGAZINE;
+                    boolean autoFire = st == null || st.autoFire;
+                    float readyGlow = autoFire && ammo >= 1f ? 0.55f + 0.35f * pulse : 0.2f;
+                    Draw.color(ION_COL_MID, alpha * readyGlow);
+                    Fill.circle(unit.x, unit.y, 2.8f + 0.9f * pulse);
+
+                    int slots = Math.max(1, (int) ION_MAGAZINE);
+                    float arcR = 19.8f;
+                    float slotSpan = 1f / slots;
+                    float gap = 0.032f;
+                    for (int i = 0; i < slots; i++) {
+                        float fill = Mathf.clamp(ammo - i, 0f, 1f);
+                        float startDeg = 90f - i * (360f / slots) - (360f / slots) * (1f - gap);
+                        float usableFrac = slotSpan - gap * 2f;
+                        // 暗底槽
+                        Draw.color(ION_COL_OUT, alpha * 0.20f);
+                        Lines.stroke(1.4f);
+                        Lines.arc(unit.x, unit.y, arcR, usableFrac, startDeg);
+                        // 实弹/充能段
+                        if (fill > 0.01f) {
+                            Color c = !autoFire ? Color.gray : (fill >= 0.999f ? ION_COL_CORE : ION_COL_MID);
+                            Draw.color(c, alpha * (fill >= 0.999f ? 0.92f : 0.72f));
+                            Lines.stroke(fill >= 0.999f ? 1.9f : 1.5f);
+                            Lines.arc(unit.x, unit.y, arcR, usableFrac * fill, startDeg);
+                        }
+                    }
+                    Lines.stroke(1f);
+                    Draw.reset();
+                    return;
+                }
+
+                if (unit.type == targetSatellite) {
+                    // 沙盒靶标：向外扩散的标定测试脉冲环，便于测试时一眼定位
+                    float cyc = (Time.time * 0.025f + unit.id * 0.17f) % 1f;
+                    Draw.color(TARGET_COL, alpha * (1f - cyc) * 0.7f);
+                    Lines.stroke(1.4f * (1f - cyc * 0.5f));
+                    Lines.circle(unit.x, unit.y, 12f + cyc * 10f);
+                    Lines.stroke(1f);
+                    Draw.reset();
+                    return;
+                }
+
+                // 信号卫星（LEO/MEO/GEO/SSO）：柔和呼吸下行信标微光
+                Color accent = accentFor(unit, satOrbit);
+                Draw.color(accent, alpha * (0.18f + 0.22f * pulse));
+                Fill.circle(unit.x, unit.y, 3.0f + 1.2f * pulse);
+                if (satOrbit == SatelliteConsole.ORBIT_GEO) {
+                    // GEO 地球静止旗舰：缓慢扩张的金色下行覆盖涟漪
+                    float cyc = (Time.time * 0.014f + unit.id * 0.31f) % 1f;
+                    Draw.color(ORBIT_COL_GEO, alpha * (1f - cyc) * 0.45f);
+                    Lines.stroke(1.1f);
+                    Lines.circle(unit.x, unit.y, 13f + cyc * 9f);
+                    Lines.stroke(1f);
+                }
+                Draw.reset();
+            }
+
+            Color accentFor(Unit unit, int satOrbit) {
+                if (unit.type == ionLeo) return ION_COL_MID;
+                if (unit.type == targetSatellite) return TARGET_COL;
+                switch (satOrbit) {
+                    case SatelliteConsole.ORBIT_MEO: return ORBIT_COL_MEO;
+                    case SatelliteConsole.ORBIT_GEO: return ORBIT_COL_GEO;
+                    case SatelliteConsole.ORBIT_SSO: return ORBIT_COL_SSO;
+                    default: return ORBIT_COL_LEO;
                 }
             }
 
             /**
-             * 队伍标识：**必须画在卫星贴图之外**。
-             * <p>
-             * 卫星贴图是 32×32（半径约 16px），早先这里用 r=5.2 的环 + 中心实心圆，
-             * 等于直接在卫星本体中心盖了一层，把贴图挡得看不清。
-             * 现在环与四向标记都取 17.5px 以上，只围绕卫星外缘，不覆盖任何贴图像素。
+             * 外置队伍战术标框：围绕 96×96 贴图外缘（半径 12px 之外，取 16.5px），
+             * 四向弧段 + 短刻度不遮挡任何贴图像素，同时保留远距队伍辨识度。
              */
             void drawTeamMarker(Unit unit, float alpha) {
                 Color tc = unit.team.color;
-                float r = 17.5f;
-                Draw.color(tc, alpha * 0.9f);
-                Lines.stroke(1.4f);
+                float r = 16.5f;
+                // 柔和外环底线
+                Draw.color(tc, alpha * 0.32f);
+                Lines.stroke(1.0f);
                 Lines.circle(unit.x, unit.y, r);
-                // 四向短标记：全部位于环外，进一步强化远距离的队伍辨识
-                Lines.line(unit.x - r - 3f, unit.y, unit.x - r - 0.5f, unit.y);
-                Lines.line(unit.x + r + 0.5f, unit.y, unit.x + r + 3f, unit.y);
-                Lines.line(unit.x, unit.y - r - 3f, unit.x, unit.y - r - 0.5f);
-                Lines.line(unit.x, unit.y + r + 0.5f, unit.x, unit.y + r + 3f);
+                // 四向高亮战术弧段（每象限 44°）
+                Draw.color(tc, alpha * 0.92f);
+                Lines.stroke(1.6f);
+                for (int q = 0; q < 4; q++) {
+                    Lines.arc(unit.x, unit.y, r, 44f / 360f, q * 90f + 23f);
+                }
+                // 四向短刻度线：全部位于环外
+                Lines.stroke(1.4f);
+                Lines.line(unit.x - r - 3.2f, unit.y, unit.x - r - 0.6f, unit.y);
+                Lines.line(unit.x + r + 0.6f, unit.y, unit.x + r + 3.2f, unit.y);
+                Lines.line(unit.x, unit.y - r - 3.2f, unit.x, unit.y - r - 0.6f);
+                Lines.line(unit.x, unit.y + r + 0.6f, unit.x, unit.y + r + 3.2f);
                 Lines.stroke(1f);
                 Draw.reset();
             }
@@ -387,13 +645,13 @@ public class SatelliteUnits {
                 float r = 6.5f;
                 Color tc = unit.team.color;
                 // 太阳能板横线
-                Lines.stroke(1.2f, tc.cpy().mul(0.7f).a(alpha));
+                Draw.color(tc, alpha * 0.7f);
+                Lines.stroke(1.2f);
                 Lines.line(unit.x - r * 2f, unit.y, unit.x + r * 2f, unit.y);
-                // 本体环：tc 是 Team.color 的**共享实例**，直接 a(alpha) 会把全队队色改淡且不恢复——必须 cpy
-                Lines.stroke(1.5f, tc.cpy().a(alpha));
+                // 本体环
+                Draw.color(tc, alpha);
+                Lines.stroke(1.5f);
                 Lines.circle(unit.x, unit.y, r);
-                // 中心徽记由 drawTeamMarker() 统一绘制，避免正式贴图与回退绘制的队伍标识不一致。
-                // 复位笔画宽度（Draw.reset 只复位颜色,Lines.stroke 是独立静态值,残留会影响后续 Lines 绘制）
                 Lines.stroke(1f);
                 Draw.reset();
             }

@@ -118,7 +118,7 @@ public class SignalSource extends Block {
             boolean pruned = false;
             for (int i = list.size - 1; i >= 0; i--) {
                 SignalSourceBuild sb = list.get(i);
-                if (sb.removed || !sb.isValid()) {
+                if (sb.removed || !sb.isValid() || sb.team != team) {
                     list.remove(i);
                     pruned = true;
                 }

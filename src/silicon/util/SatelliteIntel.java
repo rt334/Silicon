@@ -44,8 +44,8 @@ public class SatelliteIntel {
         /** 聚合结果对应的时间戳（同一帧内不重复聚合） */
         float mergedAt = Float.NaN;
 
-        /** 重新聚合：跳过过期发布者、按实体去重、截断到上限 */
-        void rebuild(float now) {
+        /** 重新聚合：跳过过期发布者、过滤已转友方/废弃实体、按实体去重、截断到上限 */
+        void rebuild(Team ownerTeam, float now) {
             if (mergedAt == now) return;
             mergedAt = now;
             merged.clear();
@@ -60,6 +60,7 @@ public class SatelliteIntel {
                 }
                 for (Unit u : e.value) {
                     if (u == null || !u.isValid() || u.team == Team.derelict) continue;
+                    if (ownerTeam != null && u.team == ownerTeam && !SatelliteManager.isSandboxTarget(u)) continue;
                     if (merged.contains(u)) continue;
                     merged.add(u);
                     if (merged.size >= MAX_ENTRIES) break;
@@ -121,7 +122,7 @@ public class SatelliteIntel {
         if (byCode == null) return EMPTY;
         Group g = byCode.get(code);
         if (g == null) return EMPTY;
-        g.rebuild(now);
+        g.rebuild(team, now);
         return g.merged;
     }
 
@@ -169,7 +170,7 @@ public class SatelliteIntel {
         ObjectMap<String, Group> byCode = map.get(team);
         if (byCode == null) return out;
         for (ObjectMap.Entry<String, Group> e : byCode) {
-            e.value.rebuild(now);
+            e.value.rebuild(team, now);
             for (Unit u : e.value.merged) {
                 if (!out.contains(u)) {
                     out.add(u);
@@ -187,7 +188,7 @@ public class SatelliteIntel {
         ObjectMap<String, Group> byCode = map.get(team);
         if (byCode == null) return;
         for (ObjectMap.Entry<String, Group> e : byCode) {
-            e.value.rebuild(now);
+            e.value.rebuild(team, now);
             if (e.value.merged.contains(unit)) {
                 out.add(e.key);
             }
@@ -201,7 +202,7 @@ public class SatelliteIntel {
         if (byCode == null) return 0;
         int count = 0;
         for (ObjectMap.Entry<String, Group> e : byCode) {
-            e.value.rebuild(now);
+            e.value.rebuild(team, now);
             count += e.value.byPublisher.size;
         }
         return count;

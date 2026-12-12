@@ -154,22 +154,24 @@ SSO 与 LEO 同属低轨（只是倾角不同），因此同档。这个系数�
 由标题行右侧「本颗（已锁定）：<类型>」标出；轨道按钮的灰化则仍按**本颗**的
 `lockedType` 判定（发射读的就是它），两者不会错位。
 
-## 5. 视觉
+## 5. 视觉与多队伍隔离
 
-- 贴图：`assets/sprites/units/satellite-{leo,meo,geo,sso,loic,target}.png`（本体 + 两侧太阳能板，
-  按轨道与用途区分轮廓与配色）。`SatelliteUnits.load()` 会先试内容名（`silicon-satellite-leo`）再试去前缀名
-  （`satellite-leo`），两种命名都能命中；**都没有时** `draw()` 回落到程序化造型（队色环 + 核心 + 太阳能板线 + 遥测闪烁），
-  所以缺贴图不会出现 error 白方块。贴图本身不含队伍信息，绘制时在贴图外侧补一圈队色标记（不遮挡本体）。
+- 贴图：`assets/sprites/units/satellite-{leo,meo,geo,sso,loic,target}.png`（6 款 96×96 独立 RGBA 贴图，按轨道与用途区分本体与太阳能板造型；LOIC 拥有独立离子炮外观，不再复用 LEO）。`SatelliteUnits.load()` 会先试内容名（`silicon-satellite-leo`）再试去前缀名（`satellite-leo`），两种命名都能命中；**都没有时** `draw()` 回落到程序化造型（队色环 + 核心 + 太阳能板线 + 遥测闪烁），所以缺贴图不会出现 error 白方块。贴图本身不含队伍信息，绘制时在贴图外侧补一圈队色标记（不遮挡本体）。
+- 发射特效：由 `SatelliteLaunchVfx` 驱动五阶段发射动画（撤爪与控制台上行脉冲 → 点火 → 爬升与助推分离 → 展翼与二级等离子加速 → 跃迁入轨），通过 `sat-launch-fx` 联机广播；对敌方客户端仅下发发射井坐标与轨道类型，不泄露控制台位置。
 - `hitSize = 24` 只为**悬停信息面板触发窗**（`5 + hitSize/2`）；造型尺寸与之解耦，保持"小卫星"观感。
 - 卫星允许玩家按 Ctrl 接管随行观察（`playerControllable = true`，`OrbitSatelliteController` 继承 `AIController` 且 `UnitType.update` 接管期间补位驱动、每帧清零 `vel` 使轨迹不可手改），逻辑处理器仍不可操控（`logicControllable = false`）。
 - 卫星不显示在小地图（`drawMinimap = false`），不被索敌/伤害/碰撞（`targetable/hittable/physics = false`），
   不占队伍单位上限（`useUnitCap = false`），并对全部状态效果免疫。
 - 环境旗标 `envEnabled = Env.any` / `envDisabled = Env.none`：否则焦土图（Erekir）与太空图会被引擎「环境处死」
   （该路径不看 hittable/targetable，表现为发射后一帧消失）。
+- **多队伍隔离与切队一致性**：
+  - 卫星名册、信号编码、中枢/控制台 1:1 配对、定位器情报（`SatelliteIntel`）与反卫星拦截全链路按队伍隔离；仅沙盒模式下的靶标卫星（`silicon-satellite-target`）允许同队设施作为测试目标。
+  - LOIC 的 5 格充能弧与自动火控指示仅对同队（或无玩家观战视角）绘制，敌方视角仅看到通用脉冲，不泄露弹仓与开关状态。
+  - 发射中枢、控制台、定位器、反卫星拦截塔、信号中继器与信号源均已覆盖 `changeTeam` 切队迁移与过期绑定清理；打开中的控制台/中枢界面在建筑或玩家切队时自动关闭；敌方单位转变为友军后 `SatelliteIntel` 立即剔除。
 
 ### 5.1 悬停预览：±50 秒轨迹
 
-鼠标指向任意在轨卫星时，会画出它 **前后各 50 秒**的星下点轨迹，并标出当前位置与覆盖范围：
+鼠标指向**本队**在轨卫星（或无玩家观战视角下的在轨卫星）时，会画出它 **前后各 50 秒**的星下点轨迹，并标出当前位置与覆盖范围（敌方卫星不可悬停预览，也不可跨队保留钉选，避免泄露轨迹与打击窗口）：
 
 | 元素 | 表现 |
 |---|---|
