@@ -207,6 +207,84 @@ public class UniversalJunctionUiLogicTest {
                         && Math.abs(UniversalJunctionLogic.quadBezier(0f, 50f, 100f, 0.5f) - 50f) < 1e-4f
                         && Math.abs(UniversalJunctionLogic.quadBezier(0f, 50f, 100f, 1f) - 100f) < 1e-4f, "");
 
+        // 11. 回归测试：铜传送带防误溢流阈值、蓝图镜像变换、深拷贝隔离、严格按通道追踪
+        check("BLOCK_THRESHOLD 足以覆盖铜传送带 14.3 tick 间距 (>=15)",
+                UniversalJunctionLogic.BLOCK_THRESHOLD >= 15, "val=" + UniversalJunctionLogic.BLOCK_THRESHOLD);
+
+        // 蓝图水平镜像：左(3) <-> 右(1)，上(0)/下(2)不变
+        int[][] flipTest = UniversalJunctionLogic.copyLanes(lanes);
+        int[] flipSnap0 = UniversalJunctionLogic.snapshot(flipTest);
+        int[] flipX = {0, 3, 2, 1};
+        UniversalJunctionLogic.transformLanes(flipTest, flipX);
+        check("蓝图水平镜像：上->右(主) 变为 上->左(主)，左->上(主) 变为 右->上(主)",
+                flipTest[0][3] == UniversalJunctionLogic.LANE_MAIN
+                        && flipTest[0][2] == UniversalJunctionLogic.LANE_OVERFLOW
+                        && flipTest[1][0] == UniversalJunctionLogic.LANE_MAIN, "");
+        UniversalJunctionLogic.transformLanes(flipTest, flipX);
+        check("连续水平镜像 2 次严格还原原矩阵",
+                Arrays.equals(flipSnap0, UniversalJunctionLogic.snapshot(flipTest)), "");
+        check("copyLanes 深拷贝隔离：修改副本不影响原矩阵",
+                lanes[0][1] == UniversalJunctionLogic.LANE_MAIN && flipTest != lanes, "");
+        check("vectorToDir 四方位向量还原精确",
+                UniversalJunctionLogic.vectorToDir(0, 1) == 0
+                        && UniversalJunctionLogic.vectorToDir(1, 0) == 1
+                        && UniversalJunctionLogic.vectorToDir(0, -1) == 2
+                        && UniversalJunctionLogic.vectorToDir(-1, 0) == 3
+                        && UniversalJunctionLogic.vectorToDir(1, 1) == -1, "");
+        check("未流经物资的空通道严格返回 null（绝不向空位伪造假流量）",
+                flow.recentLaneItem(0, 2, 160f, false) == null, "");
+
+        // 12. 逐通道堵塞判定与活跃流动窗口测试（防止出口堵塞时仍误显物品流动）
+        int[][] pLanes = new int[4][4];
+        pLanes[0][1] = UniversalJunctionLogic.LANE_MAIN;
+        pLanes[0][3] = UniversalJunctionLogic.LANE_MAIN;
+        pLanes[0][2] = UniversalJunctionLogic.LANE_OVERFLOW;
+        int[] pRrM = new int[4], pRrO = new int[4], pBc = new int[4];
+        boolean[] pMainBlk = new boolean[4];
+        int[][] pLaneBc = new int[4][4];
+        boolean[][] pLaneBlk = new boolean[4][4];
+        boolean[] accRightFullLeftOpen = {true, false, true, true}; // 出口1堵死，出口3畅通
+        for (int t = 0; t < UniversalJunctionLogic.BLOCK_THRESHOLD + 2; t++) {
+            int out = UniversalJunctionLogic.pickOutput(pLanes, 0, existsAll, accRightFullLeftOpen,
+                    pRrM, pRrO, pBc, pMainBlk, pLaneBc, pLaneBlk);
+            if (out != 3) {
+                check("双主送单侧堵死时始终走畅通出口(3)", false, "unexpected out=" + out);
+                break;
+            }
+        }
+        check("双主送仅出口1堵死时：精确标记 laneBlocked[0][1]=true，且畅通出口3与总主送均不误报堵塞",
+                pLaneBlk[0][1] && !pLaneBlk[0][3] && !pMainBlk[0],
+                "lb1=" + pLaneBlk[0][1] + " lb3=" + pLaneBlk[0][3] + " mainBlk=" + pMainBlk[0]);
+
+        // 当主送与溢流全部堵死时，溢流出口 2 最终也会标记堵塞
+        boolean[] accNone = {false, false, false, false};
+        for (int t = 0; t < UniversalJunctionLogic.BLOCK_THRESHOLD * 2 + 2; t++) {
+            UniversalJunctionLogic.pickOutput(pLanes, 0, existsAll, accNone,
+                    pRrM, pRrO, pBc, pMainBlk, pLaneBc, pLaneBlk);
+        }
+        check("全出口堵死时主送与溢流均精确标记堵塞",
+                pMainBlk[0] && pLaneBlk[0][1] && pLaneBlk[0][3] && pLaneBlk[0][2],
+                "main=" + pMainBlk[0] + " lb1=" + pLaneBlk[0][1] + " lb3=" + pLaneBlk[0][3] + " lb2=" + pLaneBlk[0][2]);
+
+        // 出口 1 恢复畅通后，下一刻立即解除堵塞标记
+        boolean[] acc1Open = {false, true, false, false};
+        int unblockedOut = UniversalJunctionLogic.pickOutput(pLanes, 0, existsAll, acc1Open,
+                pRrM, pRrO, pBc, pMainBlk, pLaneBc, pLaneBlk);
+        check("堵塞出口恢复畅通后立即解除该通道堵塞标志",
+                unblockedOut == 1 && !pLaneBlk[0][1] && !pMainBlk[0],
+                "out=" + unblockedOut + " lb1=" + pLaneBlk[0][1]);
+
+        // 活跃流动窗口：0.75s 内有效，超时后带面停止显示物品，但来料卡记忆窗口(3s)仍保留
+        UniversalJunctionLogic.LiveFlowTracker<String> activeFlow = new UniversalJunctionLogic.LiveFlowTracker<>();
+        activeFlow.recordMove(0, 1, UniversalJunctionLogic.LANE_MAIN, "silicon", 200f);
+        check("活跃窗口内带面显示真实物品，超过 LIVE_FLOW_ACTIVE_TICKS 后停止流动",
+                "silicon".equals(activeFlow.recentActiveLaneItem(0, 1, 200f + UniversalJunctionLogic.LIVE_FLOW_ACTIVE_TICKS - 1f))
+                        && activeFlow.recentActiveLaneItem(0, 1, 200f + UniversalJunctionLogic.LIVE_FLOW_ACTIVE_TICKS + 1f) == null
+                        && "silicon".equals(activeFlow.recentInputItem(0, 200f + UniversalJunctionLogic.LIVE_FLOW_ACTIVE_TICKS + 1f)), "");
+        check("laneIdleTicks 精确计算距上次送出的停滞 tick 数",
+                Math.abs(activeFlow.laneIdleTicks(0, 1, 225f) - 25f) < 1e-4f
+                        && activeFlow.laneIdleTicks(0, 2, 225f) > 10000f, "");
+
         System.out.println("\n=== UniversalJunctionUiLogicTest (V5): " + pass + " / " + total + " passed ===");
         if (pass != total) {
             System.exit(1);

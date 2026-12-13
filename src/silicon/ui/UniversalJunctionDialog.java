@@ -102,11 +102,11 @@ public class UniversalJunctionDialog extends BaseDialog {
         Table rotBtn = new Table(bgBtnIdle);
         rotBtn.touchable = Touchable.enabled;
         rotBtn.margin(3f, 7f, 3f, 7f);
-        rotBtn.add("↻ 90°").color(COL_MAIN).fontScale(0.80f);
+        rotBtn.image(Icon.rotateSmall).color(COL_MAIN).size(13f).padRight(3f);
+        rotBtn.add("90°").color(COL_MAIN).fontScale(0.80f);
         rotBtn.clicked(() -> {
-            UniversalJunctionLogic.rotateClockwise(build.lanes);
-            build.resetRuntimeRoutingState();
-            build.flushConfig();
+            if (build == null || build.dead() || !build.isAdded()) return;
+            build.configureRotateClockwise();
         });
         header.add(rotBtn).height(28f);
         card.add(header).width(220f).padBottom(6f).row();
@@ -127,7 +127,8 @@ public class UniversalJunctionDialog extends BaseDialog {
     }
 
     public static void openWorkbench(UniversalJunction.UniversalJunctionBuild build) {
-        if (build == null || build.dead()) return;
+        if (build == null || build.dead() || !build.isAdded()) return;
+        if (Vars.player != null && build.team != Vars.player.team()) return;
         if (Vars.control != null && Vars.control.input != null && Vars.control.input.config != null) {
             Vars.control.input.config.hideConfig();
         }
@@ -152,6 +153,10 @@ public class UniversalJunctionDialog extends BaseDialog {
 
     private Label modeBadgeLabel;
     private Label statusTipLabel;
+    private String lastModeText;
+    private Color lastModeColor;
+    private String lastTipText;
+    private Color lastTipColor;
 
     public UniversalJunctionDialog() {
         super("");
@@ -159,11 +164,6 @@ public class UniversalJunctionDialog extends BaseDialog {
         margin(0f);
         setFillParent(true);
         shown(this::rebuildDialog);
-        hidden(() -> {
-            if (build != null && !build.dead() && build.isAdded()) {
-                build.flushConfig();
-            }
-        });
         closeOnBack();
     }
 
@@ -172,6 +172,10 @@ public class UniversalJunctionDialog extends BaseDialog {
         this.ownerTeam = build != null ? build.team : null;
         this.panoramaMode = false;
         this.selectedIn = chooseInitialInput(build);
+        this.lastModeText = null;
+        this.lastModeColor = null;
+        this.lastTipText = null;
+        this.lastTipColor = null;
         for (int i = 0; i < 4; i++) {
             liftProgress[i] = (i == selectedIn) ? 1f : 0f;
             flashPulse[i] = 0f;
@@ -179,20 +183,17 @@ public class UniversalJunctionDialog extends BaseDialog {
         show();
     }
 
-    /** 智能自动预选来料方向：优先最近刚有货流过的方向 → 其次朝向本交叉器输入的己方方块 → 其次任意己方方块 → 默认上方 */
+    /** 智能自动预选来料方向：优先最近刚有货流过的方向 → 其次朝向本交叉器输入的己方方块（含多格建筑） → 其次任意己方方块 → 默认上方 */
     private static int chooseInitialInput(UniversalJunction.UniversalJunctionBuild b) {
         if (b == null) return UniversalJunctionLogic.DIR_UP;
         int live = b.mostRecentActiveInput();
         if (live >= 0 && live < 4) return live;
 
-        // 检查是否有朝向本交叉器输入的己方旋转建筑（例如传送带正对着交叉器）
+        // 检查是否有朝向本交叉器输入的己方旋转建筑（方位 d 上的建筑朝向本交叉器的角度恒为 3 - d）
         for (int d = 0; d < 4; d++) {
             Building near = b.neighborAt(d);
-            if (near != null && near.team == b.team && near.block.rotate) {
-                int rel = near.relativeTo(b.tile);
-                if (rel >= 0 && rel == near.rotation) {
-                    return d;
-                }
+            if (near != null && near.team == b.team && near.block.rotate && near.rotation == (3 - d)) {
+                return d;
             }
         }
         // 退而选第一个己方相邻方块
@@ -238,8 +239,13 @@ public class UniversalJunctionDialog extends BaseDialog {
 
         float availW = Core.graphics.getWidth() / Scl.scl(1f);
         float availH = Core.graphics.getHeight() / Scl.scl(1f);
-        float stageSize = Mathf.clamp(Math.min(availW * 0.92f - 28f, availH * 0.90f - 156f), 310f, 540f);
-        float shellW = Math.max(stageSize + 24f, Math.min(availW * 0.94f, 564f));
+        float stageSize = Mathf.clamp(Math.min(availW * 0.92f - 28f, availH * 0.92f - 148f), 180f, 540f);
+        float shellW = Math.min(availW * 0.94f, Math.max(stageSize + 24f, 340f));
+
+        lastModeText = null;
+        lastModeColor = null;
+        lastTipText = null;
+        lastTipColor = null;
 
         Table shell = new Table(bgPanelDrawable);
         shell.margin(10f);
@@ -314,42 +320,45 @@ public class UniversalJunctionDialog extends BaseDialog {
         Table bar = new Table();
         bar.defaults().growX().height(42f).pad(2f);
 
-        bar.add(makeQuickButton("╋ " + Core.bundle.get("universal-junction.v5.presetStraight"), Color.white, () -> {
-            UniversalJunctionLogic.applyPreset(build.lanes, UniversalJunctionLogic.PRESET_STRAIGHT);
-            build.resetRuntimeRoutingState();
-            build.flushConfig();
+        bar.add(makeQuickButton(Icon.addSmall, Core.bundle.get("universal-junction.v5.presetStraight"), Color.white, () -> {
+            if (build == null || build.dead()) return;
+            build.configurePreset(UniversalJunctionLogic.PRESET_STRAIGHT);
             triggerAllFlash();
+            refreshDynamicText();
         }));
 
-        bar.add(makeQuickButton("✛ " + Core.bundle.get("universal-junction.v5.presetEven"), COL_SPLIT, () -> {
-            UniversalJunctionLogic.applyPreset(build.lanes, UniversalJunctionLogic.PRESET_EVEN);
-            build.resetRuntimeRoutingState();
-            build.flushConfig();
+        bar.add(makeQuickButton(Icon.distributionSmall, Core.bundle.get("universal-junction.v5.presetEven"), COL_SPLIT, () -> {
+            if (build == null || build.dead()) return;
+            build.configurePreset(UniversalJunctionLogic.PRESET_EVEN);
             triggerAllFlash();
+            refreshDynamicText();
         }));
 
-        bar.add(makeQuickButton("↻ 90°", COL_MAIN, () -> {
-            UniversalJunctionLogic.rotateClockwise(build.lanes);
+        bar.add(makeQuickButton(Icon.rotateSmall, "90°", COL_MAIN, () -> {
+            if (build == null || build.dead()) return;
+            build.configureRotateClockwise();
             selectedIn = UniversalJunctionLogic.rotateDirClockwise(selectedIn);
-            build.resetRuntimeRoutingState();
-            build.flushConfig();
             triggerAllFlash();
+            refreshDynamicText();
         }));
 
-        bar.add(makeQuickButton("✕ " + Core.bundle.get("universal-junction.v5.presetClear"), COL_WARN, () -> {
-            UniversalJunctionLogic.applyPreset(build.lanes, UniversalJunctionLogic.PRESET_CLEAR);
-            build.resetRuntimeRoutingState();
-            build.flushConfig();
+        bar.add(makeQuickButton(Icon.trashSmall, Core.bundle.get("universal-junction.v5.presetClear"), COL_WARN, () -> {
+            if (build == null || build.dead()) return;
+            build.configurePreset(UniversalJunctionLogic.PRESET_CLEAR);
             triggerAllFlash();
+            refreshDynamicText();
         }));
 
         return bar;
     }
 
-    private Table makeQuickButton(String label, Color textColor, Runnable action) {
+    private Table makeQuickButton(Drawable icon, String label, Color textColor, Runnable action) {
         Table btn = new Table(bgBtnIdle);
         btn.touchable = Touchable.enabled;
         btn.margin(4f, 6f, 4f, 6f);
+        if (icon != null) {
+            btn.image(icon).color(textColor).size(15f).padRight(5f);
+        }
         btn.add(label).color(textColor).fontScale(0.86f);
         btn.clicked(action);
         return btn;
@@ -362,33 +371,53 @@ public class UniversalJunctionDialog extends BaseDialog {
     private void refreshDynamicText() {
         if (build == null) return;
         if (modeBadgeLabel != null) {
+            String nextMode;
+            Color nextCol;
             if (panoramaMode) {
-                modeBadgeLabel.setText("[" + Core.bundle.get("universal-junction.v5.modePanorama") + "]");
-                modeBadgeLabel.setColor(COL_SPLIT);
+                nextMode = "[" + Core.bundle.get("universal-junction.v5.modePanorama") + "]";
+                nextCol = COL_SPLIT;
             } else {
-                modeBadgeLabel.setText("[" + Core.bundle.format("universal-junction.v5.modeSingle", UniversalJunction.dirName(selectedIn)) + "]");
-                modeBadgeLabel.setColor(COL_MAIN);
+                nextMode = "[" + Core.bundle.format("universal-junction.v5.modeSingle", UniversalJunction.dirName(selectedIn)) + "]";
+                nextCol = COL_MAIN;
+            }
+            if (!nextMode.equals(lastModeText)) {
+                lastModeText = nextMode;
+                modeBadgeLabel.setText(nextMode);
+            }
+            if (nextCol != lastModeColor) {
+                lastModeColor = nextCol;
+                modeBadgeLabel.setColor(nextCol);
             }
         }
         if (statusTipLabel != null) {
+            String nextTip;
+            Color nextCol;
             if (panoramaMode) {
                 int total = UniversalJunctionLogic.countAllActiveLanes(build.lanes);
-                statusTipLabel.setText(Core.bundle.format("universal-junction.v5.tipPanorama", total));
-                statusTipLabel.setColor(COL_DIM);
+                nextTip = Core.bundle.format("universal-junction.v5.tipPanorama", total);
+                nextCol = COL_DIM;
             } else {
                 int mainCnt = UniversalJunctionLogic.countLanes(build.lanes, selectedIn, UniversalJunctionLogic.LANE_MAIN);
                 int overCnt = UniversalJunctionLogic.countLanes(build.lanes, selectedIn, UniversalJunctionLogic.LANE_OVERFLOW);
                 boolean blocked = build.isMainBlocked(selectedIn);
                 if (blocked && overCnt > 0) {
-                    statusTipLabel.setText(Core.bundle.format("universal-junction.v5.tipOverflowing", UniversalJunction.dirName(selectedIn)));
-                    statusTipLabel.setColor(COL_OVERFLOW);
+                    nextTip = Core.bundle.format("universal-junction.v5.tipOverflowing", UniversalJunction.dirName(selectedIn));
+                    nextCol = COL_OVERFLOW;
                 } else if (mainCnt == 0 && overCnt == 0) {
-                    statusTipLabel.setText(Core.bundle.format("universal-junction.v5.tipAllOff", UniversalJunction.dirName(selectedIn)));
-                    statusTipLabel.setColor(COL_WARN);
+                    nextTip = Core.bundle.format("universal-junction.v5.tipAllOff", UniversalJunction.dirName(selectedIn));
+                    nextCol = COL_WARN;
                 } else {
-                    statusTipLabel.setText(Core.bundle.get("universal-junction.v5.tipSingle"));
-                    statusTipLabel.setColor(COL_DIM);
+                    nextTip = Core.bundle.get("universal-junction.v5.tipSingle");
+                    nextCol = COL_DIM;
                 }
+            }
+            if (!nextTip.equals(lastTipText)) {
+                lastTipText = nextTip;
+                statusTipLabel.setText(nextTip);
+            }
+            if (nextCol != lastTipColor) {
+                lastTipColor = nextCol;
+                statusTipLabel.setColor(nextCol);
             }
         }
     }
@@ -404,7 +433,7 @@ public class UniversalJunctionDialog extends BaseDialog {
         float prevScaleY = Fonts.outline.getData().scaleY;
         GlyphLayout layout = GlyphLayout.obtain();
         try {
-            Fonts.outline.getData().setScale(scale);
+            Fonts.outline.getData().setScale(prevScaleX * scale, prevScaleY * scale);
             layout.setText(Fonts.outline, text);
             Fonts.outline.setColor(col.r, col.g, col.b, col.a * alpha);
             Fonts.outline.draw(text, cx - layout.width * 0.5f, cy + layout.height * 0.5f, Align.left);
@@ -435,15 +464,16 @@ public class UniversalJunctionDialog extends BaseDialog {
         }
     }
 
-    /** 绘制单条内部弯曲传送带（护槽暗影 + 履带床 + 双侧导轨 + 滚动人字纹 + 真实运输物品图标） */
+    /** 绘制单条内部弯曲传送带（护槽暗影 + 履带床 + 双侧导轨 + 人字纹 + 真实运输物品；出口堵塞时停运并隐藏物品流动） */
     private static void drawConveyorBelt(float x0, float y0, float cx, float cy, float x2, float y2,
                                          int laneType, float beltWidth, float alpha,
-                                         boolean mainBlocked, Item liveItem, boolean showItems) {
+                                         boolean exitBlocked, boolean overflowActive,
+                                         Item liveItem, boolean showItems) {
         boolean isOverflow = laneType == UniversalJunctionLogic.LANE_OVERFLOW;
         Color railCol = isOverflow ? COL_OVERFLOW : COL_MAIN;
-        float effectiveAlpha = isOverflow
-                ? (mainBlocked ? 0.98f * alpha : 0.62f * alpha)
-                : 0.96f * alpha;
+        float effectiveAlpha = exitBlocked
+                ? 0.72f * alpha
+                : (isOverflow ? (overflowActive ? 0.98f * alpha : 0.62f * alpha) : 0.96f * alpha);
 
         int segs = 22;
 
@@ -464,17 +494,20 @@ public class UniversalJunctionDialog extends BaseDialog {
         // 3. 两侧发光导轨（主送实线青光 / 溢流虚线琥珀）
         float railHalf = beltWidth * 0.46f;
         Lines.stroke(Math.max(1.5f, beltWidth * 0.13f));
-        Draw.color(railCol, 0.88f * effectiveAlpha);
+        Draw.color(railCol, (exitBlocked ? 0.58f : 0.88f) * effectiveAlpha);
         drawOffsetQuadRails(x0, y0, cx, cy, x2, y2, segs, railHalf, isOverflow);
 
-        // 4. 滚动人字纹履带花纹（>>> 沿切线方向连续推进）
-        float beltSpeed = isOverflow ? (mainBlocked ? 0.0098f : 0.0040f) : 0.0085f;
+        // 4. 人字纹履带花纹（畅通时沿切线滚动，出口堵塞时静止停运）
+        float beltSpeed = isOverflow ? (overflowActive ? 0.0098f : 0.0040f) : 0.0085f;
         int chevrons = 7;
         float chevSize = beltWidth * 0.34f;
         Lines.stroke(Math.max(1.4f, beltWidth * 0.12f));
-        Draw.color(railCol, (isOverflow && !mainBlocked ? 0.55f : 0.82f) * effectiveAlpha);
+        float chevAlpha = exitBlocked ? 0.30f : (isOverflow && !overflowActive ? 0.55f : 0.82f);
+        Draw.color(railCol, chevAlpha * effectiveAlpha);
         for (int k = 0; k < chevrons; k++) {
-            float t = (Time.time * beltSpeed + k / (float) chevrons) % 1f;
+            float t = exitBlocked
+                    ? (k + 0.5f) / chevrons
+                    : (Time.time * beltSpeed + k / (float) chevrons) % 1f;
             if (t < 0.06f || t > 0.94f) continue;
             float px = UniversalJunctionLogic.quadBezier(x0, cx, x2, t);
             float py = UniversalJunctionLogic.quadBezier(y0, cy, y2, t);
@@ -501,26 +534,26 @@ public class UniversalJunctionDialog extends BaseDialog {
         float adx = UniversalJunctionLogic.quadBezierDeriv(x0, cx, x2, 0.92f);
         float ady = UniversalJunctionLogic.quadBezierDeriv(y0, cy, y2, 0.92f);
         float ang = Mathf.atan2(adx, ady) * Mathf.radDeg;
-        Draw.color(railCol, 0.96f * effectiveAlpha);
+        Draw.color(exitBlocked ? COL_WARN : railCol, 0.96f * effectiveAlpha);
         Fill.poly(ax, ay, 3, Math.max(Scl.scl(3.2f), beltWidth * 0.52f), ang);
 
-        // 6. 堵塞脉动警示（主送满载堵塞时在主送出口末端脉动）
-        if (!isOverflow && mainBlocked) {
+        // 6. 堵塞脉动警示（任意出口堵塞时在末端亮起红琥珀脉动警示）
+        if (exitBlocked) {
             float bx = UniversalJunctionLogic.quadBezier(x0, cx, x2, 0.82f);
             float by = UniversalJunctionLogic.quadBezier(y0, cy, y2, 0.82f);
             float pulse = 0.55f + 0.45f * Mathf.absin(Time.time, 5f, 1f);
             Draw.color(COL_WARN, 0.88f * pulse * alpha);
             Fill.circle(bx, by, beltWidth * 0.46f);
-            Lines.stroke(2f);
+            Lines.stroke(Scl.scl(2f));
             Draw.color(COL_OVERFLOW, 0.9f * pulse * alpha);
             Lines.circle(bx, by, beltWidth * (0.55f + 0.2f * pulse));
         }
 
-        // 7. 实时运输物资图标（有真实经手物品时画真实贴图，空载时画柔和流光点）
-        if (showItems) {
+        // 7. 实时运输物资图标（出口堵塞时彻底停止流动与渲染，避免误导）
+        if (showItems && !exitBlocked) {
             boolean hasSprite = liveItem != null && liveItem.uiIcon != null && liveItem.uiIcon.found();
             int itemSlots = 3;
-            float itemSpeed = isOverflow ? (mainBlocked ? 0.0092f : 0.0036f) : 0.0078f;
+            float itemSpeed = isOverflow ? (overflowActive ? 0.0092f : 0.0036f) : 0.0078f;
             float iconSize = beltWidth * 1.06f;
 
             for (int m = 0; m < itemSlots; m++) {
@@ -588,7 +621,8 @@ public class UniversalJunctionDialog extends BaseDialog {
     /** 绘制原路回流 U 形内部传送带 */
     private static void drawUturnConveyor(float cx, float cy, float centerHalf, int dir,
                                           int laneType, float beltWidth, float alpha,
-                                          boolean mainBlocked, Item liveItem, boolean showItems) {
+                                          boolean exitBlocked, boolean overflowActive,
+                                          Item liveItem, boolean showItems) {
         float dx = UniversalJunctionLogic.DIR_DX[dir];
         float dy = UniversalJunctionLogic.DIR_DY[dir];
         float px = -dy;
@@ -602,7 +636,7 @@ public class UniversalJunctionDialog extends BaseDialog {
         float y2 = edgeY - py * spread;
         float ctrlX = cx + dx * (centerHalf * 0.12f);
         float ctrlY = cy + dy * (centerHalf * 0.12f);
-        drawConveyorBelt(x0, y0, ctrlX, ctrlY, x2, y2, laneType, beltWidth * 0.86f, alpha, mainBlocked, liveItem, showItems);
+        drawConveyorBelt(x0, y0, ctrlX, ctrlY, x2, y2, laneType, beltWidth * 0.86f, alpha, exitBlocked, overflowActive, liveItem, showItems);
     }
 
     // ============================================================
@@ -622,16 +656,26 @@ public class UniversalJunctionDialog extends BaseDialog {
             });
         }
 
+        private static final float STRIP_RATIO = 0.33f;
+
         private float centerHalf() {
-            return Math.min(width, height) * 0.21f;
+            return Math.min(width, height) * 0.205f;
         }
 
         private float cardHalf() {
-            return Math.min(width, height) * 0.115f;
+            return Math.min(width, height) * 0.118f;
         }
 
         private float cardOffset() {
-            return Math.min(width, height) * 0.35f;
+            return Math.min(width, height) * 0.352f;
+        }
+
+        private float liftDeltaY(float lift) {
+            return Math.min(Scl.scl(6f), Math.min(width, height) * 0.014f) * lift;
+        }
+
+        private float liftScale(float lift) {
+            return 1f + 0.065f * lift;
         }
 
         private void handleStageClick(float lx, float ly) {
@@ -641,23 +685,28 @@ public class UniversalJunctionDialog extends BaseDialog {
             float kHalf = cardHalf();
             float kOff = cardOffset();
 
-            // 1. 先检查当前浮起来料卡的精确命中（包含右上角 ↩ 回流小开关）
+            // 1. 先检查当前浮起来料卡的精确命中（包含右上角原路回流小开关）
             if (!panoramaMode) {
                 float lift = liftProgress[selectedIn];
-                float scale = 1f + 0.075f * lift;
-                float liftY = Scl.scl(7f) * lift;
+                float scale = liftScale(lift);
+                float liftY = liftDeltaY(lift);
                 float sx = cx + UniversalJunctionLogic.DIR_DX[selectedIn] * kOff;
                 float sy = cy + UniversalJunctionLogic.DIR_DY[selectedIn] * kOff + liftY;
                 float hw = kHalf * scale;
                 float hh = kHalf * scale;
                 if (Math.abs(lx - sx) <= hw && Math.abs(ly - sy) <= hh) {
-                    // 右上角小区域：切换原路回流（关 → 主送 → 溢流 → 关）
-                    float uturnSize = hw * 0.58f;
-                    if (lx >= sx + hw - uturnSize && ly >= sy + hh - uturnSize) {
-                        int cur = build.getLane(selectedIn, selectedIn);
-                        build.setLaneAndSync(selectedIn, selectedIn, UniversalJunctionLogic.nextLaneCycle(cur));
-                        flashPulse[selectedIn] = 1f;
-                        refreshDynamicText();
+                    Building selNear = build.neighborAt(selectedIn);
+                    boolean selEnemy = selNear != null && selNear.team != build.team;
+                    if (!selEnemy) {
+                        // 右上角小区域：切换原路回流（关 → 主送 → 溢流 → 关）
+                        float uSize = Math.min(Scl.scl(18f), hw * 0.44f);
+                        float hitBox = Math.max(Scl.scl(26f), uSize * 1.35f);
+                        if (lx >= sx + hw - hitBox && ly >= sy + hh - hitBox) {
+                            int cur = build.getLane(selectedIn, selectedIn);
+                            build.setLaneAndSync(selectedIn, selectedIn, UniversalJunctionLogic.nextLaneCycle(cur));
+                            flashPulse[selectedIn] = 1f;
+                            refreshDynamicText();
+                        }
                     }
                     return;
                 }
@@ -682,10 +731,10 @@ public class UniversalJunctionDialog extends BaseDialog {
             }
 
             // 单路编辑模式下点击非选中方向卡片：
-            // 底部 34% 为精准 [主 | 溢 | 关] 按钮条；上部 66% 为切换来料方向（点哪边哪边亮起浮起）
+            // 底部 33% 为精准 [主 | 溢 | 关] 按钮条；上部 67% 为切换来料方向（点哪边哪边亮起浮起）
             float kx = cx + UniversalJunctionLogic.DIR_DX[hit] * kOff;
             float ky = cy + UniversalJunctionLogic.DIR_DY[hit] * kOff;
-            float stripH = kHalf * 2f * 0.34f;
+            float stripH = kHalf * 2f * STRIP_RATIO;
             int lanePick = UniversalJunctionLogic.hitTestLaneStrip(lx, ly, kx, ky, kHalf, kHalf, stripH);
             if (lanePick != -1) {
                 build.setLaneAndSync(selectedIn, hit, lanePick);
@@ -713,7 +762,7 @@ public class UniversalJunctionDialog extends BaseDialog {
             // 1. 整体 3×3 微距暗蓝工程底板与淡网格
             Draw.color(0.05f, 0.08f, 0.12f, 0.96f * parentAlpha);
             Fill.rect(cx, cy, width, height);
-            Lines.stroke(1f);
+            Lines.stroke(Scl.scl(1f));
             Draw.color(COL_BORDER, 0.35f * parentAlpha);
             Lines.rect(x, y, width, height);
             // 柔和 3×3 参考格线
@@ -739,11 +788,11 @@ public class UniversalJunctionDialog extends BaseDialog {
 
             // 中央交叉器边框（全景模式高亮青色虚线框）
             if (panoramaMode) {
-                Lines.stroke(2f);
+                Lines.stroke(Scl.scl(2f));
                 Draw.color(COL_SPLIT, 0.85f * parentAlpha);
                 drawDashedRect(cx - cHalf, cy - cHalf, cSize, cSize, Scl.scl(8f), Scl.scl(5f));
             } else {
-                Lines.stroke(1.8f);
+                Lines.stroke(Scl.scl(1.8f));
                 Draw.color(COL_BORDER, 0.92f * parentAlpha);
                 Lines.rect(cx - cHalf, cy - cHalf, cSize, cSize);
                 SatelliteUiTheme.drawCornerTicks(cx - cHalf, cy - cHalf, cSize, cSize, Scl.scl(10f), parentAlpha * 0.65f);
@@ -778,37 +827,42 @@ public class UniversalJunctionDialog extends BaseDialog {
 
         /** 单路编辑模式：只画当前选中浮起方向的内部传送带、真实物品与多主送均分徽章 */
         private void drawSingleInputBelts(float cx, float cy, float cHalf, float beltW, int inDir) {
-            boolean blocked = build.isMainBlocked(inDir);
+            int mainTotal = UniversalJunctionLogic.countLanes(build.lanes, inDir, UniversalJunctionLogic.LANE_MAIN);
+            boolean overflowActive = build.isMainBlocked(inDir) || mainTotal == 0;
             float inEdgeX = cx + UniversalJunctionLogic.DIR_DX[inDir] * (cHalf - beltW * 0.15f);
             float inEdgeY = cy + UniversalJunctionLogic.DIR_DY[inDir] * (cHalf - beltW * 0.15f);
 
-            // 第一遍：溢流带（琥珀）
+            // 第一遍：溢流带（琥珀；出口堵塞或未触发溢流时不显示物品流动）
             for (int out = 0; out < 4; out++) {
                 if (build.getLane(inDir, out) != UniversalJunctionLogic.LANE_OVERFLOW) continue;
-                Item item = build.recentLaneItem(inDir, out, blocked);
+                boolean laneBlocked = build.isLaneBlocked(inDir, out);
+                boolean canFlow = !laneBlocked && build.hasFriendlyNeighbor(out);
+                Item item = (canFlow && overflowActive) ? build.recentActiveLaneItem(inDir, out) : null;
                 if (out == inDir) {
-                    drawUturnConveyor(cx, cy, cHalf, inDir, UniversalJunctionLogic.LANE_OVERFLOW, beltW, parentAlpha, blocked, item, true);
+                    drawUturnConveyor(cx, cy, cHalf, inDir, UniversalJunctionLogic.LANE_OVERFLOW, beltW, parentAlpha, laneBlocked, overflowActive, item, canFlow);
                 } else {
                     float outEdgeX = cx + UniversalJunctionLogic.DIR_DX[out] * (cHalf - beltW * 0.15f);
                     float outEdgeY = cy + UniversalJunctionLogic.DIR_DY[out] * (cHalf - beltW * 0.15f);
                     drawConveyorBelt(inEdgeX, inEdgeY, cx, cy, outEdgeX, outEdgeY,
-                            UniversalJunctionLogic.LANE_OVERFLOW, beltW, parentAlpha, blocked, item, true);
+                            UniversalJunctionLogic.LANE_OVERFLOW, beltW, parentAlpha, laneBlocked, overflowActive, item, canFlow);
                 }
             }
 
-            // 第二遍：主送带（青色）
+            // 第二遍：主送带（青色；单个出口堵塞时立即停运且不显示物品流动）
             int mainCount = 0;
             for (int out = 0; out < 4; out++) {
                 if (build.getLane(inDir, out) != UniversalJunctionLogic.LANE_MAIN) continue;
                 mainCount++;
-                Item item = build.recentLaneItem(inDir, out, true);
+                boolean laneBlocked = build.isLaneBlocked(inDir, out);
+                boolean canFlow = !laneBlocked && build.hasFriendlyNeighbor(out);
+                Item item = canFlow ? build.recentActiveLaneItem(inDir, out) : null;
                 if (out == inDir) {
-                    drawUturnConveyor(cx, cy, cHalf, inDir, UniversalJunctionLogic.LANE_MAIN, beltW, parentAlpha, blocked, item, true);
+                    drawUturnConveyor(cx, cy, cHalf, inDir, UniversalJunctionLogic.LANE_MAIN, beltW, parentAlpha, laneBlocked, false, item, canFlow);
                 } else {
                     float outEdgeX = cx + UniversalJunctionLogic.DIR_DX[out] * (cHalf - beltW * 0.15f);
                     float outEdgeY = cy + UniversalJunctionLogic.DIR_DY[out] * (cHalf - beltW * 0.15f);
                     drawConveyorBelt(inEdgeX, inEdgeY, cx, cy, outEdgeX, outEdgeY,
-                            UniversalJunctionLogic.LANE_MAIN, beltW, parentAlpha, blocked, item, true);
+                            UniversalJunctionLogic.LANE_MAIN, beltW, parentAlpha, laneBlocked, false, item, canFlow);
                 }
             }
 
@@ -816,31 +870,39 @@ public class UniversalJunctionDialog extends BaseDialog {
             Draw.color(COL_MAIN, 0.92f * parentAlpha);
             Fill.circle(inEdgeX, inEdgeY, beltW * 0.34f);
 
-            // 多条主送自动亮起翠绿「⚖ 均分」分叉徽章
+            // 多条主送自动亮起翠绿「均分」分叉徽章（配 Mindustry 原生分流图标，无缺字风险）
             if (mainCount >= 2) {
                 float pillW = Scl.scl(56f);
                 float pillH = Scl.scl(20f);
                 Draw.color(0.05f, 0.12f, 0.10f, 0.94f * parentAlpha);
                 Fill.rect(cx, cy, pillW, pillH);
-                Lines.stroke(1.6f);
+                Lines.stroke(Scl.scl(1.5f));
                 Draw.color(COL_SPLIT, 0.96f * parentAlpha);
                 Lines.rect(cx - pillW * 0.5f, cy - pillH * 0.5f, pillW, pillH);
-                drawCenteredText(Core.bundle.get("universal-junction.v5.splitBadge"), cx, cy, COL_SPLIT, 0.72f, parentAlpha);
+                float iconSz = Scl.scl(11f);
+                Draw.color(COL_SPLIT, parentAlpha);
+                Draw.rect(Icon.distributionSmall.getRegion(), cx - pillW * 0.27f, cy, iconSz, iconSz);
+                drawCenteredText(Core.bundle.get("universal-junction.v5.splitBadge"),
+                        cx + iconSz * 0.45f, cy, COL_SPLIT, 0.72f, parentAlpha);
             }
         }
 
-        /** 全景透视模式：同屏绘制四向全部内部传送带（带对向双轨错位与真实物资） */
+        /** 全景透视模式：同屏绘制四向全部内部传送带（带对向双轨错位与真实物资；堵塞出口停运） */
         private void drawAllBeltsPanorama(float cx, float cy, float cHalf, float beltW) {
             float halfTrack = beltW * 0.72f;
             for (int pass = 0; pass < 2; pass++) {
                 int targetLane = pass == 0 ? UniversalJunctionLogic.LANE_OVERFLOW : UniversalJunctionLogic.LANE_MAIN;
                 for (int in = 0; in < 4; in++) {
-                    boolean blocked = build.isMainBlocked(in);
+                    boolean overflowActive = build.isMainBlocked(in)
+                            || UniversalJunctionLogic.countLanes(build.lanes, in, UniversalJunctionLogic.LANE_MAIN) == 0;
                     for (int out = 0; out < 4; out++) {
                         if (build.getLane(in, out) != targetLane) continue;
-                        Item item = build.recentLaneItem(in, out, targetLane == UniversalJunctionLogic.LANE_MAIN || blocked);
+                        boolean laneBlocked = build.isLaneBlocked(in, out);
+                        boolean canFlow = !laneBlocked && build.hasFriendlyNeighbor(out);
+                        boolean allowItem = canFlow && (targetLane == UniversalJunctionLogic.LANE_MAIN || overflowActive);
+                        Item item = allowItem ? build.recentActiveLaneItem(in, out) : null;
                         if (out == in) {
-                            drawUturnConveyor(cx, cy, cHalf, in, targetLane, beltW, 0.88f * parentAlpha, blocked, item, true);
+                            drawUturnConveyor(cx, cy, cHalf, in, targetLane, beltW, 0.88f * parentAlpha, laneBlocked, overflowActive, item, canFlow);
                         } else {
                             float lat = UniversalJunctionLogic.laneLateralOffset(in, out, true, halfTrack);
                             float px = -UniversalJunctionLogic.DIR_DY[in] * lat;
@@ -850,7 +912,7 @@ public class UniversalJunctionDialog extends BaseDialog {
                             float x2 = cx + UniversalJunctionLogic.DIR_DX[out] * (cHalf - beltW * 0.15f) + px;
                             float y2 = cy + UniversalJunctionLogic.DIR_DY[out] * (cHalf - beltW * 0.15f) + py;
                             drawConveyorBelt(x0, y0, cx + px, cy + py, x2, y2,
-                                    targetLane, beltW, 0.88f * parentAlpha, blocked, item, true);
+                                    targetLane, beltW, 0.88f * parentAlpha, laneBlocked, overflowActive, item, canFlow);
                         }
                     }
                 }
@@ -860,15 +922,15 @@ public class UniversalJunctionDialog extends BaseDialog {
         /** 渲染单个四周方向卡片（真实接触方块或空位蓝图槽 + 浮起阴影 + 底部控制/状态条） */
         private void drawNeighborCard(int dir, float cx, float cy, float kOff, float kHalf, boolean isSelected) {
             float lift = liftProgress[dir];
-            float scale = 1f + 0.075f * lift;
-            float liftY = Scl.scl(7f) * lift;
+            float scale = liftScale(lift);
+            float liftY = liftDeltaY(lift);
             float kx = cx + UniversalJunctionLogic.DIR_DX[dir] * kOff;
             float ky = cy + UniversalJunctionLogic.DIR_DY[dir] * kOff + liftY;
             float hw = kHalf * scale;
             float hh = kHalf * scale;
             float w = hw * 2f;
             float h = hh * 2f;
-            float stripH = h * 0.32f;
+            float stripH = h * STRIP_RATIO;
             float upperCenterY = ky + stripH * 0.5f;
             float upperH = h - stripH;
 
@@ -879,14 +941,15 @@ public class UniversalJunctionDialog extends BaseDialog {
 
             // 1. 浮起多层立体投影（视觉清晰传达「亮起并浮起」）
             if (lift > 0.02f) {
+                float baseDrop = Math.min(Scl.scl(2.6f), kHalf * 0.055f);
                 for (int s = 3; s >= 1; s--) {
-                    float spread = Scl.scl(2.2f) * s * lift;
-                    float drop = Scl.scl(3.0f) * s * lift;
+                    float spread = Scl.scl(2.0f) * s * lift;
+                    float drop = baseDrop * s * lift;
                     Draw.color(0f, 0f, 0f, 0.24f * lift * parentAlpha);
                     Fill.rect(kx, ky - drop, w + spread, h + spread);
                 }
                 // 外围柔和青光晕
-                Lines.stroke(Scl.scl(4.5f) * lift);
+                Lines.stroke(Scl.scl(4.0f) * lift);
                 Draw.color(COL_MAIN, 0.22f * lift * parentAlpha);
                 Lines.rect(kx - hw - 1f, ky - hh - 1f, w + 2f, h + 2f);
             }
@@ -903,7 +966,7 @@ public class UniversalJunctionDialog extends BaseDialog {
             if (empty) {
                 // 微凹虚线蓝图准星
                 float crossR = Math.min(w, upperH) * 0.22f;
-                Lines.stroke(1.6f);
+                Lines.stroke(Scl.scl(1.5f));
                 Draw.color(isSelected ? COL_MAIN : COL_DIM, (isSelected ? 0.85f : 0.45f) * parentAlpha);
                 Lines.line(kx - crossR, upperCenterY + Scl.scl(4f), kx + crossR, upperCenterY + Scl.scl(4f));
                 Lines.line(kx, upperCenterY + Scl.scl(4f) - crossR, kx, upperCenterY + Scl.scl(4f) + crossR);
@@ -917,7 +980,7 @@ public class UniversalJunctionDialog extends BaseDialog {
                         ? near.block.fullIcon
                         : near.block.uiIcon;
                 float iconDim = Math.min(w * 0.68f, upperH * 0.78f);
-                float rot = near.block.rotate ? near.rotation * 90f : 0f;
+                float rot = (near.block.rotate && near.block.rotateDraw) ? near.rotation * 90f : 0f;
                 if (icon != null && icon.found()) {
                     float bright = isSelected ? 1.0f : (outLane == UniversalJunctionLogic.LANE_OFF && !panoramaMode ? 0.66f : 0.90f);
                     Draw.color(bright, bright, bright, parentAlpha);
@@ -927,28 +990,29 @@ public class UniversalJunctionDialog extends BaseDialog {
                 drawCenteredText(UniversalJunction.dirName(dir),
                         kx - hw + Scl.scl(11f), ky + hh - Scl.scl(10f),
                         isSelected ? COL_MAIN : COL_DIM, 0.64f, 0.90f * parentAlpha);
-                // 敌方建筑醒目标记
+                // 敌方建筑醒目标记（置顶居中，绝不与右上角按钮冲突）
                 if (enemy) {
                     drawCenteredText(Core.bundle.get("universal-junction.v5.enemy"),
-                            kx + hw - Scl.scl(16f), ky + hh - Scl.scl(10f),
+                            kx, ky + hh - Scl.scl(10f),
                             COL_WARN, 0.62f, parentAlpha);
                 }
             }
 
-            // 4. 浮起来料卡右上角：低调的 ↩ 原路回流小开关
-            if (isSelected && !panoramaMode) {
+            // 4. 浮起来料卡右上角：低调的原路回流小开关（原生 undo 图标，无缺字风险）
+            if (isSelected && !panoramaMode && !enemy) {
                 int uLane = build.getLane(dir, dir);
-                float uSize = Scl.scl(18f);
+                float uSize = Math.min(Scl.scl(18f), hw * 0.44f);
                 float ux = kx + hw - uSize * 0.62f;
                 float uy = ky + hh - uSize * 0.62f;
                 Color uCol = uLane == UniversalJunctionLogic.LANE_MAIN ? COL_MAIN
                         : (uLane == UniversalJunctionLogic.LANE_OVERFLOW ? COL_OVERFLOW : COL_DIM);
                 Draw.color(0.06f, 0.10f, 0.14f, 0.88f * parentAlpha);
                 Fill.rect(ux, uy, uSize, uSize);
-                Lines.stroke(1.2f);
+                Lines.stroke(Scl.scl(1.2f));
                 Draw.color(uCol, (uLane == UniversalJunctionLogic.LANE_OFF ? 0.45f : 0.95f) * parentAlpha);
                 Lines.rect(ux - uSize * 0.5f, uy - uSize * 0.5f, uSize, uSize);
-                drawCenteredText("↩", ux, uy, uCol, 0.68f, (uLane == UniversalJunctionLogic.LANE_OFF ? 0.55f : 1f) * parentAlpha);
+                Draw.color(uCol, (uLane == UniversalJunctionLogic.LANE_OFF ? 0.55f : 1f) * parentAlpha);
+                Draw.rect(Icon.undoSmall.getRegion(), ux, uy, uSize * 0.68f, uSize * 0.68f);
             }
 
             // 5. 底部集成功能/状态条
@@ -958,7 +1022,7 @@ public class UniversalJunctionDialog extends BaseDialog {
                 // 来料 IN 高亮状态条 + 实时来料物品图标
                 Draw.color(COL_MAIN, 0.24f * parentAlpha);
                 Fill.rect(kx, stripCy, w, stripH);
-                Lines.stroke(1.2f);
+                Lines.stroke(Scl.scl(1.2f));
                 Draw.color(COL_MAIN, 0.70f * parentAlpha);
                 Lines.line(kx - hw, stripBottom + stripH, kx + hw, stripBottom + stripH);
 
@@ -977,7 +1041,7 @@ public class UniversalJunctionDialog extends BaseDialog {
                 // 非选中出口：精准三段式 [ 主 | 溢 | 关 ] 按钮条
                 Draw.color(0.06f, 0.09f, 0.13f, 0.95f * parentAlpha);
                 Fill.rect(kx, stripCy, w, stripH);
-                Lines.stroke(1f);
+                Lines.stroke(Scl.scl(1f));
                 Draw.color(COL_BORDER, 0.80f * parentAlpha);
                 Lines.line(kx - hw, stripBottom + stripH, kx + hw, stripBottom + stripH);
 
@@ -998,7 +1062,7 @@ public class UniversalJunctionDialog extends BaseDialog {
                         Fill.rect(sx, stripCy, segW - 1f, stripH - 1f);
                     }
                     if (s > 0) {
-                        Lines.stroke(1f);
+                        Lines.stroke(Scl.scl(1f));
                         Draw.color(COL_BORDER, 0.7f * parentAlpha);
                         float divX = (kx - hw) + segW * s;
                         Lines.line(divX, stripBottom + 2f, divX, stripBottom + stripH - 2f);
@@ -1042,7 +1106,7 @@ public class UniversalJunctionDialog extends BaseDialog {
             }
 
             float flash = flashPulse[dir];
-            Lines.stroke(isSelected ? 2.4f : (outLane != UniversalJunctionLogic.LANE_OFF ? 1.8f : 1.4f));
+            Lines.stroke(Scl.scl(isSelected ? 2.4f : (outLane != UniversalJunctionLogic.LANE_OFF ? 1.8f : 1.4f)));
             Draw.color(borderCol, (isSelected || flash > 0.1f ? 0.98f : 0.78f) * parentAlpha);
             if (empty && !isSelected) {
                 drawDashedRect(kx - hw, ky - hh, w, h, Scl.scl(6f), Scl.scl(4f));
@@ -1083,30 +1147,36 @@ public class UniversalJunctionDialog extends BaseDialog {
                 Draw.color(0.28f, 0.36f, 0.46f, 0.65f * parentAlpha);
                 Draw.rect(jIcon, cx, cy, cSize * 0.92f, cSize * 0.92f);
             }
-            Lines.stroke(1.4f);
+            Lines.stroke(Scl.scl(1.4f));
             Draw.color(COL_BORDER, 0.9f * parentAlpha);
             Lines.rect(cx - cHalf, cy - cHalf, cSize, cSize);
 
-            // 微缩内部传送带
+            // 微缩内部传送带（先溢流、后主送，出口堵塞时停运并隐藏物品流动）
             float beltW = Math.max(Scl.scl(4.5f), cSize * 0.11f);
-            for (int in = 0; in < 4; in++) {
-                boolean blocked = build.isMainBlocked(in);
-                for (int out = 0; out < 4; out++) {
-                    int lane = build.getLane(in, out);
-                    if (lane == UniversalJunctionLogic.LANE_OFF) continue;
-                    Item item = build.recentLaneItem(in, out, lane == UniversalJunctionLogic.LANE_MAIN || blocked);
-                    if (in == out) {
-                        drawUturnConveyor(cx, cy, cHalf, in, lane, beltW, 0.9f * parentAlpha, blocked, item, false);
-                    } else {
-                        float lat = UniversalJunctionLogic.laneLateralOffset(in, out, true, beltW * 0.65f);
-                        float px = -UniversalJunctionLogic.DIR_DY[in] * lat;
-                        float py = UniversalJunctionLogic.DIR_DX[in] * lat;
-                        float x0 = cx + UniversalJunctionLogic.DIR_DX[in] * cHalf + px;
-                        float y0 = cy + UniversalJunctionLogic.DIR_DY[in] * cHalf + py;
-                        float x2 = cx + UniversalJunctionLogic.DIR_DX[out] * cHalf + px;
-                        float y2 = cy + UniversalJunctionLogic.DIR_DY[out] * cHalf + py;
-                        drawConveyorBelt(x0, y0, cx + px, cy + py, x2, y2,
-                                lane, beltW, 0.88f * parentAlpha, blocked, item, true);
+            for (int pass = 0; pass < 2; pass++) {
+                int targetLane = pass == 0 ? UniversalJunctionLogic.LANE_OVERFLOW : UniversalJunctionLogic.LANE_MAIN;
+                for (int in = 0; in < 4; in++) {
+                    boolean overflowActive = build.isMainBlocked(in)
+                            || UniversalJunctionLogic.countLanes(build.lanes, in, UniversalJunctionLogic.LANE_MAIN) == 0;
+                    for (int out = 0; out < 4; out++) {
+                        if (build.getLane(in, out) != targetLane) continue;
+                        boolean laneBlocked = build.isLaneBlocked(in, out);
+                        boolean canFlow = !laneBlocked && build.hasFriendlyNeighbor(out);
+                        boolean allowItem = canFlow && (targetLane == UniversalJunctionLogic.LANE_MAIN || overflowActive);
+                        Item item = allowItem ? build.recentActiveLaneItem(in, out) : null;
+                        if (in == out) {
+                            drawUturnConveyor(cx, cy, cHalf, in, targetLane, beltW, 0.9f * parentAlpha, laneBlocked, overflowActive, item, false);
+                        } else {
+                            float lat = UniversalJunctionLogic.laneLateralOffset(in, out, true, beltW * 0.65f);
+                            float px = -UniversalJunctionLogic.DIR_DY[in] * lat;
+                            float py = UniversalJunctionLogic.DIR_DX[in] * lat;
+                            float x0 = cx + UniversalJunctionLogic.DIR_DX[in] * cHalf + px;
+                            float y0 = cy + UniversalJunctionLogic.DIR_DY[in] * cHalf + py;
+                            float x2 = cx + UniversalJunctionLogic.DIR_DX[out] * cHalf + px;
+                            float y2 = cy + UniversalJunctionLogic.DIR_DY[out] * cHalf + py;
+                            drawConveyorBelt(x0, y0, cx + px, cy + py, x2, y2,
+                                    targetLane, beltW, 0.88f * parentAlpha, laneBlocked, overflowActive, item, canFlow);
+                        }
                     }
                 }
             }
@@ -1119,9 +1189,9 @@ public class UniversalJunctionDialog extends BaseDialog {
                 if (near == null) {
                     Draw.color(BG_SOCKET, 0.88f * parentAlpha);
                     Fill.rect(nx, ny, nSize, nSize);
-                    Lines.stroke(1f);
+                    Lines.stroke(Scl.scl(1f));
                     Draw.color(COL_DIM, 0.55f * parentAlpha);
-                    drawDashedRect(nx - nSize * 0.5f, ny - nSize * 0.5f, nSize, nSize, 3f, 3f);
+                    drawDashedRect(nx - nSize * 0.5f, ny - nSize * 0.5f, nSize, nSize, Scl.scl(3f), Scl.scl(3f));
                 } else {
                     Draw.color(BG_CARD_FLAT, 0.92f * parentAlpha);
                     Fill.rect(nx, ny, nSize, nSize);
@@ -1130,9 +1200,10 @@ public class UniversalJunctionDialog extends BaseDialog {
                             : near.block.uiIcon;
                     if (icon != null && icon.found()) {
                         Draw.color(Color.white, 0.92f * parentAlpha);
-                        Draw.rect(icon, nx, ny, nSize * 0.82f, nSize * 0.82f, near.block.rotate ? near.rotation * 90f : 0f);
+                        float rot = (near.block.rotate && near.block.rotateDraw) ? near.rotation * 90f : 0f;
+                        Draw.rect(icon, nx, ny, nSize * 0.82f, nSize * 0.82f, rot);
                     }
-                    Lines.stroke(1f);
+                    Lines.stroke(Scl.scl(1f));
                     Draw.color(near.team != build.team ? COL_WARN : COL_BORDER, 0.85f * parentAlpha);
                     Lines.rect(nx - nSize * 0.5f, ny - nSize * 0.5f, nSize, nSize);
                 }

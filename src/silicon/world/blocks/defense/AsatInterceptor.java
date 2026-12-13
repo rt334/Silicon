@@ -1,24 +1,35 @@
 package silicon.world.blocks.defense;
 
 import arc.Core;
+import arc.graphics.Blending;
 import arc.graphics.Color;
 import arc.graphics.g2d.Draw;
+import arc.graphics.g2d.Fill;
 import arc.graphics.g2d.Lines;
+import arc.math.Angles;
+import arc.math.Interp;
 import arc.math.Mathf;
+import arc.math.geom.Vec2;
 import arc.scene.ui.layout.Table;
 import arc.struct.Seq;
 import arc.util.Time;
+import mindustry.Vars;
 import mindustry.content.Fx;
+import mindustry.entities.Effect;
 import mindustry.entities.bullet.BulletType;
+import mindustry.entities.part.DrawPart;
+import mindustry.entities.part.RegionPart;
 import mindustry.game.Team;
 import mindustry.gen.Building;
-import mindustry.gen.Call;
 import mindustry.gen.Posc;
+import mindustry.gen.Sounds;
 import mindustry.gen.Unit;
+import mindustry.graphics.Drawf;
 import mindustry.graphics.Layer;
 import mindustry.graphics.Pal;
 import mindustry.ui.Bar;
 import mindustry.world.blocks.defense.turrets.Turret;
+import mindustry.world.draw.DrawTurret;
 import mindustry.world.meta.Stat;
 import mindustry.world.meta.StatCat;
 import mindustry.world.meta.StatUnit;
@@ -74,10 +85,186 @@ public class AsatInterceptor extends Turret {
     /** 可用度归一化参考值：达到该可用度即按最快锁定 */
     public float qualityRef = 40f;
 
-    /** 锁定/瞄准的显示色（暖橙，与定位器的青蓝形成对照） */
+    /** 锁定/瞄准与热辐射色（原版暖橙红，与定位器的青蓝形成对照） */
     public static final Color LOCK_COLOR = Color.valueOf("ff6a3c");
+    /** 轨道电磁弹芯高光色（白金暖光，贴合原版 Foreshadow 风格） */
+    public static final Color BOLT_CORE = Color.valueOf("fff3d1");
     /** 取得新目标时锁定标记的持续时长（tick；60 tick = 1 秒） */
     public float acquireTicks = 36f;
+
+    /** 发射瞬间炮口爆燃 + 双侧等离子泄压 + 冲击环特效 */
+    public static final Effect ASAT_MUZZLE_FX = new Effect(20f, 96f, e -> {
+        float fout = e.fout();
+        float fin = e.fin();
+        Draw.z(Layer.bullet + 1f);
+
+        // 炮口前方菱形激波焰（原版 Foreshadow / Lancer 风格）
+        Draw.color(LOCK_COLOR, fout);
+        Drawf.tri(e.x, e.y, 7.5f * fout, 22f * fout, e.rotation);
+        Drawf.tri(e.x, e.y, 4.5f * fout, 9f * fout, e.rotation + 180f);
+        // 双侧炮口制退泄压喷焰（±70°）
+        Drawf.tri(e.x, e.y, 4.2f * fout, 13f * fout, e.rotation + 70f);
+        Drawf.tri(e.x, e.y, 4.2f * fout, 13f * fout, e.rotation - 70f);
+
+        Draw.color(BOLT_CORE, fout);
+        Drawf.tri(e.x, e.y, 3.8f * fout, 14f * fout, e.rotation);
+        Fill.circle(e.x, e.y, 3.8f * fout);
+
+        // 扩张炮口冲击波环
+        Lines.stroke(1.6f * fout);
+        Draw.color(Pal.accent, fout * 0.85f);
+        Lines.circle(e.x, e.y, 2.5f + 13f * Interp.pow2Out.apply(fin));
+
+        // 泄压电火花
+        Angles.randLenVectors(e.id, 8, 4f + 18f * Interp.pow2Out.apply(fin), e.rotation, 42f, (vx, vy) -> {
+            Draw.color(Pal.accent, LOCK_COLOR, fin);
+            Lines.stroke(1.1f * fout);
+            Lines.lineAngle(e.x + vx, e.y + vy, Mathf.angle(vx, vy), 3.5f * fout);
+        });
+
+        Drawf.light(e.x, e.y, 44f * fout, LOCK_COLOR, 0.75f * fout);
+        Draw.reset();
+    });
+
+    /**
+     * 超高速反卫星电磁拦截弹轨迹特效：
+     * - 前段（0..0.28）：肉眼清晰可见的白金高速穿甲拦截弹头拖曳尾焰直冲目标；
+     * - 全程（0..1.00）：沿弹道逐节点点亮的 Foreshadow 风格电离激波环 + 渐变衰减电磁尾迹。
+     * <p>
+     * 需通过 {@code e.data} 传入目标世界坐标 {@link Vec2}。
+     */
+    public static final Effect ASAT_SHOT_FX = new Effect(34f, 1500f, e -> {
+        if (!(e.data instanceof Vec2 dst)) return;
+        float tx = dst.x;
+        float ty = dst.y;
+        float dist = Mathf.dst(e.x, e.y, tx, ty);
+        if (dist < 1f) return;
+        float ang = Angles.angle(e.x, e.y, tx, ty);
+        float fin = e.fin();
+        float fout = e.fout();
+
+        // 弹头飞行进度（前 ~9.5 tick 疾驰抵靶，留足余韵展现轨迹与激波环）
+        float flightFrac = Mathf.clamp(fin / 0.28f);
+        float tipDist = dist * Interp.pow2Out.apply(flightFrac);
+        float tipX = e.x + Angles.trnsx(ang, tipDist);
+        float tipY = e.y + Angles.trnsy(ang, tipDist);
+
+        Draw.z(Layer.bullet + 1f);
+
+        // 1. 渐隐电磁电离尾迹（三层同心光束，从炮口延伸至弹头当前位置）
+        float beamAlpha = Mathf.clamp(fout * 1.15f);
+        Draw.blend(Blending.additive);
+        Draw.color(LOCK_COLOR, 0.45f * beamAlpha);
+        Lines.stroke(4.8f * fout);
+        Lines.line(e.x, e.y, tipX, tipY);
+
+        Draw.color(Pal.accent, 0.78f * beamAlpha);
+        Lines.stroke(2.4f * fout);
+        Lines.line(e.x, e.y, tipX, tipY);
+
+        Draw.color(BOLT_CORE, 0.95f * beamAlpha);
+        Lines.stroke(1.05f * fout);
+        Lines.line(e.x, e.y, tipX, tipY);
+        Draw.blend(Blending.normal);
+
+        // 2. 沿弹道均匀分布的 Foreshadow 风格马赫电离环（随弹头掠过依次点亮并扩张消散）
+        float spacing = 26f;
+        int count = Math.min(32, Math.max(2, (int) (dist / spacing)));
+        for (int i = 1; i < count; i++) {
+            float nodeFrac = (float) i / count;
+            if (flightFrac < nodeFrac) break;
+            float age = Mathf.clamp((fin - nodeFrac * 0.28f) / Math.max(0.15f, 1f - nodeFrac * 0.28f));
+            float nfout = 1f - age;
+            if (nfout <= 0.01f) continue;
+            float nx = Mathf.lerp(e.x, tx, nodeFrac);
+            float ny = Mathf.lerp(e.y, ty, nodeFrac);
+            float halfW = (2.8f + 4.8f * Interp.pow2Out.apply(age)) * nfout;
+            float perp = ang + 90f;
+            float px = Angles.trnsx(perp, halfW);
+            float py = Angles.trnsy(perp, halfW);
+            Draw.color(Pal.accent, LOCK_COLOR, age);
+            Draw.alpha(nfout * 0.85f);
+            Lines.stroke(1.4f * nfout);
+            Lines.line(nx - px, ny - py, nx + px, ny + py);
+            // 中心电离亮点
+            Draw.color(BOLT_CORE, nfout * 0.75f);
+            Fill.circle(nx, ny, 1.35f * nfout);
+        }
+
+        // 3. 飞行中的高速穿甲拦截弹头（可见箭形弹体 + 灼热尾锥 + 随行光源）
+        if (flightFrac < 1f) {
+            float dartAlpha = 1f - Mathf.clamp((flightFrac - 0.82f) / 0.18f);
+            Draw.color(LOCK_COLOR, dartAlpha);
+            Drawf.tri(tipX, tipY, 5.5f, 16f, ang);
+            Drawf.tri(tipX, tipY, 5.5f, 22f, ang + 180f);
+            Draw.color(BOLT_CORE, dartAlpha);
+            Drawf.tri(tipX, tipY, 2.8f, 11f, ang);
+            Drawf.tri(tipX, tipY, 2.8f, 14f, ang + 180f);
+            Drawf.light(tipX, tipY, 34f, Pal.accent, 0.75f * dartAlpha);
+        }
+
+        Draw.reset();
+    });
+
+    /** 命中在轨卫星的破甲冲击波 + 十字星芒 + 溅射火花 */
+    public static final Effect ASAT_HIT_FX = new Effect(26f, 120f, e -> {
+        float fin = e.fin();
+        float fout = e.fout();
+        Draw.z(Layer.effect);
+
+        // 双重扩张破甲冲击环
+        Lines.stroke(2.2f * fout);
+        Draw.color(LOCK_COLOR, fout);
+        Lines.circle(e.x, e.y, 3f + 22f * Interp.pow3Out.apply(fin));
+        Lines.stroke(1.2f * fout);
+        Draw.color(Pal.accent, fout * 0.85f);
+        Lines.circle(e.x, e.y, 2f + 13f * Interp.pow2Out.apply(fin));
+
+        // 十字高能命中星芒
+        Draw.color(BOLT_CORE, fout);
+        for (int i = 0; i < 4; i++) {
+            Drawf.tri(e.x, e.y, 3.6f * fout, 15f * fout, e.rotation + i * 90f + 45f);
+        }
+
+        // 金属破片与电弧火花
+        Angles.randLenVectors(e.id, 12, 5f + 26f * Interp.pow2Out.apply(fin), (vx, vy) -> {
+            Draw.color(BOLT_CORE, LOCK_COLOR, fin);
+            Lines.stroke(1.3f * fout);
+            Lines.lineAngle(e.x + vx, e.y + vy, Mathf.angle(vx, vy), 4.5f * fout);
+        });
+
+        Drawf.light(e.x, e.y, 48f * fout, LOCK_COLOR, 0.8f * fout);
+        Draw.reset();
+    });
+
+    /** 击落卫星时的高空解体爆裂冲击波 */
+    public static final Effect ASAT_KILL_FX = new Effect(44f, 180f, e -> {
+        float fin = e.fin();
+        float fout = e.fout();
+        Draw.z(Layer.effect + 1f);
+
+        Lines.stroke(3.2f * fout);
+        Draw.color(LOCK_COLOR, fout);
+        Lines.circle(e.x, e.y, 5f + 38f * Interp.pow3Out.apply(fin));
+        Lines.stroke(1.8f * fout);
+        Draw.color(Pal.accent, fout * 0.9f);
+        Lines.circle(e.x, e.y, 3f + 24f * Interp.pow2Out.apply(fin));
+
+        Draw.color(BOLT_CORE, fout);
+        Fill.circle(e.x, e.y, 8f * fout * fout);
+        for (int i = 0; i < 6; i++) {
+            Drawf.tri(e.x, e.y, 4.5f * fout, 24f * fout, e.rotation + i * 60f);
+        }
+
+        Angles.randLenVectors(e.id, 18, 6f + 42f * Interp.pow2Out.apply(fin), (vx, vy) -> {
+            Draw.color(Pal.accent, LOCK_COLOR, fin);
+            Fill.circle(e.x + vx, e.y + vy, 2.2f * fout);
+        });
+
+        Drawf.light(e.x, e.y, 76f * fout, Pal.accent, 0.95f * fout);
+        Draw.reset();
+    });
+
     /**
      * 各轨道相对 LEO 的**锁定难度**："轨道越高越难被锁定"。
      * <p>
@@ -101,9 +288,52 @@ public class AsatInterceptor extends Turret {
         clipSize = range * 2f + 64f;
         reload = 180f;      // 3 秒/发 → 两发 6 秒
         shootCone = 8f;
-        rotateSpeed = 3f;
-        cooldownTime = 90f;
-        minWarmup = 0.75f;
+        rotateSpeed = 4.2f;
+        cooldownTime = 95f;
+        shootWarmupSpeed = 0.08f;
+        minWarmup = 0.85f;
+        // 原版炮塔物理反馈参数：后坐力、炮口偏移、震动、热辐射与电磁轨炮音效
+        recoil = 1.15f;
+        recoilTime = 38f;
+        recoilPow = 1.8f;
+        shake = 3.2f;
+        shootY = 7.5f;
+        heatColor = Pal.turretHeat;
+        outlineColor = Pal.darkerMetal;
+        shootSound = Sounds.shootForeshadow;
+        shootSoundVolume = 0.95f;
+        // 原版多部件可动炮塔渲染：中央电磁轨炮管（发射后坐）+ 左右独立受光展开翼（瞄准预热展开 + 发射后坐）+ 克制原版热辐射槽
+        drawer = new DrawTurret() {{
+            parts.add(new RegionPart("-barrel") {{
+                under = true;
+                progress = PartProgress.recoil;
+                moveY = -0.85f;
+                heatColor = Pal.turretHeat;
+                heatProgress = PartProgress.heat;
+            }});
+            parts.add(new RegionPart("-wing-l") {{
+                mirror = false;
+                under = true;
+                progress = PartProgress.warmup;
+                moveX = -1.05f;
+                moveY = -0.55f;
+                moveRot = 6.0f;
+                heatColor = Pal.turretHeat;
+                heatProgress = PartProgress.heat;
+                moves.add(new DrawPart.PartMove(PartProgress.recoil, -0.35f, -0.5f, 2.5f));
+            }});
+            parts.add(new RegionPart("-wing-r") {{
+                mirror = false;
+                under = true;
+                progress = PartProgress.warmup;
+                moveX = 1.05f;
+                moveY = -0.55f;
+                moveRot = -6.0f;
+                heatColor = Pal.turretHeat;
+                heatProgress = PartProgress.heat;
+                moves.add(new DrawPart.PartMove(PartProgress.recoil, 0.35f, -0.5f, -2.5f));
+            }});
+        }};
         // 面板保留（只读状态 + 信号绑定），情报不再按队伍自动共享：必须绑定与定位器相同的编码
         configurable = true;
         config(String.class, (AsatInterceptorBuild b, String value) -> {
@@ -173,6 +403,8 @@ public class AsatInterceptor extends Turret {
         public float lockTimer = 0f;
         /** 最近一次"取得新目标"的时间（Time.time，单位 tick；绘制锁定标记用） */
         public float acquireAt = Float.NEGATIVE_INFINITY;
+        /** 本次锁定周期是否已播放蓄能提示音（防重复触发） */
+        private boolean chargeCuePlayed = false;
         /** 缓存的信号可用度（0~1，节流更新） */
         private float quality = 0f;
         private int qualityTimer = 0;
@@ -304,6 +536,7 @@ public class AsatInterceptor extends Turret {
             inRange = count;
             if (best != target) {
                 lockTimer = 0f; // 换目标：重新锁定
+                chargeCuePlayed = false;
                 if (best != null) acquireAt = Time.time; // 新取得目标：播一次锁定标记
             }
             target = best;
@@ -358,10 +591,19 @@ public class AsatInterceptor extends Turret {
             }
             if (target == null) {
                 lockTimer = 0f;
+                chargeCuePlayed = false;
                 return;
             }
             lockTimer += delta();
-            if (lockTimer < lockTime()) return;
+            float needLock = lockTime();
+            // 锁定即将完成且电量充足时，播放一次轻微的原版蓄能提示音
+            if (!chargeCuePlayed && lockTimer >= needLock * 0.65f && canAffordShot()) {
+                chargeCuePlayed = true;
+                if (!Vars.headless && Sounds.chargeLancer != null && Sounds.chargeLancer != Sounds.none) {
+                    Sounds.chargeLancer.at(x, y, Mathf.random(1.05f, 1.18f), 0.45f);
+                }
+            }
+            if (lockTimer < needLock) return;
             if (!canAffordShot()) return;
             super.updateShooting();
         }
@@ -407,27 +649,82 @@ public class AsatInterceptor extends Turret {
             return power.graph.getBatteryStored() + charge >= powerPerShot;
         }
 
+        /** 当前旋转与后坐偏移下的精确炮口世界坐标 */
+        private float muzzleX() {
+            float recoilDist = Mathf.pow(curRecoil, recoilPow) * recoil;
+            return x + Angles.trnsx(rotation, shootY - recoilDist);
+        }
+
+        private float muzzleY() {
+            float recoilDist = Mathf.pow(curRecoil, recoilPow) * recoil;
+            return y + Angles.trnsy(rotation, shootY - recoilDist);
+        }
+
+        /** 触发原版炮塔级后坐力、热辐射、音效、震动、炮口爆燃与超高速反卫星电磁弹特效 */
+        private void triggerShotVisuals(float tx, float ty, boolean killed) {
+            float mx = muzzleX();
+            float my = muzzleY();
+            float shotAng = Angles.angle(mx, my, tx, ty);
+
+            // 原版炮塔后坐力与热辐射动画驱动（DrawTurret 的 barrel / wing / heat 自动联动）
+            curRecoil = 1f;
+            heat = 1f;
+            chargeCuePlayed = false;
+
+            if (!Vars.headless) {
+                if (shootSound != null && shootSound != Sounds.none) {
+                    shootSound.at(mx, my, Mathf.random(0.92f, 1.08f), shootSoundVolume);
+                }
+                Effect.shake(shake, shake * 3f, x, y);
+            }
+
+            // 炮口爆燃 + 制退泄压烟雾
+            ASAT_MUZZLE_FX.at(mx, my, shotAng);
+            Fx.sparkShoot.at(mx, my, shotAng);
+
+            // 超高速穿甲拦截弹头 + Foreshadow 风格电离激波环弹道
+            ASAT_SHOT_FX.at(mx, my, shotAng, new Vec2(tx, ty));
+
+            // 命中破甲 / 击落解体爆裂特效：客户端在弹头抵靶瞬间（~9 tick）同步引爆，无头测试端立即触发
+            Runnable impactBurst = () -> {
+                if (killed) {
+                    ASAT_KILL_FX.at(tx, ty, shotAng);
+                    Fx.explosion.at(tx, ty);
+                    Fx.sparkExplosion.at(tx, ty);
+                } else {
+                    ASAT_HIT_FX.at(tx, ty, shotAng);
+                    Fx.hitBulletBig.at(tx, ty);
+                }
+            };
+            if (!Vars.headless) {
+                Time.run(9f, impactBurst);
+            } else {
+                impactBurst.run();
+            }
+        }
+
         /**
-         * 覆写开火：不创建子弹（卫星 `hittable = false`），直接扣电 + 结算 scripted 伤害。
-         * 装填节奏、炮口对准、冷却都由基类照常驱动；伤害与扣电只在权威端执行。
+         * 覆写开火：卫星 `hittable = false`，常规子弹会直接穿透，因此由本方法同步驱动原版炮塔后坐、
+         * 热辐射、炮口爆燃、超高速反卫星电磁弹特效，并在权威端扣电 + 结算伤害。
          */
         @Override
         protected void shoot(BulletType type) {
             Posc t = target;
             if (!(t instanceof Unit u) || !u.isValid()) return;
+            float wx = u.x, wy = u.y;
+
             if (!SatelliteManager.isAuthority()) {
-                // 客机本地同步扣除内部蓄能缓冲的镜像（不碰电网电池），防止纯发电网下客机 UI 电量一直满格
+                // 客机本地同步扣除内部蓄能缓冲的镜像（不碰电网电池），并播放完整开火与弹道视觉
                 if (power != null && power.graph != null) {
                     float stored = power.graph.getBatteryStored();
                     float need = powerPerShot - Math.min(stored, powerPerShot);
                     if (need > 0f) charge = Math.max(0f, charge - need);
                 }
-                Fx.hitBulletBig.at(u.x, u.y); // 客机只补一次纯视觉反馈
+                triggerShotVisuals(wx, wy, false);
                 return;
             }
             if (power != null && power.graph != null) {
                 // 扣电顺序：先扣电网电池存量，差额从内部蓄能补。
-                // 旧实现是「stored > 0f 才扣」，无电池电网一分钱都不出——见 canAffordShot 的注释。
                 float need = powerPerShot;
                 float stored = power.graph.getBatteryStored();
                 float useBat = Math.min(stored, need);
@@ -436,71 +733,102 @@ public class AsatInterceptor extends Turret {
                 if (need > 0f) charge = Math.max(0f, charge - need);
             }
             boolean wasAlive = u.isValid();
-            float wx = u.x, wy = u.y;
             u.damage(damagePerShot);
-            if (wasAlive && !u.isValid()) {
-                // 击落反馈：卫星本体很小、又在高空，两颗星体积的爆炸比默认命中特效更像"打下来了"
-                Fx.explosion.at(wx, wy);
-                Fx.sparkExplosion.at(wx, wy);
-            } else {
-                Fx.hitBulletBig.at(wx, wy);
-            }
-            Fx.sparkShoot.at(this.x + Mathf.cosDeg(rotation) * 16f,
-                    this.y + Mathf.sinDeg(rotation) * 16f, rotation);
+            boolean killed = wasAlive && !u.isValid();
+            triggerShotVisuals(wx, wy, killed);
         }
 
         /**
-         * 锁定与瞄准的可视化：炮管本身会转向目标，这里补三样玩家真正需要看到的
-         * —— 瞄准线、目标上的锁定进度环、塔自身的锁定进度环。
-         * 没有这三样，玩家只能看到炮塔转着却不发射，无法判断卡在哪一道门上。
+         * 原版风格瞄准与蓄能可视化：
+         * - 从精确炮口出发的激光指示束（随锁定进度收束变亮）
+         * - 双轨炮口电磁聚能核心与微弱电弧火花
+         * - 目标卫星处的战术锁定框与进度弧
          */
         @Override
         public void draw() {
             super.draw();
             if (!enabled || !hasPower()) return;
             float prevZ = Draw.z();
-            Draw.z(Layer.block + 1f);
 
-            // 塔自身的锁定进度环（以方块中心为圆心，方块层之上）
             float prog = lockProgress();
+            float mx = muzzleX();
+            float my = muzzleY();
+            boolean poweredReady = canAffordShot();
+
+            // 1. 塔基轻量化锁定进度弧（紧贴底座外缘）
             if (prog > 0f) {
-                Draw.color(LOCK_COLOR, 0.9f);
-                Lines.stroke(2.2f);
-                Lines.arc(x, y, size * 4f + 3f, prog, -90f);
-                Draw.color(LOCK_COLOR, 0.25f);
-                Lines.stroke(1f);
-                Lines.circle(x, y, size * 4f + 3f);
+                Draw.z(Layer.blockOver);
+                Draw.color(LOCK_COLOR, 0.78f);
+                Lines.stroke(1.6f);
+                Lines.arc(x, y, size * 4f + 2.5f, prog, -90f);
+                Draw.color(LOCK_COLOR, 0.2f);
+                Lines.stroke(0.9f);
+                Lines.circle(x, y, size * 4f + 2.5f);
             }
 
             if (target instanceof Unit u && u.isValid()) {
-                // 瞄准线：虚线更像"瞄准"而不是"已经打出去"
-                Draw.color(LOCK_COLOR, 0.45f);
-                Lines.stroke(1.2f);
-                Lines.dashLine(x, y, u.x, u.y, 10);
-                // 目标上的锁定环：进度满了就变亮，提示"下一发就是它"
-                Draw.color(LOCK_COLOR, prog >= 1f ? 1f : 0.7f);
-                Lines.stroke(2f);
-                Lines.arc(u.x, u.y, 10f, prog, -90f);
-                Draw.color(LOCK_COLOR, 0.35f);
-                Lines.stroke(1f);
-                Lines.circle(u.x, u.y, 10f);
+                // 2. 精确炮口 → 目标卫星的激光瞄准指示束
+                Draw.z(Layer.bullet - 0.5f);
+                float laserAlpha = (0.16f + 0.34f * prog) * (poweredReady ? 1f : 0.45f);
+                Draw.blend(Blending.additive);
+                Draw.color(LOCK_COLOR, laserAlpha);
+                Lines.stroke(0.8f + 0.9f * prog);
+                Lines.line(mx, my, u.x, u.y);
+                if (prog >= 0.7f && poweredReady) {
+                    float hot = (prog - 0.7f) / 0.3f;
+                    Draw.color(BOLT_CORE, 0.45f * hot);
+                    Lines.stroke(0.55f);
+                    Lines.line(mx, my, u.x, u.y);
+                }
+                Draw.blend(Blending.normal);
+
+                // 3. 炮口双轨电磁蓄能核（随锁定进度膨胀发光，充满电时闪烁待发）
+                if (prog > 0.04f) {
+                    float chargeScale = prog * (poweredReady ? 1f : 0.45f);
+                    float pulse = 1f + 0.18f * Mathf.absin(Time.time, 3.2f, 1f);
+                    Draw.z(Layer.turret + 0.5f);
+                    Draw.blend(Blending.additive);
+                    Draw.color(LOCK_COLOR, 0.55f * chargeScale);
+                    Fill.circle(mx, my, (1.2f + 2.3f * chargeScale) * pulse);
+                    Draw.color(Pal.accent, 0.78f * chargeScale);
+                    Fill.circle(mx, my, (0.7f + 1.4f * chargeScale) * pulse);
+                    Draw.color(BOLT_CORE, 0.92f * chargeScale);
+                    Fill.circle(mx, my, 0.55f + 0.75f * chargeScale);
+                    // 锁定 > 65% 且满电时，双轨间跃动微弱电离蓄能弧
+                    if (prog > 0.65f && poweredReady) {
+                        float arcW = 2.6f * (1f - 0.35f * prog);
+                        float perp = rotation + 90f;
+                        float lx = mx + Angles.trnsx(perp, arcW);
+                        float ly = my + Angles.trnsy(perp, arcW);
+                        float rx = mx - Angles.trnsx(perp, arcW);
+                        float ry = my - Angles.trnsy(perp, arcW);
+                        Draw.color(Pal.accent, 0.65f * prog);
+                        Lines.stroke(0.8f);
+                        Lines.line(lx, ly, rx, ry);
+                    }
+                    Draw.blend(Blending.normal);
+                    Drawf.light(mx, my, 18f * chargeScale, LOCK_COLOR, 0.55f * chargeScale);
+                }
+
+                // 4. 目标卫星处的原版战术锁定准星 + 进度环
+                Draw.z(Layer.effect - 0.5f);
+                float reticleRad = Mathf.lerp(15f, 9.5f, prog);
+                Drawf.target(u.x, u.y, reticleRad, prog >= 1f ? 0.95f : (0.45f + 0.4f * prog),
+                        prog >= 1f && poweredReady ? Pal.accent : LOCK_COLOR);
+                Draw.color(LOCK_COLOR, prog >= 1f ? 0.95f : 0.72f);
+                Lines.stroke(1.6f);
+                Lines.arc(u.x, u.y, 10.5f, prog, -90f);
             }
 
-            // 取得新目标时的锁定标记：目标处四角括号向内收缩淡出 + 塔身一圈扩散
-            // —— 情报刚到手的那一刻应该看得见，否则"塔怎么突然开始转了"没有解释
+            // 5. 取得新目标时的锁定捕获波纹
             float ea = Time.time - acquireAt;
             if (ea >= 0f && ea < acquireTicks && target instanceof Unit tu && tu.isValid()) {
                 float fa = ea / acquireTicks;
-                float r = 22f - 10f * fa;
-                Draw.color(LOCK_COLOR, 1f - fa);
-                Lines.stroke(2.2f * (1f - fa));
-                Lines.line(tu.x - r, tu.y - r, tu.x - r * 0.55f, tu.y - r);
-                Lines.line(tu.x - r, tu.y + r, tu.x - r * 0.55f, tu.y + r);
-                Lines.line(tu.x + r, tu.y - r, tu.x + r * 0.55f, tu.y - r);
-                Lines.line(tu.x + r, tu.y + r, tu.x + r * 0.55f, tu.y + r);
-                Draw.color(LOCK_COLOR, 0.6f * (1f - fa));
-                Lines.stroke(2f * (1f - fa));
-                Lines.circle(x, y, fa * size * 14f);
+                Draw.z(Layer.effect);
+                Drawf.target(tu.x, tu.y, 22f - 10f * fa, 1f - fa, LOCK_COLOR);
+                Draw.color(LOCK_COLOR, 0.5f * (1f - fa));
+                Lines.stroke(1.8f * (1f - fa));
+                Lines.circle(x, y, fa * size * 13f);
             }
 
             Lines.stroke(1f);

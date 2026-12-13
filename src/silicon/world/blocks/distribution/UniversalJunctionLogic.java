@@ -27,11 +27,17 @@ public final class UniversalJunctionLogic {
     public static final int LANE_MAIN = 1;
     public static final int LANE_OVERFLOW = 2;
 
-    /** 主送持续满载多少次尝试后触发溢流导流（约 0.12 秒，避免单 tick 传送带间隙造成误溢流） */
-    public static final int BLOCK_THRESHOLD = 6;
+    /** 主送持续满载多少次尝试后触发溢流导流（15×1.2=18 tick ≈ 0.30 秒，高于铜传送带 14.3 tick 间隔以防误溢流） */
+    public static final int BLOCK_THRESHOLD = 15;
 
-    /** 实时来料视觉记忆时长（单位 tick，60 tick/s → 3.0 秒） */
+    /** 实时来料视觉记忆时长（单位 tick，60 tick/s → 3.0 秒，用于来料卡标牌与打开预选） */
     public static final float LIVE_ITEM_MEMORY_TICKS = 180f;
+
+    /** 传送带带面活跃流动窗口（单位 tick，0.75 秒内确实有物品经过才持续滚动带面物品） */
+    public static final float LIVE_FLOW_ACTIVE_TICKS = 45f;
+
+    /** 单出口实时拒收停滞判定时长（18 tick ≈ 0.30 秒，高于铜传送带 14.3 tick 正常间距以防闪烁） */
+    public static final float EXIT_STALL_DETECT_TICKS = 18f;
 
     /** 四个标准方向的单位向量（画布 y 向上坐标系：上=(0,1), 右=(1,0), 下=(0,-1), 左=(-1,0)） */
     public static final float[] DIR_DX = {0f, 1f, 0f, -1f};
@@ -114,16 +120,46 @@ public final class UniversalJunctionLogic {
 
     /** 将 4×4 内部传送带矩阵就地顺时针旋转 90°（连续调用 4 次严格还原） */
     public static void rotateClockwise(int[][] lanes) {
+        transformLanes(lanes, new int[]{DIR_RIGHT, DIR_DOWN, DIR_LEFT, DIR_UP});
+    }
+
+    /**
+     * 按方向映射表 {@code dirMap[oldDir] = newDir} 就地变换 4×4 内部传送带矩阵
+     * （同时支持蓝图任意旋转与水平/垂直镜像翻转）。
+     */
+    public static void transformLanes(int[][] lanes, int[] dirMap) {
+        if (lanes == null || lanes.length < 4 || dirMap == null || dirMap.length < 4) return;
         int[][] next = new int[4][4];
         for (int in = 0; in < 4; in++) {
-            int nin = rotateDirClockwise(in);
+            int nin = dirMap[in] & 3;
             for (int out = 0; out < 4; out++) {
-                next[nin][rotateDirClockwise(out)] = clampLane(lanes[in][out]);
+                next[nin][dirMap[out] & 3] = clampLane(lanes[in][out]);
             }
         }
         for (int in = 0; in < 4; in++) {
             System.arraycopy(next[in], 0, lanes[in], 0, 4);
         }
+    }
+
+    /** 将单位坐标偏移 (dx, dy) 还原为标准方位（0=上 1=右 2=下 3=左），无效时返回 -1 */
+    public static int vectorToDir(int dx, int dy) {
+        if (dx == 0 && dy > 0) return DIR_UP;
+        if (dx > 0 && dy == 0) return DIR_RIGHT;
+        if (dx == 0 && dy < 0) return DIR_DOWN;
+        if (dx < 0 && dy == 0) return DIR_LEFT;
+        return -1;
+    }
+
+    /** 深拷贝 4×4 通道矩阵 */
+    public static int[][] copyLanes(int[][] lanes) {
+        int[][] copy = new int[4][4];
+        if (lanes == null) return copy;
+        for (int in = 0; in < 4; in++) {
+            for (int out = 0; out < 4; out++) {
+                copy[in][out] = clampLane(lanes[in][out]);
+            }
+        }
+        return copy;
     }
 
     /** 复制 16 格一维快照 */
@@ -220,8 +256,22 @@ public final class UniversalJunctionLogic {
                                  boolean[] destExists, boolean[] destAccepts,
                                  int[] rrMain, int[] rrOverflow,
                                  int[] blockCount, boolean[] mainBlocked) {
+        return pickOutput(lanes, input, destExists, destAccepts, rrMain, rrOverflow, blockCount, mainBlocked, null, null);
+    }
+
+    /**
+     * 扩展版三态路由调度器：额外维护逐通道堵塞状态 {@code laneBlocked[input][out]}，
+     * 即使存在多条主送（其中一条堵死、另一条畅通）或溢流出口本身满载，也能精确识别出具体哪条出口已堵塞。
+     */
+    public static int pickOutput(int[][] lanes, int input,
+                                 boolean[] destExists, boolean[] destAccepts,
+                                 int[] rrMain, int[] rrOverflow,
+                                 int[] blockCount, boolean[] mainBlocked,
+                                 int[][] laneBlockCount, boolean[][] laneBlocked) {
         if (input < 0 || input >= 4) return -1;
         int[] row = lanes[input];
+        int[] lbc = laneBlockCount != null ? laneBlockCount[input] : null;
+        boolean[] lb = laneBlocked != null ? laneBlocked[input] : null;
 
         boolean hasMainCfg = false;
         boolean anyMainDest = false;
@@ -231,13 +281,24 @@ public final class UniversalJunctionLogic {
             int d = (rrMain[input] + n) & 3;
             if (clampLane(row[d]) != LANE_MAIN) continue;
             hasMainCfg = true;
-            if (!destExists[d]) continue;
+            if (!destExists[d]) {
+                if (lbc != null) lbc[d] = 0;
+                if (lb != null) lb[d] = true;
+                continue;
+            }
             anyMainDest = true;
             if (destAccepts[d]) {
                 blockCount[input] = 0;
                 mainBlocked[input] = false;
+                if (lbc != null) lbc[d] = 0;
+                if (lb != null) lb[d] = false;
                 rrMain[input] = (d + 1) & 3;
                 return d;
+            } else {
+                if (lbc != null && lb != null) {
+                    if (lbc[d] < BLOCK_THRESHOLD) lbc[d]++;
+                    if (lbc[d] >= BLOCK_THRESHOLD) lb[d] = true;
+                }
             }
         }
 
@@ -278,7 +339,20 @@ public final class UniversalJunctionLogic {
         for (int n = 0; n < 4; n++) {
             int d = (rrOverflow[input] + n) & 3;
             if (clampLane(row[d]) != LANE_OVERFLOW) continue;
-            if (!destExists[d] || !destAccepts[d]) continue;
+            if (!destExists[d]) {
+                if (lbc != null) lbc[d] = 0;
+                if (lb != null) lb[d] = true;
+                continue;
+            }
+            if (!destAccepts[d]) {
+                if (lbc != null && lb != null) {
+                    if (lbc[d] < BLOCK_THRESHOLD) lbc[d]++;
+                    if (lbc[d] >= BLOCK_THRESHOLD) lb[d] = true;
+                }
+                continue;
+            }
+            if (lbc != null) lbc[d] = 0;
+            if (lb != null) lb[d] = false;
             rrOverflow[input] = (d + 1) & 3;
             return d;
         }
@@ -475,6 +549,23 @@ public final class UniversalJunctionLogic {
                 return (T) lastLaneItem[inDir][outDir];
             }
             return fallbackToInput ? recentInputItem(inDir, now) : null;
+        }
+
+        /** 查询某条内部传送带当前是否正处于活跃运输窗口内（0.75 秒内有真实搬运），用于驱动带面物品流动 */
+        @SuppressWarnings("unchecked")
+        public T recentActiveLaneItem(int inDir, int outDir, float now) {
+            if (inDir < 0 || inDir >= 4 || outDir < 0 || outDir >= 4) return null;
+            if (lastLaneItem[inDir][outDir] == null) return null;
+            float elapsed = now - lastLaneTime[inDir][outDir];
+            if (elapsed < 0f || elapsed > LIVE_FLOW_ACTIVE_TICKS) return null;
+            return (T) lastLaneItem[inDir][outDir];
+        }
+
+        /** 返回某条通道距离上次真实送出物品已过去多少 tick（从未送出则返回极大值） */
+        public float laneIdleTicks(int inDir, int outDir, float now) {
+            if (inDir < 0 || inDir >= 4 || outDir < 0 || outDir >= 4) return Float.MAX_VALUE;
+            if (lastLaneItem[inDir][outDir] == null) return Float.MAX_VALUE;
+            return Math.max(0f, now - lastLaneTime[inDir][outDir]);
         }
 
         /** 智能挑选最值得打开工作台时自动预选的来料方向：优先最近刚有货流过的方向，否则返回 -1 */
