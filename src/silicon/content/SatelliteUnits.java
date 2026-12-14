@@ -138,6 +138,8 @@ public class SatelliteUnits {
         // 那两件事都会让 can=false，武器更新被整个跳过（表现为弹药永不恢复、也不再开火）。
         // 需要停火请走控制台的「自动」开关（它只影响 LoicWeapon.shoot，不碰引擎这层）。
         ionLeo = orbitSatellite("satellite-loic", SatelliteConsole.ORBIT_LEO);
+        // 允许玩家接管 LOIC 后把准星直接压在卫星脚下开炮（原版 aimDst 默认 hitSize/2 会把近距准星往外推）
+        ionLeo.aimDst = 0f;
         ionLeo.weapons.add(ionWeapon());
 
         // 靶标卫星：放在 LEO（LOIC 的作战轨道），血量为 1000（普通卫星 400 的 2.5 倍）。
@@ -181,7 +183,7 @@ public class SatelliteUnits {
     private static final Color ORBIT_COL_GEO = Color.valueOf("f2c968");
     private static final Color ORBIT_COL_SSO = Color.valueOf("c88cff");
     private static final Color ION_COL_CORE = Color.valueOf("ffe5b8");
-    private static final Color ION_COL_MID = Color.valueOf("ff8a4c");
+    public static final Color ION_COL_MID = Color.valueOf("ff8a4c");
     private static final Color ION_COL_OUT = Color.valueOf("ff4238");
     private static final Color TARGET_COL = Color.valueOf("ff524d");
 
@@ -272,16 +274,24 @@ public class SatelliteUnits {
                 damage = ION_DAMAGE;
                 splashDamage = ION_DAMAGE;
                 splashDamageRadius = ION_RADIUS_TILES * 8f;
-                collidesGround = true;   // 打地面目标（建筑）
+                // 轨道离子弹从高空垂直投射：飞越中途墙体与单位，精准在瞄准点引爆并造成 10 格范围溅射；
+                // 保持 collidesGround/collidesAir = true 以供地面与低轨卫星索敌及范围溅射伤害使用。
+                collides = false;
+                collidesTiles = false;
+                collidesGround = true;   // 打地面目标（建筑与地面单位溅射）
                 collidesAir = true;      // 也要能打低轨卫星（引擎的单位索敌靠 isFlying 放行）
-                collidesTiles = true;
+                despawnHit = true;       // 抵达落点（生命周期结束）时触发命中与 10 格溅射
+                scaleLife = true;        // 按「炮口→瞄准点」距离缩放飞行时间，实现指哪打哪
                 speed = 12f;             // 从轨道砸下：够快，但保留可见的坠落过程
-                lifetime = 90f;
+                // lifetime 严格等于 range / speed（640 / 12），配合 scaleLife 使落点与准星严丝合缝，
+                // 超出 80 格射程时自动截断在最大射程边缘引爆（与原版炮兵单位手感一致）。
+                lifetime = (ION_RANGE_TILES * 8f) / speed;
                 // ★ 索敌射程必须用 rangeOverride，**不能**直接赋给 range：
                 //   BulletType.init()（引擎 BulletType.java:854）与 afterPatch()（:402）都会
                 //   无条件执行 `range = calculateRange()`，把直接赋给 range 的值覆盖掉；
                 //   而 calculateRange() 的第一行就是 `if(rangeOverride > 0) return rangeOverride`。
                 rangeOverride = ION_RANGE_TILES * 8f;
+                range = ION_RANGE_TILES * 8f;
                 shootEffect = ionShootFx;
                 smokeEffect = mindustry.content.Fx.shootBigSmoke2;
                 trailEffect = ionTrailFx;
@@ -322,15 +332,14 @@ public class SatelliteUnits {
             shootCone = 360f;  // 不限制射界：目标可能在任意方向
             x = 0f;
             y = 0f;
-            // ★ 这两行是"能不能索敌"的总开关，缺一不可（引擎源码 Weapon.java:59/65/318）：
-            //     controllable 默认 true → `!controllable` 为 false
-            //     autoTarget   默认 false
-            //   而索敌分支是 `if(!controllable && autoTarget){ mount.target = findTarget(...) }`，
-            //   两个条件都不满足时 findTarget() 永不调用，mount.target 恒为 null，永远不开火。
-            //   卫星用的是自定义 OrbitSatelliteController（不是 AIController），
-            //   因此 AIController.updateWeapons() 那条备选路径也不会跑——必须让武器自己索敌。
-            controllable = false;
-            autoTarget = true;
+            // 开火音效改由 LoicWeapon.shoot 统一播放定制的 loic-beam.ogg（兼顾对地与对星两条开火路径）
+            shootSound = mindustry.gen.Sounds.none;
+            // ★ 玩家接管手操 + 未接管自动索敌双模式：
+            //   controllable = true 使原版 Unit.aim() / Unit.controlWeapons() 与多人 clientSnapshot
+            //   在玩家接管 LOIC 时直接驱动准星与开火（手感与原版单位控制完全一致）；
+            //   未接管时（!unit.isPlayer()）由 LoicWeapon.update() 内部接管常规索敌与控制台点名打击。
+            controllable = true;
+            autoTarget = false;
         }};
     }
 
@@ -547,7 +556,8 @@ public class SatelliteUnits {
                     LoicWeapon.State st = LoicWeapon.peekState(unit.id);
                     float ammo = st != null ? st.ammo : ION_MAGAZINE;
                     boolean autoFire = st == null || st.autoFire;
-                    float readyGlow = autoFire && ammo >= 1f ? 0.55f + 0.35f * pulse : 0.2f;
+                    boolean canFireNow = unit.isPlayer() || autoFire;
+                    float readyGlow = canFireNow && ammo >= 1f ? 0.55f + 0.35f * pulse : 0.2f;
                     Draw.color(ION_COL_MID, alpha * readyGlow);
                     Fill.circle(unit.x, unit.y, 2.8f + 0.9f * pulse);
 
@@ -565,7 +575,7 @@ public class SatelliteUnits {
                         Lines.arc(unit.x, unit.y, arcR, usableFrac, startDeg);
                         // 实弹/充能段
                         if (fill > 0.01f) {
-                            Color c = !autoFire ? Color.gray : (fill >= 0.999f ? ION_COL_CORE : ION_COL_MID);
+                            Color c = !canFireNow ? Color.gray : (fill >= 0.999f ? ION_COL_CORE : ION_COL_MID);
                             Draw.color(c, alpha * (fill >= 0.999f ? 0.92f : 0.72f));
                             Lines.stroke(fill >= 0.999f ? 1.9f : 1.5f);
                             Lines.arc(unit.x, unit.y, arcR, usableFrac * fill, startDeg);

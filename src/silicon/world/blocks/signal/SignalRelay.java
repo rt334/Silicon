@@ -66,6 +66,12 @@ public class SignalRelay extends Block {
         });
     }
 
+    @Override
+    public void placeEnded(mindustry.world.Tile tile, mindustry.gen.Unit builder, int rotation, Object config) {
+        super.placeEnded(tile, builder, rotation, config);
+        silicon.util.SignalAutoBind.autoBindOnPlace(tile.build, config);
+    }
+
     /**
      * 每队中继器缓存（建筑放置/拆除/加载时标记失效重建，避免每帧遍历 Groups.build）。
      */

@@ -441,14 +441,53 @@ public class SatellitePhase2Test {
         return baos.toByteArray();
     }
 
+    /** 模拟 SatelliteConsoleBuild.write v5（含 LOIC 手动点名标定） */
+    static byte[] writeConsoleV5(String selectedSignal, int selectedOrbit, List<Record> list,
+                                 int[] modes, float[] mxs, float[] mys, int[] mUnitIds,
+                                 int forceWriteCount, int sentinel) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(baos);
+        out.writeUTF(selectedSignal == null ? "" : selectedSignal);
+        out.writeInt(selectedOrbit);
+        int n = forceWriteCount >= 0 ? forceWriteCount : Math.min(list.size(), ROSTER_MAX);
+        out.writeInt(n);
+        for (int i = 0; i < n; i++) {
+            Record r = list.get(i);
+            out.writeInt(r.unitId);
+            out.writeInt(r.channel);
+            out.writeInt(r.orbit);
+            out.writeUTF(r.code == null ? "" : r.code);
+            out.writeInt(r.type);
+            out.writeInt(Float.floatToIntBits(r.phase));
+            out.writeInt(Float.floatToIntBits(r.loicAmmo));
+            out.writeByte(r.loicAutoFire ? 1 : 0);
+            out.writeByte(r.loicAttackSats ? 1 : 0);
+            int mode = modes != null && i < modes.length ? modes[i] : 0;
+            out.writeByte((byte) mode);
+            if (mode == 1) {
+                out.writeInt(Float.floatToIntBits(mxs[i]));
+                out.writeInt(Float.floatToIntBits(mys[i]));
+            } else if (mode == 2) {
+                out.writeInt(mUnitIds[i]);
+            }
+        }
+        out.writeInt(sentinel);
+        out.flush();
+        return baos.toByteArray();
+    }
+
     static class ConsoleReadResult {
         String selectedSignal;
         int selectedOrbit;
         final List<Record> restored = new ArrayList<>();
+        final List<Integer> manualModes = new ArrayList<>();
+        final List<Float> manualXs = new ArrayList<>();
+        final List<Float> manualYs = new ArrayList<>();
+        final List<Integer> manualUnitIds = new ArrayList<>();
         int trailingSentinel;
     }
 
-    /** 与 SatelliteConsoleBuild.read 完全一致的逻辑（支持 revision 2/3/4） */
+    /** 与 SatelliteConsoleBuild.read 完全一致的逻辑（支持 revision 2/3/4/5） */
     static ConsoleReadResult readConsole(byte[] bytes, byte revision) throws IOException {
         DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes));
         ConsoleReadResult res = new ConsoleReadResult();
@@ -474,9 +513,27 @@ public class SatellitePhase2Test {
                     loicAuto = in.readByte() != 0;
                     loicAtk = in.readByte() != 0;
                 }
+                int mMode = 0;
+                float mx = Float.NaN, my = Float.NaN;
+                int mUid = -1;
+                if (revision >= 5) {
+                    mMode = in.readByte();
+                    if (mMode == 1) {
+                        mx = Float.intBitsToFloat(in.readInt());
+                        my = Float.intBitsToFloat(in.readInt());
+                    } else if (mMode == 2) {
+                        mUid = in.readInt();
+                    } else {
+                        mMode = 0;
+                    }
+                }
                 if (restoredCount >= ROSTER_MAX) continue;
                 restoredCount++;
                 res.restored.add(clampRecord(unitId, channel, orbit, code, phase, type, loicAmmo, loicAuto, loicAtk));
+                res.manualModes.add(mMode);
+                res.manualXs.add(mx);
+                res.manualYs.add(my);
+                res.manualUnitIds.add(mUid);
             }
         }
         res.trailingSentinel = in.readInt();
@@ -578,6 +635,49 @@ public class SatellitePhase2Test {
                         && near(v3Res.restored.get(0).loicAmmo, 5f)
                         && v3Res.restored.get(0).loicAutoFire && v3Res.restored.get(0).loicAttackSats,
                 "sentinel=0x" + Integer.toHexString(v3Res.trailingSentinel));
+
+        // 4e) v5 往返：地面点名 + 敌星点名 + 无标定，以及 v5 ROSTER_MAX 超限流全量消费对齐
+        Record gRec = new Record();
+        gRec.unitId = 601; gRec.channel = 1; gRec.orbit = ORBIT_LEO; gRec.code = "AAAA"; gRec.type = TYPE_ION;
+        gRec.phase = 0.2f; gRec.loicAmmo = 3.2f; gRec.loicAutoFire = true; gRec.loicAttackSats = true;
+
+        Record uRec = new Record();
+        uRec.unitId = 602; uRec.channel = 2; uRec.orbit = ORBIT_LEO; uRec.code = "BBBB"; uRec.type = TYPE_ION;
+        uRec.phase = 0.6f; uRec.loicAmmo = 1.5f; uRec.loicAutoFire = false; uRec.loicAttackSats = true;
+
+        Record sRec = new Record();
+        sRec.unitId = 603; sRec.channel = 3; sRec.orbit = ORBIT_GEO; sRec.code = "CCCC"; sRec.type = TYPE_SIGNAL;
+        sRec.phase = 0.9f;
+
+        byte[] v5Bytes = writeConsoleV5("AAAA", ORBIT_LEO, List.of(gRec, uRec, sRec),
+                new int[]{1, 2, 0},
+                new float[]{1234.5f, Float.NaN, Float.NaN},
+                new float[]{567.25f, Float.NaN, Float.NaN},
+                new int[]{-1, 8888, -1},
+                -1, SENTINEL);
+        ConsoleReadResult v5Res = readConsole(v5Bytes, (byte) 5);
+        check("v5 往返（地面点名/敌星点名/普通星）哨兵与手动标定字段完全恢复",
+                v5Res.trailingSentinel == SENTINEL
+                        && v5Res.restored.size() == 3
+                        && v5Res.manualModes.get(0) == 1 && near(v5Res.manualXs.get(0), 1234.5f) && near(v5Res.manualYs.get(0), 567.25f)
+                        && v5Res.manualModes.get(1) == 2 && v5Res.manualUnitIds.get(1) == 8888
+                        && v5Res.manualModes.get(2) == 0,
+                "modes=" + v5Res.manualModes + " sentinel=0x" + Integer.toHexString(v5Res.trailingSentinel));
+
+        int[] bigModes = new int[80];
+        float[] bigXs = new float[80], bigYs = new float[80];
+        int[] bigUids = new int[80];
+        for (int i = 0; i < 80; i++) {
+            bigModes[i] = i % 3;
+            bigXs[i] = 100f + i;
+            bigYs[i] = 200f + i;
+            bigUids[i] = 5000 + i;
+        }
+        byte[] v5Over = writeConsoleV5("A000", ORBIT_LEO, big, bigModes, bigXs, bigYs, bigUids, 80, SENTINEL);
+        ConsoleReadResult v5OverRes = readConsole(v5Over, (byte) 5);
+        check("v5 ROSTER_MAX 超限流（80 条含变长手动标定）全量消费且哨兵零错位",
+                v5OverRes.trailingSentinel == SENTINEL && v5OverRes.restored.size() == ROSTER_MAX,
+                "size=" + v5OverRes.restored.size() + " sentinel=0x" + Integer.toHexString(v5OverRes.trailingSentinel));
     }
 
     public static void main(String[] args) throws Exception {

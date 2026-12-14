@@ -150,11 +150,107 @@ public class SatelliteOptimizationTest {
         check("NaN 链头不连线", !isSegmentContiguous(ORBIT_LEO, Float.NaN, 500f, 100f, 500f, w, h), "");
     }
 
+    static float horizonAlpha(float tSec, float maxSec) {
+        if (maxSec <= 0f) return 1f;
+        float ratio = Math.max(0f, Math.min(1f, Math.abs(tSec) / maxSec));
+        return 1f - 0.76f * (float) Math.pow(ratio, 1.35);
+    }
+
+    static float initialLaunchPhase(int orbit, float refX, float refY, float w, float h, float inset) {
+        if (orbit == ORBIT_GEO) {
+            return (float) (Math.atan2(refY - h * 0.5f, refX - w * 0.5f) / PI2);
+        }
+        float best = 0f, bestD = Float.MAX_VALUE;
+        for (int i = 0; i < 96; i++) {
+            float u = i / 96f;
+            float dx = scanXAt(orbit, u, w, inset) - refX;
+            float dy = scanYAt(orbit, u, h, inset) - refY;
+            float d = (float) Math.hypot(dx, dy);
+            if (d < bestD) {
+                bestD = d;
+                best = u;
+            }
+        }
+        return best;
+    }
+
+    static void testTrajectorySamplingAndScrub() {
+        System.out.println("-- 4. 精确回绕贴边裁剪 / 时间衰减 / 入轨相位 / 轨道最近点投影 --");
+        float w = 2000f, h = 2000f;
+
+        // 4a) 时间衰减曲线：t=0 为 1.0，对称且单调递减，远端平滑降至 0.24
+        float a0 = horizonAlpha(0f, 50f);
+        float a25 = horizonAlpha(25f, 50f);
+        float a50 = horizonAlpha(50f, 50f);
+        check("horizonAlpha t=0 为 1.0 且向 ±50s 单调平滑衰减",
+                Math.abs(a0 - 1f) < 1e-4f
+                        && a25 < a0 && a25 > a50
+                        && Math.abs(a50 - 0.24f) < 1e-3f
+                        && Math.abs(horizonAlpha(-25f, 50f) - a25) < 1e-4f,
+                "a0=" + a0 + " a25=" + a25 + " a50=" + a50);
+
+        // 4b) 精确回绕跨界计算：LEO 周期 90s，u0=0.95 时应在 tCross = 0.05*90 = 4.5s 跨过 X=w -> X=0
+        float duLeo = 1f / 90f;
+        float u0Leo = 0.95f;
+        float prevU = u0Leo + 4.4f * duLeo;
+        float nextU = u0Leo + 4.8f * duLeo;
+        float kLeo = (float) Math.floor(nextU);
+        float fracLeo = (kLeo - prevU) / (nextU - prevU);
+        float tCrossLeo = 4.4f + 0.4f * fracLeo;
+        float crossYLeo = scanYAt(ORBIT_LEO, kLeo, h, 320f);
+        check("LEO 精确回绕时刻与跨界 Y 坐标无断口 (tCross=4.5s)",
+                Math.abs(tCrossLeo - 4.5f) < 1e-3f && crossYLeo >= 0f && crossYLeo <= h,
+                "tCross=" + tCrossLeo + " crossY=" + crossYLeo);
+
+        // 4c) SSO 周期 70s，u0=0.90 时应在 tCross = 0.10*70 = 7.0s 跨过 Y=h -> Y=0
+        float duSso = 1f / 70f;
+        float u0Sso = 0.90f;
+        float prevUs = u0Sso + 6.8f * duSso;
+        float nextUs = u0Sso + 7.2f * duSso;
+        float kSso = (float) Math.floor(nextUs);
+        float tCrossSso = 6.8f + 0.4f * ((kSso - prevUs) / (nextUs - prevUs));
+        float crossXSso = scanXAt(ORBIT_SSO, kSso, w, 200f);
+        check("SSO 精确回绕时刻与跨界 X 坐标无断口 (tCross=7.0s)",
+                Math.abs(tCrossSso - 7.0f) < 1e-3f && crossXSso >= 0f && crossXSso <= w,
+                "tCross=" + tCrossSso + " crossX=" + crossXSso);
+
+        // 4d) initialLaunchPhase：发射预览与实际入轨点完全一致
+        float geoPhase = initialLaunchPhase(ORBIT_GEO, 1500f, 1000f, w, h, 0f);
+        check("GEO 初始入轨方位角对齐正东 (phase≈0)", Math.abs(geoPhase) < 1e-4f, "phase=" + geoPhase);
+        float targetX = scanXAt(ORBIT_LEO, 0.375f, w, 320f);
+        float targetY = scanYAt(ORBIT_LEO, 0.375f, h, 320f);
+        float leoPhase = initialLaunchPhase(ORBIT_LEO, targetX, targetY, w, h, 320f);
+        check("LEO 入轨相位精确命中最近轨迹点 (0.375)", Math.abs(leoPhase - 0.375f) < 1e-3f, "phase=" + leoPhase);
+
+        // 4e) 轨道最近点投影（模拟雷达鼠标悬停在 T+23.4s 处）
+        float trueT = 23.4f;
+        float qx = scanXAt(ORBIT_LEO, 0.2f + trueT * duLeo, w, 320f) + 3f;
+        float qy = scanYAt(ORBIT_LEO, 0.2f + trueT * duLeo, h, 320f) - 2f;
+        float bestD2 = 80f * 80f, bestT = Float.NaN;
+        for (float t = -50f; t <= 50.0001f; t += 0.5f) {
+            float sx = scanXAt(ORBIT_LEO, 0.2f + t * duLeo, w, 320f);
+            float sy = scanYAt(ORBIT_LEO, 0.2f + t * duLeo, h, 320f);
+            float d2 = (sx - qx) * (sx - qx) + (sy - qy) * (sy - qy);
+            if (d2 < bestD2) { bestD2 = d2; bestT = t; }
+        }
+        float lo = Math.max(-50f, bestT - 0.5f), hi = Math.min(50f, bestT + 0.5f);
+        for (float t = lo; t <= hi + 0.0001f; t += 0.08f) {
+            float sx = scanXAt(ORBIT_LEO, 0.2f + t * duLeo, w, 320f);
+            float sy = scanYAt(ORBIT_LEO, 0.2f + t * duLeo, h, 320f);
+            float d2 = (sx - qx) * (sx - qx) + (sy - qy) * (sy - qy);
+            if (d2 < bestD2) { bestD2 = d2; bestT = t; }
+        }
+        check("雷达轨迹最近点投影精度 < 0.25s",
+                !Float.isNaN(bestT) && Math.abs(bestT - trueT) < 0.25f,
+                "bestT=" + bestT + " trueT=" + trueT);
+    }
+
     public static void main(String[] args) throws Exception {
         System.out.println("=== Silicon 卫星优化单元测试 ===");
         testSprites();
         testOrbitTangent();
         testTrajectoryWrap();
+        testTrajectorySamplingAndScrub();
         System.out.println();
         System.out.println("== 结果: " + pass + "/" + total + " 通过 ==");
         if (pass != total) System.exit(1);

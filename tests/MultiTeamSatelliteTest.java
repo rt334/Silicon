@@ -114,6 +114,10 @@ public class MultiTeamSatelliteTest {
             SatelliteUnits.signalGeo.init();
             SatelliteUnits.testSso.init();
             SatelliteUnits.ionLeo.init();
+            SatelliteUnits.ionLeo.weapons.each(w -> {
+                w.init();
+                if (w.bullet != null) w.bullet.init();
+            });
             SatelliteUnits.targetSatellite.init();
         }
 
@@ -439,6 +443,7 @@ public class MultiTeamSatelliteTest {
         satC_meo.set(54 * 8f + 4f, 50 * 8f + 4f);
         AsatInterceptor.AsatInterceptorBuild asatA = placePowered(blkAsat, Team.sharded, 54, 50);
         asatA.selectedSignal = "AAAA";
+        asatA.targetPriority = AsatInterceptor.PRIORITY_NEAREST; // 场景 4 验证最近敌星锁定与换队剔除；默认优先 LOIC 在场景 10 专项验证
         asatA.charge = blkAsat.powerPerShot * 2f;
         AsatInterceptor.AsatInterceptorBuild asatB = placePowered(blkAsat, Team.crux, 54, 52);
         asatB.selectedSignal = "AAAA";
@@ -579,6 +584,426 @@ public class MultiTeamSatelliteTest {
                 sandboxPick == ownTarget,
                 "sandboxPick=" + sandboxPick);
         Vars.state.rules.infiniteResources = false;
+
+        // ---------------------------------------------------------------------
+        // 场景 8：LOIC 手动点名打击、定位器观测航向矢量外推与世界快捷钉选
+        // ---------------------------------------------------------------------
+        System.out.println("\n[8] LOIC 手动点名打击、定位器观测速度外推与快捷钉选");
+        // 新建一台 sharded 控制台（场景 5 中旧 conA 已换队至 crux）用于验证手动点名接口
+        SatelliteConsole.SatelliteConsoleBuild conA2 = placePowered(blkConsole, Team.sharded, 12, 12);
+        satA_loic.set(80 * 8f, 95 * 8f);
+        Building nearEnemyB = placePowered(Blocks.copperWall, Team.crux, 82, 95);      // 距 LOIC 仅 2 格
+        Building zonedEnemyB = placePowered(Blocks.copperWall, Team.crux, 105, 95);    // 距 LOIC 25 格，在标定区内
+        LoicWeapon.state(satA_loic.id).autoFire = true;
+        LoicWeapon.state(satA_loic.id).attackSats = true;
+
+        boolean groundSet = conA2.setLoicManualGround(satA_loic.id, zonedEnemyB.x, zonedEnemyB.y);
+        Teamc manualGroundPick = (Teamc) invokeProtected(loicW, "findTarget",
+                new Class<?>[]{Unit.class, float.class, float.class, float.class, boolean.class, boolean.class},
+                satA_loic, satA_loic.x, satA_loic.y, loicRange, true, true);
+        boolean rejNear = (Boolean) invokeProtected(loicW, "checkTarget",
+                new Class<?>[]{Unit.class, Teamc.class, float.class, float.class, float.class},
+                satA_loic, nearEnemyB, satA_loic.x, satA_loic.y, loicRange);
+        boolean accZoned = (Boolean) invokeProtected(loicW, "checkTarget",
+                new Class<?>[]{Unit.class, Teamc.class, float.class, float.class, float.class},
+                satA_loic, zonedEnemyB, satA_loic.x, satA_loic.y, loicRange);
+        check("LOIC 手动地面标定：跳过更近敌建筑，精准锁定 14 格标定区内敌建筑",
+                groundSet && manualGroundPick == zonedEnemyB && rejNear && !accZoned,
+                "groundSet=" + groundSet + " pick=" + manualGroundPick + " rejNear=" + rejNear + " accZoned=" + accZoned);
+
+        // 移出标定区射程但身旁仍有敌建筑：必须停火留弹（返回 null）
+        satA_loic.set(10 * 8f, 10 * 8f);
+        Building decoyNear = placePowered(Blocks.copperWall, Team.crux, 14, 10);
+        Teamc holdWhileFar = (Teamc) invokeProtected(loicW, "findTarget",
+                new Class<?>[]{Unit.class, float.class, float.class, float.class, boolean.class, boolean.class},
+                satA_loic, satA_loic.x, satA_loic.y, loicRange, true, true);
+        check("LOIC 手动地面标定：未飞抵标定区时保持停火留弹，不乱打路边敌建筑",
+                holdWhileFar == null && LoicWeapon.state(satA_loic.id).hasManualGround(),
+                "holdWhileFar=" + holdWhileFar);
+
+        // 飞回标定区上空并摧毁区内目标：应自动结单清除标定并恢复自由索敌
+        satA_loic.set(80 * 8f, 95 * 8f);
+        zonedEnemyB.kill();
+        Teamc afterClearPick = (Teamc) invokeProtected(loicW, "findTarget",
+                new Class<?>[]{Unit.class, float.class, float.class, float.class, boolean.class, boolean.class},
+                satA_loic, satA_loic.x, satA_loic.y, loicRange, true, true);
+        check("LOIC 手动地面标定：覆盖区域清空后自动结单并恢复自由索敌",
+                !LoicWeapon.state(satA_loic.id).hasManualOrder() && afterClearPick == nearEnemyB,
+                "hasManual=" + LoicWeapon.state(satA_loic.id).hasManualOrder() + " pick=" + afterClearPick);
+
+        // 跨队权限隔离：crux 控制台（conB）绝不能篡改或清除 sharded LOIC 的标定
+        conA2.setLoicManualGround(satA_loic.id, 100 * 8f, 95 * 8f);
+        boolean crossTeamSet = conB.setLoicManualGround(satA_loic.id, 20 * 8f, 20 * 8f);
+        conB.clearLoicManualTarget(satA_loic.id);
+        check("跨队隔离：敌方控制台无法改写或清除己方 LOIC 手动标定",
+                !crossTeamSet && LoicWeapon.state(satA_loic.id).hasManualGround()
+                        && Math.abs(LoicWeapon.state(satA_loic.id).manualTargetX - 100 * 8f) < 1f,
+                "crossTeamSet=" + crossTeamSet + " tx=" + LoicWeapon.state(satA_loic.id).manualTargetX);
+        conA2.clearLoicManualTarget(satA_loic.id);
+
+        // 手动点名敌方低轨卫星（拒绝 MEO，自动开启对星，越界停火，击毁后自动结单）
+        Unit enemyLeoClose = SatelliteUnits.signalLeo.create(Team.crux);
+        enemyLeoClose.set(81 * 8f, 95 * 8f);
+        enemyLeoClose.add();
+        Unit enemyLeoMarked = SatelliteUnits.signalLeo.create(Team.crux);
+        enemyLeoMarked.set(95 * 8f, 95 * 8f);
+        enemyLeoMarked.add();
+        Unit enemyMeoTest = SatelliteUnits.signalMeo.create(Team.crux);
+        enemyMeoTest.set(85 * 8f, 95 * 8f);
+        enemyMeoTest.add();
+
+        LoicWeapon.state(satA_loic.id).attackSats = false;
+        boolean rejectMeo = conA2.setLoicManualUnit(satA_loic.id, enemyMeoTest.id);
+        boolean acceptLeo = conA2.setLoicManualUnit(satA_loic.id, enemyLeoMarked.id);
+        Teamc manualSatPick = (Teamc) invokeProtected(loicW, "findTarget",
+                new Class<?>[]{Unit.class, float.class, float.class, float.class, boolean.class, boolean.class},
+                satA_loic, satA_loic.x, satA_loic.y, loicRange, true, true);
+        check("LOIC 手动点名敌星：拒绝 MEO，锁定指定低轨敌星并自动启用对星开关",
+                !rejectMeo && acceptLeo && LoicWeapon.state(satA_loic.id).attackSats && manualSatPick == enemyLeoMarked,
+                "rejectMeo=" + rejectMeo + " acceptLeo=" + acceptLeo + " pick=" + manualSatPick);
+
+        // 点名敌星飞出射程：保持停火不打更近的 enemyLeoClose
+        enemyLeoMarked.set(5 * 8f, 5 * 8f);
+        Teamc holdOutOfRange = (Teamc) invokeProtected(loicW, "findTarget",
+                new Class<?>[]{Unit.class, float.class, float.class, float.class, boolean.class, boolean.class},
+                satA_loic, satA_loic.x, satA_loic.y, loicRange, true, true);
+        check("LOIC 手动点名敌星：目标暂在射程外时保持停火留弹",
+                holdOutOfRange == null && LoicWeapon.state(satA_loic.id).hasManualUnit(),
+                "holdOutOfRange=" + holdOutOfRange);
+
+        // 点名敌星被摧毁后自动结单并恢复打近敌
+        enemyLeoMarked.kill();
+        Teamc resumeAfterSatKill = (Teamc) invokeProtected(loicW, "findTarget",
+                new Class<?>[]{Unit.class, float.class, float.class, float.class, boolean.class, boolean.class},
+                satA_loic, satA_loic.x, satA_loic.y, loicRange, true, true);
+        check("LOIC 手动点名敌星：目标被摧毁后自动结单并恢复自动索敌",
+                !LoicWeapon.state(satA_loic.id).hasManualOrder() && resumeAfterSatKill != null,
+                "hasManual=" + LoicWeapon.state(satA_loic.id).hasManualOrder() + " pick=" + resumeAfterSatKill);
+
+        // 定位器观测速度外推：严格依赖本队定位器观测，不透视迷雾，支持回绕重置与过期剔除
+        SatelliteIntel.clear();
+        arc.math.geom.Vec2 obsVel = new arc.math.geom.Vec2();
+        Seq<Unit> obsBatch = Seq.with(enemyLeoClose);
+        // 设定匀速运动 (+4 px / 6 ticks = +40 px/s, -2 px / 6 ticks = -20 px/s)
+        enemyLeoClose.set(400f, 300f);
+        SatelliteIntel.publish(Team.sharded, "AAAA", 101L, obsBatch, 100f);
+        enemyLeoClose.set(402f, 299f);
+        SatelliteIntel.publish(Team.sharded, "AAAA", 101L, obsBatch, 103f); // dt=3 < MIN_SAMPLE_DT，不提前出速度
+        boolean tooEarly = SatelliteIntel.getObservedVelocity(Team.sharded, enemyLeoClose, 103f, obsVel);
+        enemyLeoClose.set(404f, 298f);
+        SatelliteIntel.publish(Team.sharded, "AAAA", 101L, obsBatch, 106f); // dt=6 >= 4，输出准确速度
+        boolean hasVel = SatelliteIntel.getObservedVelocity(Team.sharded, enemyLeoClose, 106f, obsVel);
+        boolean velAccurate = hasVel && Math.abs(obsVel.x - 40f) < 0.1f && Math.abs(obsVel.y - (-20f)) < 0.1f;
+        boolean fogBlocked = !SatelliteIntel.getObservedVelocity(Team.malis, enemyLeoClose, 106f, obsVel);
+        check("定位器观测速度：准确估计速度 (+40,-20 px/s) 且严格隔离未探测队伍迷雾",
+                !tooEarly && velAccurate && fogBlocked,
+                "tooEarly=" + tooEarly + " vel=(" + obsVel.x + "," + obsVel.y + ") fogBlocked=" + fogBlocked);
+
+        // 回绕跳变 (>160px) 必须重置轨迹防止虚假跨图箭头
+        enemyLeoClose.set(10f, 298f);
+        SatelliteIntel.publish(Team.sharded, "AAAA", 101L, obsBatch, 112f);
+        boolean resetOnWrap = !SatelliteIntel.getObservedVelocity(Team.sharded, enemyLeoClose, 112f, obsVel);
+        // 静止 GEO 卫星（位移 0）不输出抖动矢量
+        Unit enemyGeo = SatelliteUnits.signalGeo.create(Team.crux);
+        enemyGeo.set(600f, 600f);
+        enemyGeo.add();
+        Seq<Unit> geoBatch = Seq.with(enemyGeo);
+        SatelliteIntel.publish(Team.sharded, "AAAA", 101L, geoBatch, 100f);
+        SatelliteIntel.publish(Team.sharded, "AAAA", 101L, geoBatch, 110f);
+        boolean geoSuppressed = !SatelliteIntel.getObservedVelocity(Team.sharded, enemyGeo, 110f, obsVel);
+        // 过期 (>180t) 后必须停止外推
+        boolean expiredBlocked = !SatelliteIntel.getObservedVelocity(Team.sharded, enemyLeoClose, 300f, obsVel);
+        check("定位器观测速度：跨图回绕自动重置、静止 GEO 抑制箭头、过期立即停止外推",
+                resetOnWrap && geoSuppressed && expiredBlocked,
+                "resetOnWrap=" + resetOnWrap + " geoSuppressed=" + geoSuppressed + " expiredBlocked=" + expiredBlocked);
+
+        // 射线-矩形裁剪与世界轨迹快捷钉选状态机
+        float tClip = SatelliteIntel.clipRayToRect(900f, 500f, 200f, 0f, 1000f, 1000f);
+        float tInside = SatelliteIntel.clipRayToRect(500f, 500f, 100f, -100f, 1000f, 1000f);
+        SatelliteTrajectory.clearPins();
+        boolean pinOn = SatelliteTrajectory.togglePin(satA_loic.id);
+        boolean isPinned = SatelliteTrajectory.isPinned(satA_loic.id);
+        boolean pinOff = SatelliteTrajectory.togglePin(satA_loic.id);
+        check("雷达射线边界裁剪精度与世界画面快捷钉选切换正常",
+                Math.abs(tClip - 0.5f) < 1e-4f && Math.abs(tInside - 1f) < 1e-4f
+                        && pinOn && isPinned && !pinOff && !SatelliteTrajectory.isPinned(satA_loic.id),
+                "tClip=" + tClip + " tInside=" + tInside + " pinOn=" + pinOn + " pinOff=" + pinOff);
+
+        decoyNear.kill();
+        nearEnemyB.kill();
+
+        // ---------------------------------------------------------------------
+        // 场景 9：玩家进入 LOIC 卫星后手动控制开炮位置（原版单位控制手感）
+        // ---------------------------------------------------------------------
+        System.out.println("\n[9] 玩家接管 LOIC 卫星手操瞄准、精准落点与对星开火");
+        check("LOIC 武器开启原版可控 + scaleLife 精确射程校准 + 零最小瞄准距",
+                loicW.controllable && !loicW.autoTarget
+                        && loicW.bullet.scaleLife && loicW.bullet.despawnHit
+                        && !loicW.bullet.collides && !loicW.bullet.collidesTiles
+                        && Math.abs(loicW.bullet.speed * loicW.bullet.lifetime - loicRange) < 0.05f
+                        && SatelliteUnits.ionLeo.aimDst == 0f,
+                "ctrl=" + loicW.controllable + " scaleLife=" + loicW.bullet.scaleLife
+                        + " prod=" + (loicW.bullet.speed * loicW.bullet.lifetime) + " range=" + loicRange);
+
+        // clampAimPoint 射程内保持原坐标、超射程精确截断至 80 格边界
+        arc.math.geom.Vec2 clampedIn = LoicWeapon.clampAimPoint(100f, 100f, 300f, 100f, loicRange, new arc.math.geom.Vec2());
+        arc.math.geom.Vec2 clampedOut = LoicWeapon.clampAimPoint(100f, 100f, 1100f, 100f, loicRange, new arc.math.geom.Vec2());
+        check("clampAimPoint 射程内不偏移、超射程精确截断至最大射程边缘",
+                Math.abs(clampedIn.x - 300f) < 1e-3f && Math.abs(clampedIn.y - 100f) < 1e-3f
+                        && Math.abs(clampedOut.x - (100f + loicRange)) < 1e-3f && Math.abs(clampedOut.y - 100f) < 1e-3f,
+                "in=(" + clampedIn.x + "," + clampedIn.y + ") out=(" + clampedOut.x + "," + clampedOut.y + ")");
+
+        // 模拟玩家 Ctrl 接管 LOIC（controller = Player）
+        satA_loic.set(60 * 8f, 70 * 8f);
+        mindustry.gen.Player testPlayer = mindustry.gen.Player.create();
+        testPlayer.team(Team.sharded);
+        testPlayer.unit(satA_loic);
+        mindustry.entities.units.WeaponMount loicMount = satA_loic.mounts[0];
+        LoicWeapon.State manualState = LoicWeapon.state(satA_loic.id);
+        manualState.clearManualTarget();
+        manualState.ammo = 5f;
+        manualState.autoFire = true;
+        manualState.attackSats = true;
+
+        // 放一个极近敌方墙 (62, 70) 以及较远手操目标点 (80, 70)，中间隔墙验证轨道弹越墙直击瞄准点
+        Building closeDistraction = placePowered(Blocks.copperWall, Team.crux, 62, 70);
+        Building midWall = placePowered(Blocks.copperWall, Team.crux, 70, 70);
+        float manualAimX = 80 * 8f;
+        float manualAimY = 70 * 8f;
+
+        // 1) 玩家不按开火键：即使 autoFire=true 且敌人就在脚下也必须保持停火
+        loicMount.reload = 0f;
+        loicMount.target = closeDistraction;
+        satA_loic.aim(manualAimX, manualAimY, true);
+        satA_loic.controlWeapons(true, false);
+        int bulletsBeforeHold = Groups.bullet.size();
+        Time.delta = 1f;
+        loicW.update(satA_loic, loicMount);
+        check("玩家接管 LOIC 且未按开火时保持停火并清除旧 AI 目标",
+                satA_loic.isPlayer() && loicMount.target == null
+                        && !loicMount.shoot && Groups.bullet.size() == bulletsBeforeHold
+                        && Math.abs(manualState.ammo - 5f) < 1e-3f,
+                "isPlayer=" + satA_loic.isPlayer() + " target=" + loicMount.target
+                        + " bullets=" + (Groups.bullet.size() - bulletsBeforeHold) + " ammo=" + manualState.ammo);
+
+        // 2) 关闭 autoFire 后玩家按下开火键：仍可按鼠标位置手动开炮，子弹精准落在瞄准点（飞越中途墙体）
+        manualState.autoFire = false;
+        loicMount.reload = 0f;
+        satA_loic.aim(manualAimX, manualAimY, true);
+        satA_loic.controlWeapons(true, true);
+        Groups.bullet.clear();
+        loicW.update(satA_loic, loicMount);
+        mindustry.gen.Bullet fired = Groups.bullet.isEmpty() ? null : Groups.bullet.first();
+        float landX = fired == null ? Float.NaN : fired.x + fired.vel.x * fired.lifetime;
+        float landY = fired == null ? Float.NaN : fired.y + fired.vel.y * fired.lifetime;
+        float landErr = fired == null ? Float.MAX_VALUE : Mathf.dst(landX, landY, manualAimX, manualAimY);
+        check("玩家接管手操开火（即使关闭自动发射）发射轨道弹且落点与准星严丝合缝",
+                fired != null && Math.abs(manualState.ammo - 4f) < 0.05f
+                        && Math.abs(fired.rotation() - arc.math.Angles.angle(fired.x, fired.y, manualAimX, manualAimY)) < 1.5f
+                        && landErr < 0.5f,
+                "fired=" + (fired != null) + " ammo=" + manualState.ammo
+                        + " land=(" + landX + "," + landY + ") aim=(" + manualAimX + "," + manualAimY + ") err=" + landErr);
+        Groups.bullet.clear();
+
+        // 3) 玩家把准星指向射程内敌方低轨卫星并开火：即使 attackSats=false 也能手动击落敌星（但绝不误吸附 MEO/友星）
+        Unit manualEnemyLeo = SatelliteUnits.signalLeo.create(Team.crux);
+        manualEnemyLeo.set(66 * 8f, 70 * 8f);
+        manualEnemyLeo.add();
+        Unit manualEnemyMeo = SatelliteUnits.signalMeo.create(Team.crux);
+        manualEnemyMeo.set(64 * 8f, 74 * 8f);
+        manualEnemyMeo.add();
+        manualState.attackSats = false;
+        Unit snapLeo = LoicWeapon.findAimedSatellite(satA_loic, satA_loic.x, satA_loic.y,
+                manualEnemyLeo.x + 8f, manualEnemyLeo.y, loicRange);
+        Unit snapMeo = LoicWeapon.findAimedSatellite(satA_loic, satA_loic.x, satA_loic.y,
+                manualEnemyMeo.x, manualEnemyMeo.y, loicRange);
+        loicMount.reload = 0f;
+        satA_loic.aim(manualEnemyLeo.x + 6f, manualEnemyLeo.y, true);
+        satA_loic.controlWeapons(true, true);
+        loicW.update(satA_loic, loicMount);
+        check("玩家手操瞄准射程内敌方低轨卫星时精准触发对星离子束并击毁敌星（拒绝 MEO）",
+                snapLeo == manualEnemyLeo && snapMeo == null
+                        && (!manualEnemyLeo.isValid() || manualEnemyLeo.dead)
+                        && Math.abs(manualState.ammo - 3f) < 0.05f,
+                "snapLeo=" + snapLeo + " snapMeo=" + snapMeo
+                        + " alive=" + manualEnemyLeo.isValid() + " ammo=" + manualState.ammo);
+        manualEnemyMeo.kill();
+
+        // 4) 弹夹耗尽（ammo < 1）时玩家手动开火仍受弹药约束
+        manualState.ammo = 0.4f;
+        loicMount.reload = 0f;
+        satA_loic.aim(manualAimX, manualAimY, true);
+        satA_loic.controlWeapons(true, true);
+        Groups.bullet.clear();
+        loicW.update(satA_loic, loicMount);
+        check("弹夹为空（<1发）时阻止玩家手操开火且不触发空转冷却",
+                Groups.bullet.isEmpty() && loicMount.reload <= 0f && manualState.ammo < 1f,
+                "bullets=" + Groups.bullet.size() + " reload=" + loicMount.reload + " ammo=" + manualState.ammo);
+
+        // 5) 玩家退出接管后自动恢复 OrbitSatelliteController 自动索敌
+        testPlayer.clearUnit();
+        satA_loic.controller(new silicon.util.OrbitSatelliteController(SatelliteConsole.ORBIT_LEO));
+        manualState.ammo = 5f;
+        manualState.autoFire = true;
+        loicMount.retarget = 0f;
+        loicMount.reload = 0f;
+        loicW.update(satA_loic, loicMount);
+        check("玩家退出接管后自动恢复 AI 索敌并锁定附近敌方建筑",
+                !satA_loic.isPlayer() && loicMount.target == closeDistraction,
+                "isPlayer=" + satA_loic.isPlayer() + " target=" + loicMount.target);
+
+        closeDistraction.kill();
+        midWall.kill();
+        Groups.bullet.clear();
+
+        // ---------------------------------------------------------------------
+        // 场景 10：Phase 2 收尾特性（ASAT 4 档优先级 + 敌方 LOIC/受击告警节流 + v5 手动标定持久化 + 自动绑定信号 + 批量防空同步）
+        // ---------------------------------------------------------------------
+        System.out.println("\n[10] ASAT 优先级、敌方 LOIC/友星受击告警、v5 标定持久化、自动绑定信号与批量防空同步");
+
+        // 10a) ASAT 4 档目标优先级验证：优先 LOIC / 残血 / 最近 / 低轨
+        AsatInterceptor.AsatInterceptorBuild prioAsat = placePowered(blkAsat, Team.sharded, 86, 100);
+        prioAsat.selectedSignal = srcA.signal.name;
+        Unit uGeoClose = SatelliteUnits.signalGeo.create(Team.crux);
+        uGeoClose.set(90 * 8f, 100 * 8f); // 最近（4格），高轨 GEO，满血
+        uGeoClose.health = 200f;
+        uGeoClose.add();
+        Unit uMeoLowHp = SatelliteUnits.signalMeo.create(Team.crux);
+        uMeoLowHp.set(98 * 8f, 100 * 8f); // 较远（12格），中轨 MEO，残血 35
+        uMeoLowHp.health = 35f;
+        uMeoLowHp.add();
+        Unit uLoicFar = SatelliteUnits.ionLeo.create(Team.crux);
+        uLoicFar.set(106 * 8f, 100 * 8f); // 最远（20格），低轨 LOIC，高血 400
+        uLoicFar.health = 400f;
+        uLoicFar.add();
+        Unit uLeoMid = SatelliteUnits.signalLeo.create(Team.crux);
+        uLeoMid.set(94 * 8f, 100 * 8f); // 8格，低轨信号星，满血
+        uLeoMid.health = 200f;
+        uLeoMid.add();
+
+        Seq<Unit> prioList = Seq.with(uGeoClose, uMeoLowHp, uLoicFar, uLeoMid);
+        SatelliteIntel.publish(Team.sharded, srcA.signal.name, 99901, prioList, Time.time);
+
+        java.lang.reflect.Method findTargetM = AsatInterceptor.AsatInterceptorBuild.class.getDeclaredMethod("findTarget");
+        findTargetM.setAccessible(true);
+
+        prioAsat.configured(null, Integer.valueOf(AsatInterceptor.PRIORITY_LOIC));
+        findTargetM.invoke(prioAsat);
+        check("ASAT 优先策略[优先LOIC]：忽略更近/残血目标，锁定敌方 LOIC",
+                prioAsat.target == uLoicFar, "target=" + prioAsat.target);
+
+        prioAsat.configured(null, Integer.valueOf(AsatInterceptor.PRIORITY_LOWEST_HP));
+        findTargetM.invoke(prioAsat);
+        check("ASAT 优先策略[残血优先]：锁定血量最低的 MEO 敌星",
+                prioAsat.target == uMeoLowHp, "target=" + prioAsat.target);
+
+        prioAsat.configured(null, Integer.valueOf(AsatInterceptor.PRIORITY_NEAREST));
+        findTargetM.invoke(prioAsat);
+        check("ASAT 优先策略[最近优先]：锁定距离最近的 GEO 敌星",
+                prioAsat.target == uGeoClose, "target=" + prioAsat.target);
+
+        prioAsat.configured(null, Integer.valueOf(AsatInterceptor.PRIORITY_LOW_ORBIT));
+        findTargetM.invoke(prioAsat);
+        check("ASAT 优先策略[低轨优先]：优先锁定低轨中的 LOIC 敌星",
+                prioAsat.target == uLoicFar, "target=" + prioAsat.target);
+
+        // 蓝图复合 config 往返
+        Object bpCfg = prioAsat.config();
+        AsatInterceptor.AsatInterceptorBuild prioClone = placePowered(blkAsat, Team.sharded, 86, 106);
+        prioClone.configured(null, bpCfg);
+        check("ASAT 蓝图复合配置同步信号编码与非默认目标优先级",
+                srcA.signal.name.equals(prioClone.selectedSignal)
+                        && prioClone.targetPriority == AsatInterceptor.PRIORITY_LOW_ORBIT,
+                "cfg=" + bpCfg + " sig=" + prioClone.selectedSignal + " prio=" + prioClone.targetPriority);
+        SatelliteIntel.clearPublisher(Team.sharded, srcA.signal.name, 99901);
+
+        // 10b) 敌方 LOIC 入侵告警 & 友方卫星受击告警（含冷却节流与非 LOIC 静默）
+        silicon.util.SatelliteAlerts.clear();
+        int a1 = silicon.util.SatelliteAlerts.onLocatorDetected(Team.sharded, Seq.with(uGeoClose, uMeoLowHp), Time.time);
+        int a2 = silicon.util.SatelliteAlerts.onLocatorDetected(Team.sharded, Seq.with(uLoicFar), Time.time);
+        int a3 = silicon.util.SatelliteAlerts.onLocatorDetected(Team.sharded, Seq.with(uLoicFar), Time.time + 100f);
+        int a4 = silicon.util.SatelliteAlerts.onLocatorDetected(Team.sharded, Seq.with(uLoicFar), Time.time + silicon.util.SatelliteAlerts.LOIC_ALERT_COOLDOWN + 1f);
+        check("敌方 LOIC 入侵告警：普通敌星不误报、LOIC 首次触发、冷却内节流、冷却后可再次告警",
+                a1 == 0 && a2 == 1 && a3 == 0 && a4 == 1 && silicon.util.SatelliteAlerts.loicAlertCount() == 2,
+                "a1=" + a1 + " a2=" + a2 + " a3=" + a3 + " a4=" + a4);
+
+        boolean d1 = silicon.util.SatelliteAlerts.onSatelliteDamaged(uLoicFar, 120f, Time.time);
+        boolean d2 = silicon.util.SatelliteAlerts.onSatelliteDamaged(uLoicFar, 120f, Time.time + 60f);
+        boolean d3 = silicon.util.SatelliteAlerts.onSatelliteDamaged(uLoicFar, 120f, Time.time + silicon.util.SatelliteAlerts.DAMAGE_ALERT_COOLDOWN + 1f);
+        check("友方卫星受击告警：首次触发、15秒冷却内节流、冷却后再次触发",
+                d1 && !d2 && d3 && silicon.util.SatelliteAlerts.damageAlertCount() == 2,
+                "d1=" + d1 + " d2=" + d2 + " d3=" + d3);
+
+        uGeoClose.kill();
+        uMeoLowHp.kill();
+        uLoicFar.kill();
+        uLeoMid.kill();
+
+        // 10c) v5 LOIC 手动点名标定持久化（encodeState / applyState 往返 + 懒加载 + 一键清除）
+        conA2.setLoicManualGround(satA_loic.id, 432f, 654f);
+        java.lang.reflect.Method encodeStateM = SatelliteManager.class.getDeclaredMethod("encodeState", Team.class);
+        encodeStateM.setAccessible(true);
+        String encodedV5 = (String) encodeStateM.invoke(null, Team.sharded);
+        LoicWeapon.clear();
+        SatelliteManager.applyState(encodedV5);
+        LoicWeapon.State restoredSt = LoicWeapon.state(satA_loic.id);
+        check("v5 sat-state 广播编码/解码无损保留 LOIC 地面手动标定坐标",
+                restoredSt.hasManualGround()
+                        && Math.abs(restoredSt.manualTargetX - 432f) < 0.01f
+                        && Math.abs(restoredSt.manualTargetY - 654f) < 0.01f,
+                "mode=" + restoredSt.manualMode() + " x=" + restoredSt.manualTargetX + " y=" + restoredSt.manualTargetY);
+
+        int clearedCount = SatelliteManager.clearAllLoicTargets(Team.sharded);
+        check("全域一键清除 LOIC 手动标定清空状态并同步名册",
+                clearedCount == 1 && !LoicWeapon.state(satA_loic.id).hasManualOrder()
+                        && SatelliteManager.recordOf(satA_loic.id).loicManualMode == LoicWeapon.MANUAL_NONE,
+                "cleared=" + clearedCount + " mode=" + LoicWeapon.state(satA_loic.id).manualMode());
+
+        // 10d) 放置自动绑定信号 + 蓝图不覆盖 + 防空一键同步（绑定空闲 / 全队统一 / 全队策略）
+        SignalSource.SignalSourceBuild srcA3 = placeSource(Team.sharded, 108, 108, "9988", 4);
+
+        SatelliteLocator.SatelliteLocatorBuild autoLoc = placePowered(blkLocator, Team.sharded, 104, 108);
+        autoLoc.selectedSignal = srcA3.signal.name; // 已绑定到 9988
+
+        AsatInterceptor.AsatInterceptorBuild autoAsat = placePowered(blkAsat, Team.sharded, 112, 108);
+        autoAsat.selectedSignal = null;
+        silicon.util.SignalAutoBind.autoBindOnPlace(autoAsat, null);
+        check("放置未绑定 ASAT 时自动优先绑定附近友方定位器编码（9988）",
+                "9988".equals(autoAsat.selectedSignal), "got=" + autoAsat.selectedSignal);
+
+        AsatInterceptor.AsatInterceptorBuild bpAsat = placePowered(blkAsat, Team.sharded, 112, 114);
+        bpAsat.selectedSignal = srcA.signal.name;
+        silicon.util.SignalAutoBind.autoBindOnPlace(bpAsat, srcA.signal.name); // 蓝图带 config
+        check("带蓝图配置放置 ASAT 时不覆盖既有信号绑定",
+                srcA.signal.name.equals(bpAsat.selectedSignal), "got=" + bpAsat.selectedSignal);
+
+        SignalRelay.SignalRelayBuild autoRelayNear = placePowered(blkRelay, Team.sharded, 110, 108);
+        autoRelayNear.selectedSource = null;
+        silicon.util.SignalAutoBind.autoBindOnPlace(autoRelayNear, null);
+        SignalRelay.SignalRelayBuild autoRelayFar = placePowered(blkRelay, Team.sharded, 2, 115);
+        autoRelayFar.selectedSource = null;
+        silicon.util.SignalAutoBind.autoBindOnPlace(autoRelayFar, null);
+        check("中继器放置自动绑定：覆盖内绑定最强可达信号（9988），无信号死角保持未绑定",
+                "9988".equals(autoRelayNear.selectedSource) && autoRelayFar.selectedSource == null,
+                "near=" + autoRelayNear.selectedSource + " far=" + autoRelayFar.selectedSource);
+
+        // 批量防空同步：绑定空闲 vs 全队统一 vs 全队优先级
+        AsatInterceptor.AsatInterceptorBuild idleAsat = placePowered(blkAsat, Team.sharded, 98, 108);
+        idleAsat.selectedSignal = null;
+        int idleBound = silicon.util.SignalAutoBind.batchBindAirDefense(Team.sharded, srcA.signal.name, true);
+        check("防空一键同步[绑定空闲]：仅绑定未绑定设施，保留既有有效绑定（9988）",
+                idleBound >= 1 && srcA.signal.name.equals(idleAsat.selectedSignal)
+                        && "9988".equals(autoAsat.selectedSignal),
+                "idleBound=" + idleBound + " idle=" + idleAsat.selectedSignal + " auto=" + autoAsat.selectedSignal);
+
+        int allBound = silicon.util.SignalAutoBind.batchBindAirDefense(Team.sharded, srcA.signal.name, false);
+        int prioChanged = silicon.util.SignalAutoBind.batchSetAsatPriority(Team.sharded, AsatInterceptor.PRIORITY_LOWEST_HP);
+        check("防空一键同步[全队统一 + 拦截策略]：全队防空统一到目标编码且拦截塔统一为残血优先",
+                allBound >= 2 && srcA.signal.name.equals(autoAsat.selectedSignal)
+                        && srcA.signal.name.equals(autoLoc.selectedSignal)
+                        && prioChanged >= 1 && autoAsat.targetPriority == AsatInterceptor.PRIORITY_LOWEST_HP
+                        && prioAsat.targetPriority == AsatInterceptor.PRIORITY_LOWEST_HP,
+                "allBound=" + allBound + " prioChanged=" + prioChanged);
 
         // ---------------------------------------------------------------------
         // 汇总

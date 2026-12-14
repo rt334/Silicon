@@ -4,48 +4,112 @@ import arc.Core;
 import arc.Events;
 import arc.graphics.Color;
 import arc.graphics.g2d.Draw;
+import arc.graphics.g2d.Fill;
+import arc.graphics.g2d.GlyphLayout;
 import arc.graphics.g2d.Lines;
+import arc.input.KeyCode;
+import arc.math.Angles;
 import arc.math.Mathf;
 import arc.math.geom.Vec2;
+import arc.scene.ui.layout.Scl;
 import arc.struct.IntSeq;
 import arc.struct.IntSet;
+import arc.util.Align;
+import arc.util.Time;
+import arc.util.Tmp;
 import mindustry.Vars;
 import mindustry.game.EventType;
 import mindustry.gen.Groups;
 import mindustry.gen.Unit;
 import mindustry.graphics.Layer;
+import mindustry.ui.Fonts;
 import silicon.content.SatelliteUnits;
 import silicon.world.blocks.satellite.SatelliteConsole;
+import silicon.world.blocks.satellite.SatelliteLauncher;
 
 /**
- * 卫星轨迹预览：鼠标指向某颗在轨卫星时，画出它 **±50 秒**的星下点轨迹。
- * <p>
- * 为什么是精确的：位置是**相位的纯函数**——`scanU(r)` 直接返回存档字段 `phase`，
- * 而 {@link OrbitSatelliteController} 每帧按 `phase += delta / 周期` 自累加。
- * 所以"t 秒后的位置"就是推进同一个相位再取 `scanXAt/scanYAt`，不需要模拟推演、也不依赖全局时钟。
- * <p>
- * 两段用不同颜色区分：**过去**（冷色、半透明）与**未来**（暖色、高亮）。轨迹的透明度还会乘上该处的
- * `presence`（存在度），于是回绕边界附近自然淡出——这也解释了"卫星为什么会在那里消失/出现"。
- * <p>
- * <b>边界处理</b>：采样点一律裁剪到地图矩形内，跨越回绕轴的相邻点直接断开（否则会连出一条横穿全图的
- * 长直线）；同时按轴分别判断回绕，避免正弦轴被误当成回绕轴而画出斜线。
- * <p>
- * 定点轨道（GEO）没有轨迹可画，只在悬停时标记当前位置。
+ * 卫星轨迹预览与共享星下点采样引擎：
+ * <ul>
+ *   <li>鼠标悬停或控制台钉选本队在轨卫星时，在世界画面绘制 ±50 秒高精度星下点轨迹；</li>
+ *   <li>采用子秒步长采样 + 精确回绕边裁剪（消除地图边缘断口）+ 时间衰减渐变 + 暗底描边 + 缩放自适应线宽；</li>
+ *   <li>过去段虚线冷色、未来段实线暖色并配流动方向脉冲、10 秒刻度箭头与时间标牌、边缘进出传送标记；</li>
+ *   <li>同时提供零分配纯数学采样与最近点投影工具，供控制台「轨道战术雷达」共用（实飞轨 + 发射预览轨 + 悬停时间轴测距）。</li>
+ * </ul>
  */
 public class SatelliteTrajectory {
     /** 预览的时间半窗（秒）：向前向后各这么多 */
     public static final float PREVIEW_SECONDS = 50f;
-    /** 采样步长（秒）：越小越平滑，代价是每段更多次位置计算 */
-    public static final float SAMPLE_STEP = 1f;
-    /** 悬停判定容差（世界像素，叠加在卫星视觉尺寸之上） */
+    /** 世界视图采样步长（秒）：子秒采样，正弦波峰/波谷圆滑无折角 */
+    public static final float SAMPLE_STEP = 0.4f;
+    /** 战术雷达采样步长（秒）：兼顾平滑与性能 */
+    public static final float RADAR_SAMPLE_STEP = 0.5f;
+    /** 悬停判定基础容差（世界像素，叠加在卫星视觉尺寸之上，并随镜头缩放自适应放宽） */
     public static final float HOVER_PAD = 6f;
+    /** 未来时间节点刻度步长（秒） */
+    public static final float TIME_TICK_INTERVAL = 10f;
+    /** 悬停卫星前瞻足迹虚线环的时间偏移（秒） */
+    public static final float FUTURE_FOOTPRINT_SEC = 25f;
 
     /** 过去段（冷色，与定位器的青蓝同族） */
     public static final Color PAST_COLOR = Color.valueOf("6fd8ff");
     /** 未来段（暖色，与拦截塔的锁定色同族） */
     public static final Color FUTURE_COLOR = Color.valueOf("ffb35c");
-    /** 覆盖圆（与信号覆盖同一色系：它表示"这颗卫星此刻能罩到哪"） */
+    /** 覆盖圆（与信号覆盖同一色系：表示"这颗卫星此刻能罩到哪"） */
     public static final Color RANGE_COLOR = Color.valueOf("9dc3ff");
+    /** 攻击范围色（LOIC 的武器射程；与信号覆盖的冷色区分开） */
+    public static final Color ATTACK_COLOR = Color.valueOf("ff5a4a");
+    /** 发射轨道预览色（翠绿，与在轨黄/蓝区分） */
+    public static final Color LAUNCH_PREVIEW_COLOR = Color.valueOf("66e38f");
+
+    /** 复用的文字度量对象（避免每帧分配） */
+    private static final GlyphLayout labelLayout = new GlyphLayout();
+    /** 复用回调的脉冲位置缓冲 */
+    private static final WrapPortal[] portalBuf = new WrapPortal[6];
+    private static int portalCount = 0;
+
+    static {
+        for (int i = 0; i < portalBuf.length; i++) {
+            portalBuf[i] = new WrapPortal();
+        }
+    }
+
+    /** 单次跨越地图回绕边界的事件（供世界视图与战术雷达绘制边缘进出标） */
+    public static final class WrapPortal {
+        public float exitX, exitY;
+        public float entryX, entryY;
+        public float tCross;
+        public boolean future;
+        public boolean wrapX;
+    }
+
+    /** 雷达悬停轨迹测距的命中结果（零分配复用对象） */
+    public static final class TrackHit {
+        public boolean hit;
+        public float tSec;
+        public float x, y;
+        public float u;
+        public float presence;
+        public float angle;
+        public float dist;
+
+        public void clear() {
+            hit = false;
+            tSec = 0f;
+            x = y = u = presence = angle = 0f;
+            dist = Float.MAX_VALUE;
+        }
+    }
+
+    /** 轨迹折线段消费回调（供世界绘制与雷达绘制共用同一套精确回绕裁剪逻辑） */
+    public interface SegmentConsumer {
+        void accept(float x1, float y1, float x2, float y2,
+                    float tMid, float uMid, float presenceMid, int stepIndex);
+    }
+
+    /** 跨越回绕边界时的回调（可选，可为 null） */
+    public interface WrapConsumer {
+        void accept(float exitX, float exitY, float entryX, float entryY, float tCross, boolean wrapX);
+    }
 
     /** 当前悬停的卫星（每帧刷新；null = 鼠标没指向卫星） */
     private static Unit hoveredUnit = null;
@@ -54,7 +118,7 @@ public class SatelliteTrajectory {
     /** 清理失效钉选用的临时缓冲（避免每帧分配） */
     private static final IntSeq pruneBuf = new IntSeq();
 
-    /** 当前悬停的卫星，供其他系统查询（例如想"聚焦到这颗"的逻辑） */
+    /** 当前悬停的卫星，供其他系统查询 */
     public static Unit hovered() {
         return hoveredUnit;
     }
@@ -98,112 +162,14 @@ public class SatelliteTrajectory {
         return viewerTeam == null || u.team == viewerTeam;
     }
 
-    static void update() {
-        mindustry.game.Team viewerTeam = Vars.player == null ? null : Vars.player.team();
-        hoveredUnit = pick();
-        int hoveredId = hoveredUnit == null ? -1 : hoveredUnit.id;
-        boolean hoveredDrawn = false;
-
-        if (pinnedUnits.size > 0 && Vars.state != null && !Vars.state.isMenu() && Vars.world != null) {
-            pruneBuf.clear();
-            IntSet.IntSetIterator it = pinnedUnits.iterator();
-            while (it.hasNext) {
-                int id = it.next();
-                Unit u = Groups.unit.getByID(id);
-                SatelliteManager.SatelliteRecord r = SatelliteManager.recordOf(id);
-                if (u == null || !u.isValid() || r == null || !canPreview(u, viewerTeam)) {
-                    pruneBuf.add(id);
-                    continue;
-                }
-                drawTrajectory(r, u, true);
-                if (id == hoveredId) hoveredDrawn = true;
-            }
-            for (int i = 0; i < pruneBuf.size; i++) {
-                pinnedUnits.remove(pruneBuf.get(i));
-            }
-        }
-
-        if (hoveredUnit != null && !hoveredDrawn) {
-            SatelliteManager.SatelliteRecord r = SatelliteManager.recordOf(hoveredUnit.id);
-            if (r != null) drawTrajectory(r, hoveredUnit, false);
-        }
-    }
-
-    /** 鼠标下最近的己方卫星（判定窗：视觉尺寸的一半 + 少量容差；过滤敌方卫星防航迹泄露） */
-    static Unit pick() {
-        if (Vars.state == null || Vars.state.isMenu() || Vars.world == null) return null;
-        mindustry.game.Team viewerTeam = Vars.player == null ? null : Vars.player.team();
-        Vec2 m = Core.input.mouseWorld();
-        Unit best = null;
-        float bestDst = Float.MAX_VALUE;
-        for (Unit u : Groups.unit) {
-            if (!canPreview(u, viewerTeam)) continue;
-            float pad = u.type.hitSize / 2f + HOVER_PAD;
-            float dst = Mathf.dst(m.x, m.y, u.x, u.y);
-            if (dst > pad || dst >= bestDst) continue;
-            bestDst = dst;
-            best = u;
-        }
-        return best;
-    }
-
-    /** 攻击范围色（LOIC 的武器射程；与信号覆盖的冷色区分开） */
-    public static final Color ATTACK_COLOR = Color.valueOf("ff5a4a");
-
-    static void drawTrajectory(SatelliteManager.SatelliteRecord r, Unit unit, boolean pinned) {
-        int orbit = r.orbit;
-        if (Vars.world == null || Vars.world.unitWidth() <= 0 || Vars.world.unitHeight() <= 0) return;
-
-        float x0 = SatelliteManager.scanX(r), y0 = SatelliteManager.scanY(r);
-
-        float prevZ = Draw.z();
-        Draw.z(Layer.overlayUI + 1f);
-
-        boolean loic = (unit != null && unit.type == SatelliteUnits.ionLeo)
-                || r.type == silicon.world.blocks.satellite.SatelliteLauncher.TYPE_ION;
-
-        if (orbit != SatelliteConsole.ORBIT_GEO) {
-            // 每秒推进的相位：period 的单位是 tick，60 tick = 1 秒
-            float duPerSecond = 60f / SatelliteManager.orbitPeriod(orbit);
-            drawSegment(orbit, r, -PREVIEW_SECONDS, 0f, duPerSecond, PAST_COLOR, pinned ? 0.42f : 0.5f);
-            drawSegment(orbit, r, 0f, PREVIEW_SECONDS, duPerSecond, FUTURE_COLOR, pinned ? 0.85f : 0.95f);
-
-            // 覆盖圆：这颗卫星此刻能罩到哪。信号强度本身由 H 覆盖负责（按住/切换 H 键），
-            // 这里只画几何范围，让"轨迹经过哪里"与"覆盖到哪里"能在同一屏上看清。
-            // GEO 的覆盖是全图（对角线），画出来会糊满屏幕，因此跳过；
-            // LOIC 是武器卫星、不提供信号覆盖（见 SatelliteManager.satelliteRawAt），同样跳过。
-            if (!loic) {
-                Draw.color(RANGE_COLOR, pinned ? 0.38f : 0.5f);
-                Lines.stroke(1.4f);
-                Lines.circle(x0, y0, SatelliteManager.coverageRadius(orbit));
-            }
-        }
-
-        // 攻击范围：只对挂武器的机型（LOIC）画。这是**武器索敌射程**，与信号覆盖是两回事。
-        if (loic) {
-            float attackRange = SatelliteUnits.ION_RANGE_TILES * 8f;
-            Draw.color(ATTACK_COLOR, pinned ? 0.72f : 0.85f);
-            Lines.stroke(2f);
-            Lines.circle(x0, y0, attackRange);
-            // 内侧一圈淡描，让边界在亮色地形上也看得清
-            Draw.color(ATTACK_COLOR, 0.35f);
-            Lines.stroke(1f);
-            Lines.circle(x0, y0, attackRange - 3f);
-        }
-
-        // 当前位置标记（定点轨道也画，它至少告诉玩家"这颗在这儿"）
-        Draw.color(pinned ? FUTURE_COLOR : Color.white, 1f);
-        Lines.stroke(2.2f);
-        Lines.circle(x0, y0, pinned ? 9f : 7f);
-        if (pinned) {
-            Draw.color(Color.white, 1f);
-            Lines.stroke(1.2f);
-            Lines.poly(x0, y0, 4, 13f, 45f);
-        }
-        Lines.stroke(1f);
-        Draw.reset();
-
-        Draw.z(prevZ);
+    /**
+     * 时间衰减透明度曲线（纯函数）：t = 0 时为 1.0，随 |t| 趋近 maxSec 平滑衰减至 0.24，
+     * 避免轨迹在 ±50 秒处生硬截断。
+     */
+    public static float horizonAlpha(float tSec, float maxSec) {
+        if (maxSec <= 0f) return 1f;
+        float ratio = Mathf.clamp(Math.abs(tSec) / maxSec, 0f, 1f);
+        return 1f - 0.76f * (float) Math.pow(ratio, 1.35);
     }
 
     /**
@@ -218,38 +184,780 @@ public class SatelliteTrajectory {
     }
 
     /**
-     * 画一段轨迹。[fromSec, toSec] 之间按 {@link #SAMPLE_STEP} 采样，
-     * 相邻两点跨越**回绕轴**时断开，越出地图矩形的点直接丢弃（边界裁剪）。
+     * 精确采样一段轨迹并逐段回调（纯数学，无绘图状态依赖）：
+     * <ul>
+     *   <li>在 [fromSec, toSec] 内按 stepSec 推进（要求 fromSec <= toSec 且 stepSec > 0）；</li>
+     *   <li>若相邻两点跨越整数回绕边界（floor(uPrev) != floor(uCur)），解析求出精确跨界相位
+     *       {@code uCross} 与时刻 {@code tCross}，将前后两段无缝贴合至地图边界并回调 {@code wrapConsumer}；</li>
+     *   <li>供世界视图、控制台战术雷达及单元测试三处共用，保证几何完全一致。</li>
+     * </ul>
      */
-    static void drawSegment(int orbit, SatelliteManager.SatelliteRecord r,
-                            float fromSec, float toSec, float duPerSecond, Color color, float alpha) {
-        float u0 = SatelliteManager.scanU(r);
-        float w = Vars.world.unitWidth(), h = Vars.world.unitHeight();
+    public static void sampleTrack(int orbit, float u0, float fromSec, float toSec,
+                                   float stepSec, float duPerSecond,
+                                   float worldW, float worldH, float inset,
+                                   SegmentConsumer segConsumer, WrapConsumer wrapConsumer) {
+        if (orbit == SatelliteConsole.ORBIT_GEO || stepSec <= 0f || toSec <= fromSec || duPerSecond <= 0f) return;
+        if (worldW <= 0f || worldH <= 0f) return;
 
-        float prevX = Float.NaN, prevY = Float.NaN;
-        for (float t = fromSec; t <= toSec + 0.0001f; t += SAMPLE_STEP) {
-            float u = u0 + t * duPerSecond;
-            float x = SatelliteManager.scanXAt(orbit, u);
-            float y = SatelliteManager.scanYAt(orbit, u);
-            // 回绕附近的存在度：轨迹在那里自然淡出，与卫星本体的淡入淡出一致
-            float fade = SatelliteManager.presence(orbit, u);
-            // 边界裁剪：越出地图矩形的采样点不画（回绕轴允许贴边，但不出界）
-            boolean inside = x >= 0f && x <= w && y >= 0f && y <= h;
-            boolean contiguous = isSegmentContiguous(orbit, prevX, prevY, x, y, w, h);
-            if (inside && contiguous && fade > 0.02f) {
-                Draw.color(color, alpha * fade);
-                Lines.stroke(2f);
-                Lines.line(prevX, prevY, x, y);
+        boolean wrapX = orbit != SatelliteConsole.ORBIT_SSO;
+        float prevT = fromSec;
+        float prevU = u0 + prevT * duPerSecond;
+        float prevX = SatelliteManager.scanXAt(orbit, prevU, worldW, inset);
+        float prevY = SatelliteManager.scanYAt(orbit, prevU, worldH, inset);
+        float prevFloor = (float) Math.floor(prevU);
+        int stepIndex = 0;
+
+        float t = fromSec;
+        while (t < toSec - 1e-4f) {
+            float nextT = Math.min(toSec, t + stepSec);
+            float nextU = u0 + nextT * duPerSecond;
+            float nextX = SatelliteManager.scanXAt(orbit, nextU, worldW, inset);
+            float nextY = SatelliteManager.scanYAt(orbit, nextU, worldH, inset);
+            float nextFloor = (float) Math.floor(nextU);
+
+            if (nextFloor != prevFloor && nextU > prevU) {
+                // 解析跨过整数回绕边界 k（nextU > prevU 且步长 << 1 圈，最多跨一个整数）
+                float k = nextFloor;
+                float frac = Mathf.clamp((k - prevU) / (nextU - prevU), 0f, 1f);
+                float tCross = prevT + (nextT - prevT) * frac;
+                float exitX, exitY, entryX, entryY;
+                if (wrapX) {
+                    float crossY = Mathf.clamp(SatelliteManager.scanYAt(orbit, k, worldH, inset), 0f, worldH);
+                    exitX = worldW;
+                    exitY = crossY;
+                    entryX = 0f;
+                    entryY = crossY;
+                } else {
+                    float crossX = Mathf.clamp(SatelliteManager.scanXAt(orbit, k, worldW, inset), 0f, worldW);
+                    exitX = crossX;
+                    exitY = worldH;
+                    entryX = crossX;
+                    entryY = 0f;
+                }
+
+                // 离场贴边段
+                if (segConsumer != null && Mathf.dst2(prevX, prevY, exitX, exitY) > 1e-4f) {
+                    float uMid = 0.5f * (prevU + k - 1e-4f);
+                    segConsumer.accept(prevX, prevY, exitX, exitY,
+                            0.5f * (prevT + tCross), uMid,
+                            SatelliteManager.presence(orbit, uMid), stepIndex);
+                }
+                if (wrapConsumer != null) {
+                    wrapConsumer.accept(exitX, exitY, entryX, entryY, tCross, wrapX);
+                }
+                // 进场贴边段
+                if (segConsumer != null && Mathf.dst2(entryX, entryY, nextX, nextY) > 1e-4f) {
+                    float uMid = 0.5f * (k + 1e-4f + nextU);
+                    segConsumer.accept(entryX, entryY, nextX, nextY,
+                            0.5f * (tCross + nextT), uMid,
+                            SatelliteManager.presence(orbit, uMid), stepIndex);
+                }
+            } else if (segConsumer != null && isSegmentContiguous(orbit, prevX, prevY, nextX, nextY, worldW, worldH)) {
+                float uMid = 0.5f * (prevU + nextU);
+                segConsumer.accept(prevX, prevY, nextX, nextY,
+                        0.5f * (prevT + nextT), uMid,
+                        SatelliteManager.presence(orbit, uMid), stepIndex);
             }
-            // 出界后重置链头，避免用一条长线跨过缺口
-            if (inside) {
-                prevX = x;
-                prevY = y;
-            } else {
-                prevX = Float.NaN;
-                prevY = Float.NaN;
+
+            prevT = nextT;
+            prevU = nextU;
+            prevX = nextX;
+            prevY = nextY;
+            prevFloor = nextFloor;
+            t = nextT;
+            stepIndex++;
+        }
+    }
+
+    /**
+     * 在给定轨迹时间窗口 [fromSec, toSec] 内，寻找距查询世界坐标 (qx, qy) 最近的轨道点（纯函数）。
+     * 用于控制台战术雷达的「鼠标悬停时间轴测距」：实时显示该处到达时刻 T±Xs、坐标与预测覆盖/打击圈。
+     */
+    public static boolean nearestPointOnTrack(int orbit, float u0, float fromSec, float toSec,
+                                              float duPerSecond, float worldW, float worldH, float inset,
+                                              float qx, float qy, float maxWorldDst, TrackHit out) {
+        out.clear();
+        if (orbit == SatelliteConsole.ORBIT_GEO || duPerSecond <= 0f || maxWorldDst <= 0f) return false;
+        if (worldW <= 0f || worldH <= 0f) return false;
+
+        float bestDst2 = maxWorldDst * maxWorldDst;
+        float bestT = Float.NaN;
+        float step = 0.5f;
+        for (float t = fromSec; t <= toSec + 1e-4f; t += step) {
+            float tc = Math.min(t, toSec);
+            float u = u0 + tc * duPerSecond;
+            float sx = SatelliteManager.scanXAt(orbit, u, worldW, inset);
+            float sy = SatelliteManager.scanYAt(orbit, u, worldH, inset);
+            float d2 = Mathf.dst2(sx, sy, qx, qy);
+            if (d2 < bestDst2) {
+                bestDst2 = d2;
+                bestT = tc;
             }
         }
+        if (Float.isNaN(bestT)) return false;
+
+        // 在最佳粗采点附近做局部细分，鼠标沿曲线滑动丝滑无跳格
+        float lo = Math.max(fromSec, bestT - step);
+        float hi = Math.min(toSec, bestT + step);
+        float fineStep = 0.08f;
+        for (float t = lo; t <= hi + 1e-4f; t += fineStep) {
+            float tc = Math.min(t, hi);
+            float u = u0 + tc * duPerSecond;
+            float sx = SatelliteManager.scanXAt(orbit, u, worldW, inset);
+            float sy = SatelliteManager.scanYAt(orbit, u, worldH, inset);
+            float d2 = Mathf.dst2(sx, sy, qx, qy);
+            if (d2 < bestDst2) {
+                bestDst2 = d2;
+                bestT = tc;
+            }
+        }
+
+        float bestU = u0 + bestT * duPerSecond;
+        out.hit = true;
+        out.tSec = bestT;
+        out.u = bestU;
+        out.x = SatelliteManager.scanXAt(orbit, bestU, worldW, inset);
+        out.y = SatelliteManager.scanYAt(orbit, bestU, worldH, inset);
+        out.presence = SatelliteManager.presence(orbit, bestU);
+        out.angle = OrbitSatelliteController.tangentAngle(orbit, bestU, worldW, worldH, inset);
+        out.dist = (float) Math.sqrt(bestDst2);
+        return true;
+    }
+
+    /** 相机缩放自适应系数：拉远看全图时适当加粗线宽与标注，贴近看时保持精致不臃肿 */
+    static float cameraWorldScale() {
+        if (Core.camera == null || Core.graphics == null) return 1f;
+        int gw = Math.max(1, Core.graphics.getWidth());
+        float worldPerPx = Core.camera.width / gw;
+        return Mathf.clamp(worldPerPx * Scl.scl(1f), 0.72f, 3.2f);
+    }
+
+    static void update() {
+        mindustry.game.Team viewerTeam = Vars.player == null ? null : Vars.player.team();
+        hoveredUnit = pick();
+        int hoveredId = hoveredUnit == null ? -1 : hoveredUnit.id;
+        boolean hoveredDrawn = false;
+
+        // 世界画面快捷钉选：鼠标悬停在己方卫星上时，中键或 Shift+左键直接切换轨迹钉选
+        if (hoveredUnit != null && Core.scene != null && !Core.scene.hasMouse() && Core.input != null) {
+            boolean quickPin = Core.input.keyTap(KeyCode.mouseMiddle)
+                    || (Core.input.shift() && Core.input.keyTap(KeyCode.mouseLeft));
+            if (quickPin) {
+                boolean pinned = togglePin(hoveredUnit.id);
+                if (!Vars.headless && mindustry.gen.Sounds.click != null) {
+                    mindustry.gen.Sounds.click.play(0.55f);
+                }
+                if (Vars.ui != null) {
+                    SatelliteManager.SatelliteRecord hr = SatelliteManager.recordOf(hoveredUnit.id);
+                    String orbitShort = hr != null ? SatelliteConsole.orbitKeyShort(hr.orbit) : "";
+                    String label = (hoveredUnit.type != null ? hoveredUnit.type.localizedName : "SAT")
+                            + (orbitShort.isEmpty() ? "" : " · " + orbitShort);
+                    Vars.ui.showInfoToast(Core.bundle.format(
+                            pinned ? "satellite.trajectory.pinned" : "satellite.trajectory.unpinned", label), 2f);
+                }
+            }
+        }
+
+        if (pinnedUnits.size > 0 && Vars.state != null && !Vars.state.isMenu() && Vars.world != null) {
+            pruneBuf.clear();
+            IntSet.IntSetIterator it = pinnedUnits.iterator();
+            while (it.hasNext) {
+                int id = it.next();
+                Unit u = Groups.unit.getByID(id);
+                SatelliteManager.SatelliteRecord r = SatelliteManager.recordOf(id);
+                if (u == null || !u.isValid() || r == null || !canPreview(u, viewerTeam)) {
+                    pruneBuf.add(id);
+                    continue;
+                }
+                boolean alsoHovered = (id == hoveredId);
+                drawTrajectory(r, u, true, alsoHovered);
+                if (alsoHovered) hoveredDrawn = true;
+            }
+            for (int i = 0; i < pruneBuf.size; i++) {
+                pinnedUnits.remove(pruneBuf.get(i));
+            }
+        }
+
+        if (hoveredUnit != null && !hoveredDrawn) {
+            SatelliteManager.SatelliteRecord r = SatelliteManager.recordOf(hoveredUnit.id);
+            if (r != null) drawTrajectory(r, hoveredUnit, false, true);
+        }
+
+        if (viewerTeam != null && Vars.state != null && !Vars.state.isMenu() && Vars.world != null) {
+            drawLoicManualOrders(viewerTeam, hoveredId);
+            Unit playerUnit = Vars.player == null ? null : Vars.player.unit();
+            if (playerUnit != null && playerUnit.isValid() && playerUnit.type == SatelliteUnits.ionLeo) {
+                boolean rangeDrawn = pinnedUnits.contains(playerUnit.id) || hoveredId == playerUnit.id;
+                drawLoicManualControlOverlay(playerUnit, rangeDrawn);
+            }
+        }
+    }
+
+    /**
+     * 玩家亲自接管 LOIC 卫星时的世界空间手操火控覆层：
+     * <ul>
+     *   <li>若未悬停/钉选，自动绘制 80 格射程边界圈；</li>
+     *   <li>在实时截断落点绘制 10 格离子炮溅射半径预览圈与十字准星（无弹时切为灰色充能提示）；</li>
+     *   <li>若鼠标正指向射程内敌方低轨卫星，切换为菱形对星锁定框，所见即所打。</li>
+     * </ul>
+     */
+    private static void drawLoicManualControlOverlay(Unit loic, boolean rangeAlreadyDrawn) {
+        float attackRange = SatelliteUnits.ION_RANGE_TILES * 8f;
+        float splashRadius = SatelliteUnits.ION_RADIUS_TILES * 8f;
+        float zoomScl = cameraWorldScale();
+        LoicWeapon.State st = LoicWeapon.peekState(loic.id);
+        float ammo = st != null ? st.ammo : SatelliteUnits.ION_MAGAZINE;
+        boolean ready = ammo >= 1f;
+        Color reticleCol = ready ? SatelliteUnits.ION_COL_MID : Color.gray;
+        Color ringCol = ready ? ATTACK_COLOR : Color.gray;
+
+        float prevZ = Draw.z();
+        Draw.z(Layer.overlayUI + 1.4f);
+
+        // 1) 射程圈（若该星未钉选/未悬停，帮玩家常显 80 格最大打击边界）
+        if (!rangeAlreadyDrawn) {
+            drawTacticalCircle(loic.x, loic.y, attackRange, ATTACK_COLOR, 0.58f, 1.5f * zoomScl, false, zoomScl);
+        }
+
+        // 2) 判断准星是否吸附到射程内合法敌方低轨卫星（与 LoicWeapon.shoot 使用同一函数）
+        float rawAimX = loic.aimX();
+        float rawAimY = loic.aimY();
+        Unit aimedSat = LoicWeapon.findAimedSatellite(loic, loic.x, loic.y, rawAimX, rawAimY, attackRange);
+
+        if (aimedSat != null) {
+            float sx = aimedSat.x, sy = aimedSat.y;
+            float pulse = 1f + 0.14f * Mathf.sin(Time.time * 0.22f);
+            drawWorldDashedLine(loic.x, loic.y, sx, sy, ringCol, ready ? 0.78f : 0.42f, 1.5f * zoomScl, 12f * zoomScl);
+
+            Draw.color(Color.black, 0.55f);
+            Lines.stroke(3.4f * zoomScl);
+            Lines.poly(sx, sy, 4, 16f * zoomScl * pulse, 0f);
+            Draw.color(ringCol, ready ? 0.96f : 0.6f);
+            Lines.stroke(1.9f * zoomScl);
+            Lines.poly(sx, sy, 4, 16f * zoomScl * pulse, 0f);
+            Lines.circle(sx, sy, 10.5f * zoomScl);
+            drawWorldBadge(ready ? "SAT LOCK" : "RECHARGE " + (int) (ammo * 100f) + "%",
+                    sx, sy + 22f * zoomScl, ringCol, 0.95f, zoomScl * 0.88f);
+        } else {
+            Vec2 impact = LoicWeapon.clampAimPoint(loic.x, loic.y, rawAimX, rawAimY, attackRange, Tmp.v1);
+            float ix = impact.x, iy = impact.y;
+            boolean clamped = Mathf.dst2(rawAimX, rawAimY, ix, iy) > 4f;
+
+            // 炮口到实际落点的淡色虚线；若光标超射程，再补一段极淡虚线指示截断方向
+            drawWorldDashedLine(loic.x, loic.y, ix, iy, reticleCol, ready ? 0.52f : 0.30f, 1.25f * zoomScl, 14f * zoomScl);
+            if (clamped) {
+                drawWorldDashedLine(ix, iy, rawAimX, rawAimY, Color.gray, 0.26f, 1.0f * zoomScl, 12f * zoomScl);
+            }
+
+            // 10 格爆炸溅射范围预览圈
+            drawDashedCircle(ix, iy, splashRadius, ringCol, ready ? 0.55f : 0.28f, 1.35f * zoomScl, 32);
+
+            // 中心落点十字准星
+            float cr = 8.5f * zoomScl;
+            Draw.color(Color.black, 0.52f);
+            Lines.stroke(3.0f * zoomScl);
+            Lines.circle(ix, iy, 10f * zoomScl);
+            Draw.color(reticleCol, ready ? 0.94f : 0.60f);
+            Lines.stroke(1.6f * zoomScl);
+            Lines.circle(ix, iy, 10f * zoomScl);
+            Lines.line(ix - cr, iy, ix + cr, iy);
+            Lines.line(ix, iy - cr, ix, iy + cr);
+            Fill.circle(ix, iy, 2.0f * zoomScl);
+
+            if (!ready) {
+                drawWorldBadge((int) (ammo * 100f) + "%", ix, iy + 18f * zoomScl, Color.lightGray, 0.9f, zoomScl * 0.85f);
+            }
+        }
+
+        Lines.stroke(1f);
         Draw.reset();
+        Draw.z(prevZ);
+    }
+
+    /** 在世界画面绘制本队 LOIC 当前生效的手动优先打击标定（地面 14 格打击区或敌方低轨卫星锁定环） */
+    private static void drawLoicManualOrders(mindustry.game.Team viewerTeam, int hoveredId) {
+        arc.struct.Seq<SatelliteManager.SatelliteRecord> list = SatelliteManager.satellites(viewerTeam);
+        if (list == null || list.isEmpty()) return;
+        float zoomScl = cameraWorldScale();
+        float prevZ = Draw.z();
+        boolean drewAny = false;
+
+        for (SatelliteManager.SatelliteRecord r : list) {
+            if (r.type != SatelliteLauncher.TYPE_ION) continue;
+            LoicWeapon.State st = LoicWeapon.peekState(r.unitId);
+            if (st == null || !st.hasManualOrder()) continue;
+            Unit loic = Groups.unit.getByID(r.unitId);
+            boolean emphasized = (r.unitId == hoveredId) || pinnedUnits.contains(r.unitId);
+
+            if (!drewAny) {
+                Draw.z(Layer.overlayUI + 1.2f);
+                drewAny = true;
+            }
+
+            if (st.hasManualGround()) {
+                float tx = st.manualTargetX, ty = st.manualTargetY;
+                float pulse = 1f + 0.12f * Mathf.sin(Time.time * 0.14f);
+                float rot = (Time.time * 0.9f) % 360f;
+                float alpha = emphasized ? 0.90f : 0.62f;
+
+                drawDashedCircle(tx, ty, LoicWeapon.MANUAL_ZONE_RADIUS, ATTACK_COLOR,
+                        emphasized ? 0.55f : 0.30f, (emphasized ? 1.5f : 1.1f) * zoomScl, 32);
+
+                Draw.color(Color.black, alpha * 0.5f);
+                Lines.stroke(3.2f * zoomScl);
+                Lines.circle(tx, ty, 11f * zoomScl * pulse);
+
+                Draw.color(ATTACK_COLOR, alpha);
+                Lines.stroke(1.8f * zoomScl);
+                Lines.circle(tx, ty, 11f * zoomScl * pulse);
+                Lines.arc(tx, ty, 16f * zoomScl, 0.18f, rot);
+                Lines.arc(tx, ty, 16f * zoomScl, 0.18f, rot + 180f);
+
+                float cr = 7.5f * zoomScl;
+                Lines.line(tx - cr, ty, tx + cr, ty);
+                Lines.line(tx, ty - cr, tx, ty + cr);
+                Fill.circle(tx, ty, 2.2f * zoomScl);
+
+                if (emphasized && loic != null && loic.isValid()) {
+                    drawWorldDashedLine(loic.x, loic.y, tx, ty, ATTACK_COLOR, 0.65f, 1.4f * zoomScl, 10f * zoomScl);
+                }
+                drawWorldBadge("LOIC", tx, ty + 20f * zoomScl, ATTACK_COLOR, alpha, zoomScl * 0.85f);
+            } else if (st.hasManualUnit()) {
+                Unit tu = Groups.unit.getByID(st.manualTargetUnitId);
+                if (tu == null || !tu.isValid()) continue;
+                // 严格遵守定位器迷雾边界：敌星未被本队定位器上报时不绘制世界锁定标
+                if (tu.team != viewerTeam && !SatelliteIntel.isReported(viewerTeam, tu, Time.time)) continue;
+
+                float tx = tu.x, ty = tu.y;
+                float pulse = 1f + 0.15f * Mathf.sin(Time.time * 0.18f);
+                float alpha = emphasized ? 0.95f : 0.72f;
+
+                Draw.color(Color.black, alpha * 0.5f);
+                Lines.stroke(3.2f * zoomScl);
+                Lines.poly(tx, ty, 4, 15f * zoomScl * pulse, 0f);
+                Draw.color(ATTACK_COLOR, alpha);
+                Lines.stroke(1.8f * zoomScl);
+                Lines.poly(tx, ty, 4, 15f * zoomScl * pulse, 0f);
+                Lines.circle(tx, ty, 10.5f * zoomScl);
+
+                if (emphasized && loic != null && loic.isValid()) {
+                    drawWorldDashedLine(loic.x, loic.y, tx, ty, ATTACK_COLOR, 0.72f, 1.5f * zoomScl, 10f * zoomScl);
+                }
+                drawWorldBadge("LOIC", tx, ty + 20f * zoomScl, ATTACK_COLOR, alpha, zoomScl * 0.85f);
+            }
+        }
+
+        if (drewAny) {
+            Lines.stroke(1f);
+            Draw.reset();
+            Draw.z(prevZ);
+        }
+    }
+
+    private static void drawWorldDashedLine(float x1, float y1, float x2, float y2,
+                                            Color col, float alpha, float stroke, float dashLen) {
+        float dist = Mathf.dst(x1, y1, x2, y2);
+        if (dist < 4f || dashLen <= 0f) return;
+        int segs = Math.max(2, (int) (dist / dashLen));
+        Lines.stroke(stroke);
+        Draw.color(col, alpha);
+        for (int i = 0; i < segs; i += 2) {
+            float f0 = i / (float) segs;
+            float f1 = Math.min(1f, (i + 1) / (float) segs);
+            Lines.line(Mathf.lerp(x1, x2, f0), Mathf.lerp(y1, y2, f0),
+                    Mathf.lerp(x1, x2, f1), Mathf.lerp(y1, y2, f1));
+        }
+    }
+
+    /** 鼠标下最近的己方卫星（缩放自适应判定窗，拉远全图也能顺手悬停；过滤敌方防航迹泄露） */
+    static Unit pick() {
+        if (Vars.state == null || Vars.state.isMenu() || Vars.world == null) return null;
+        mindustry.game.Team viewerTeam = Vars.player == null ? null : Vars.player.team();
+        Vec2 m = Core.input.mouseWorld();
+        float zoomPad = 14f * cameraWorldScale();
+        Unit best = null;
+        float bestDst = Float.MAX_VALUE;
+        for (Unit u : Groups.unit) {
+            if (!canPreview(u, viewerTeam)) continue;
+            float pad = Math.max(u.type.hitSize / 2f + HOVER_PAD, zoomPad);
+            float dst = Mathf.dst(m.x, m.y, u.x, u.y);
+            if (dst > pad || dst >= bestDst) continue;
+            bestDst = dst;
+            best = u;
+        }
+        return best;
+    }
+
+    static void drawTrajectory(SatelliteManager.SatelliteRecord r, Unit unit, boolean pinned, boolean hovered) {
+        int orbit = r.orbit;
+        if (Vars.world == null || Vars.world.unitWidth() <= 0 || Vars.world.unitHeight() <= 0) return;
+
+        float w = Vars.world.unitWidth(), h = Vars.world.unitHeight();
+        float inset = SatelliteManager.scanInset(orbit);
+        float u0 = SatelliteManager.scanU(r);
+        float x0 = SatelliteManager.scanX(r), y0 = SatelliteManager.scanY(r);
+        float zoomScl = cameraWorldScale();
+
+        float prevZ = Draw.z();
+        Draw.z(Layer.overlayUI + 1f);
+
+        boolean loic = (unit != null && unit.type == SatelliteUnits.ionLeo)
+                || r.type == SatelliteLauncher.TYPE_ION;
+        Color futureCol = loic ? Tmp.c3.set(FUTURE_COLOR).lerp(ATTACK_COLOR, 0.35f) : FUTURE_COLOR;
+
+        if (orbit != SatelliteConsole.ORBIT_GEO) {
+            float duPerSecond = 60f / SatelliteManager.orbitPeriod(orbit);
+            float baseAlpha = hovered ? 1.0f : 0.86f;
+            portalCount = 0;
+
+            // 1) 过去段（-50s ~ 0s）：冷色虚线 + 暗底描边 + 远端自然淡出
+            drawWorldSegment(orbit, u0, -PREVIEW_SECONDS, 0f, duPerSecond, w, h, inset,
+                    PAST_COLOR, (pinned && !hovered ? 0.50f : 0.62f) * baseAlpha, true, zoomScl, false);
+
+            // 2) 未来段（0s ~ +50s）：暖色实线 + 暗底描边 + 远端自然淡出 + 收集边缘穿越点
+            drawWorldSegment(orbit, u0, 0f, PREVIEW_SECONDS, duPerSecond, w, h, inset,
+                    futureCol, (pinned && !hovered ? 0.85f : 0.96f) * baseAlpha, false, zoomScl, true);
+
+            // 3) 未来轨迹上的流动方向脉冲（3 秒一轮从 t=0 滑向 t=+50s，一眼读清运动方向与相对速度）
+            drawFlowPulse(orbit, u0, duPerSecond, w, h, inset, futureCol, baseAlpha, zoomScl);
+
+            // 4) 10 秒时间刻度节点 + 切线方向箭头 + 时间标牌（悬停全标 +10..+50s，纯钉选精简标 +20/+40s）
+            drawTimeMilestones(orbit, u0, duPerSecond, w, h, inset, futureCol, baseAlpha, hovered, zoomScl);
+
+            // 5) 地图边缘回绕进出传送标（仅未来穿越，标注精确跨界时刻）
+            drawWrapPortals(futureCol, baseAlpha, hovered, zoomScl);
+
+            // 6) 信号覆盖圆（t=0 实线战术圈 + 悬停时追加 t=+25s 虚线前瞻足迹圈）
+            if (!loic) {
+                float covR = SatelliteManager.coverageRadius(orbit);
+                drawTacticalCircle(x0, y0, covR, RANGE_COLOR, (pinned && !hovered ? 0.44f : 0.58f),
+                        1.4f * zoomScl, true, zoomScl);
+                if (hovered) {
+                    float uFut = u0 + FUTURE_FOOTPRINT_SEC * duPerSecond;
+                    float fx = SatelliteManager.scanXAt(orbit, uFut, w, inset);
+                    float fy = SatelliteManager.scanYAt(orbit, uFut, h, inset);
+                    float fPres = SatelliteManager.presence(orbit, uFut);
+                    if (fPres > 0.15f) {
+                        drawDashedCircle(fx, fy, covR, RANGE_COLOR, 0.28f * fPres, 1.1f * zoomScl, 36);
+                    }
+                }
+            }
+        } else {
+            // GEO 地球静止轨道：专属定点锁相双弧准星
+            drawGeoReticle(x0, y0, pinned, hovered, zoomScl);
+        }
+
+        // 7) LOIC 武器攻击范围（t=0 红色双层圈 + 悬停时追加 t=+25s 前瞻虚线打击圈）
+        if (loic) {
+            float attackRange = SatelliteUnits.ION_RANGE_TILES * 8f;
+            drawTacticalCircle(x0, y0, attackRange, ATTACK_COLOR, pinned && !hovered ? 0.72f : 0.88f,
+                    2.0f * zoomScl, false, zoomScl);
+            Draw.color(ATTACK_COLOR, 0.30f);
+            Lines.stroke(1.0f * zoomScl);
+            Lines.circle(x0, y0, Math.max(4f, attackRange - 3.5f * zoomScl));
+            if (hovered && orbit != SatelliteConsole.ORBIT_GEO) {
+                float duPerSecond = 60f / SatelliteManager.orbitPeriod(orbit);
+                float uFut = u0 + FUTURE_FOOTPRINT_SEC * duPerSecond;
+                float fx = SatelliteManager.scanXAt(orbit, uFut, w, inset);
+                float fy = SatelliteManager.scanYAt(orbit, uFut, h, inset);
+                float fPres = SatelliteManager.presence(orbit, uFut);
+                if (fPres > 0.15f) {
+                    drawDashedCircle(fx, fy, attackRange, ATTACK_COLOR, 0.38f * fPres, 1.25f * zoomScl, 40);
+                }
+            }
+        }
+
+        // 8) 当前位置中心标环 + 卫星紧凑身份标牌
+        Draw.color(Color.black, 0.55f);
+        Lines.stroke(3.4f * zoomScl);
+        Lines.circle(x0, y0, (pinned ? 9.5f : 7.5f) * zoomScl);
+        Draw.color(pinned ? futureCol : Color.white, 1f);
+        Lines.stroke(1.9f * zoomScl);
+        Lines.circle(x0, y0, (pinned ? 9.5f : 7.5f) * zoomScl);
+        if (pinned) {
+            Draw.color(Color.white, 0.95f);
+            Lines.stroke(1.1f * zoomScl);
+            Lines.poly(x0, y0, 4, 13.5f * zoomScl, 45f);
+        }
+
+        if (hovered) {
+            String orbitShort = SatelliteConsole.orbitKeyShort(orbit);
+            String tag;
+            if (loic) {
+                LoicWeapon.State st = LoicWeapon.peekState(r.unitId);
+                int ammo = st == null ? (int) SatelliteUnits.ION_MAGAZINE : (int) st.ammo;
+                tag = "LOIC · " + ammo + "/" + (int) SatelliteUnits.ION_MAGAZINE + (pinned ? " [PIN]" : "");
+            } else {
+                String code = (r.code == null || r.code.isEmpty()) ? "----" : r.code;
+                tag = orbitShort + " · " + code + (pinned ? " [PIN]" : "");
+            }
+            drawWorldBadge(tag, x0, y0 + 18f * zoomScl, loic ? ATTACK_COLOR : futureCol, 0.95f, zoomScl);
+        }
+
+        Lines.stroke(1f);
+        Draw.reset();
+        Draw.z(prevZ);
+    }
+
+    /** 绘制带暗底对比描边、时间衰减渐变、虚/实区分且精确贴边回绕的轨迹段 */
+    private static void drawWorldSegment(int orbit, float u0, float fromSec, float toSec,
+                                         float duPerSecond, float w, float h, float inset,
+                                         Color color, float alpha, boolean dashed,
+                                         float zoomScl, boolean recordPortals) {
+        final float fgBase = (dashed ? 1.55f : 2.1f) * zoomScl;
+        final float bgExtra = 1.9f * zoomScl;
+
+        WrapConsumer wrapCb = recordPortals ? (ex, ey, nx, ny, tCross, wrapX) -> {
+            if (portalCount < portalBuf.length) {
+                WrapPortal p = portalBuf[portalCount++];
+                p.exitX = ex;
+                p.exitY = ey;
+                p.entryX = nx;
+                p.entryY = ny;
+                p.tCross = tCross;
+                p.future = true;
+                p.wrapX = wrapX;
+            }
+        } : null;
+
+        // Pass 1: 暗色对比衬底（保证亮地形上也清晰可读）
+        sampleTrack(orbit, u0, fromSec, toSec, SAMPLE_STEP, duPerSecond, w, h, inset,
+                (x1, y1, x2, y2, tMid, uMid, pres, idx) -> {
+                    if (dashed && (idx & 1) == 1) return;
+                    float visFade = 0.22f + 0.78f * pres;
+                    float taper = horizonAlpha(tMid, PREVIEW_SECONDS);
+                    float a = alpha * visFade * taper;
+                    if (a < 0.04f) return;
+                    Draw.color(Color.black, a * 0.48f);
+                    Lines.stroke(fgBase * (0.72f + 0.28f * taper) + bgExtra);
+                    Lines.line(x1, y1, x2, y2);
+                }, wrapCb);
+
+        // Pass 2: 彩色前景轨迹
+        sampleTrack(orbit, u0, fromSec, toSec, SAMPLE_STEP, duPerSecond, w, h, inset,
+                (x1, y1, x2, y2, tMid, uMid, pres, idx) -> {
+                    if (dashed && (idx & 1) == 1) return;
+                    float visFade = 0.22f + 0.78f * pres;
+                    float taper = horizonAlpha(tMid, PREVIEW_SECONDS);
+                    float a = alpha * visFade * taper;
+                    if (a < 0.04f) return;
+                    Draw.color(color, a);
+                    Lines.stroke(fgBase * (0.72f + 0.28f * taper));
+                    Lines.line(x1, y1, x2, y2);
+                }, null);
+    }
+
+    /** 沿未来轨迹匀速前行的方向脉冲光点（2 个错相光团，直观展示航向与飞行速度） */
+    private static void drawFlowPulse(int orbit, float u0, float duPerSecond,
+                                      float w, float h, float inset,
+                                      Color col, float alpha, float zoomScl) {
+        float phase = (Time.time / 180f) % 1f; // 每 3 秒完整扫过 +50s 窗口
+        for (int k = 0; k < 2; k++) {
+            float p = (phase + k * 0.5f) % 1f;
+            float t = p * PREVIEW_SECONDS;
+            float u = u0 + t * duPerSecond;
+            float px = SatelliteManager.scanXAt(orbit, u, w, inset);
+            float py = SatelliteManager.scanYAt(orbit, u, h, inset);
+            float pres = SatelliteManager.presence(orbit, u);
+            float env = Mathf.sin(p * Mathf.pi); // 首尾柔和淡入淡出
+            float a = alpha * (0.25f + 0.75f * pres) * env;
+            if (a < 0.06f) continue;
+
+            float ang = OrbitSatelliteController.tangentAngle(orbit, u, w, h, inset);
+            Draw.color(col, a * 0.42f);
+            Fill.circle(px, py, 5.2f * zoomScl);
+            Draw.color(Color.white, a * 0.95f);
+            drawChevron(px, py, ang, 4.4f * zoomScl, 1.6f * zoomScl);
+        }
+    }
+
+    /** 在 +10s / +20s / +30s / +40s / +50s 绘制切线方向箭头与时间标牌 */
+    private static void drawTimeMilestones(int orbit, float u0, float duPerSecond,
+                                           float w, float h, float inset,
+                                           Color col, float alpha, boolean hovered, float zoomScl) {
+        for (float t = TIME_TICK_INTERVAL; t <= PREVIEW_SECONDS + 0.01f; t += TIME_TICK_INTERVAL) {
+            float u = u0 + t * duPerSecond;
+            float px = SatelliteManager.scanXAt(orbit, u, w, inset);
+            float py = SatelliteManager.scanYAt(orbit, u, h, inset);
+            float pres = SatelliteManager.presence(orbit, u);
+            float taper = horizonAlpha(t, PREVIEW_SECONDS);
+            float a = alpha * (0.30f + 0.70f * pres) * Math.max(0.45f, taper);
+            float ang = OrbitSatelliteController.tangentAngle(orbit, u, w, h, inset);
+
+            // 暗衬 + 彩色方向箭头（指向前进切线）
+            Draw.color(Color.black, a * 0.6f);
+            drawChevron(px, py, ang, 5.6f * zoomScl, 3.0f * zoomScl);
+            Draw.color(col, a);
+            drawChevron(px, py, ang, 5.6f * zoomScl, 1.7f * zoomScl);
+
+            // 刻度白芯小点
+            Draw.color(Color.white, a * 0.9f);
+            Fill.circle(px, py, 1.8f * zoomScl);
+
+            // 悬停显示全部 +10s..+50s；纯钉选仅显示 +20s / +40s 保持画面清爽
+            int sec = Math.round(t);
+            boolean showText = hovered || (sec == 20 || sec == 40);
+            if (showText && pres > 0.08f) {
+                // 沿轨道法线方向偏移文字，避免压线
+                float normalAng = ang + 90f;
+                float off = 11.5f * zoomScl;
+                float lx = Mathf.clamp(px + Angles.trnsx(normalAng, off), 18f * zoomScl, w - 18f * zoomScl);
+                float ly = Mathf.clamp(py + Angles.trnsy(normalAng, off), 12f * zoomScl, h - 12f * zoomScl);
+                drawWorldBadge("+" + sec + "s", lx, ly, col, a * 0.95f, zoomScl * 0.88f);
+            }
+        }
+    }
+
+    /** 绘制未来轨迹跨越地图边界的离场/重入传送标 */
+    private static void drawWrapPortals(Color col, float alpha, boolean hovered, float zoomScl) {
+        for (int i = 0; i < portalCount; i++) {
+            WrapPortal p = portalBuf[i];
+            float exitAng = p.wrapX ? 0f : 90f;
+            float entryAng = p.wrapX ? 0f : 90f;
+            float insetOff = 5f * zoomScl;
+
+            // 离场边界标（向右/向上指向边界外）
+            float ex = p.wrapX ? p.exitX - insetOff : p.exitX;
+            float ey = p.wrapX ? p.exitY : p.exitY - insetOff;
+            Draw.color(Color.black, alpha * 0.6f);
+            drawChevron(ex, ey, exitAng, 6.2f * zoomScl, 3.2f * zoomScl);
+            Draw.color(col, alpha * 0.92f);
+            drawChevron(ex, ey, exitAng, 6.2f * zoomScl, 1.8f * zoomScl);
+
+            // 重入边界标（从对侧边界向图内进入）
+            float nx = p.wrapX ? p.entryX + insetOff : p.entryX;
+            float ny = p.wrapX ? p.entryY : p.entryY + insetOff;
+            Draw.color(Color.black, alpha * 0.6f);
+            drawChevron(nx, ny, entryAng, 6.2f * zoomScl, 3.2f * zoomScl);
+            Draw.color(Color.white, alpha * 0.95f);
+            drawChevron(nx, ny, entryAng, 6.2f * zoomScl, 1.8f * zoomScl);
+
+            if (hovered) {
+                int sec = Math.max(1, Math.round(p.tCross));
+                String tag = "»+" + sec + "s";
+                float tx1 = p.wrapX ? ex - 18f * zoomScl : ex;
+                float ty1 = p.wrapX ? ey + 10f * zoomScl : ey - 12f * zoomScl;
+                drawWorldBadge(tag, tx1, ty1, col, alpha * 0.9f, zoomScl * 0.82f);
+
+                float tx2 = p.wrapX ? nx + 18f * zoomScl : nx;
+                float ty2 = p.wrapX ? ny + 10f * zoomScl : ny + 12f * zoomScl;
+                drawWorldBadge("«+" + sec + "s", tx2, ty2, Color.white, alpha * 0.9f, zoomScl * 0.82f);
+            }
+        }
+    }
+
+    /** GEO 定点轨道悬停/钉选准星：旋转双向弧段 + 十字刻度 */
+    private static void drawGeoReticle(float x0, float y0, boolean pinned, boolean hovered, float zoomScl) {
+        float rot = (Time.time * 0.65f) % 360f;
+        float rOuter = (pinned ? 22f : 18f) * zoomScl;
+        float rInner = (pinned ? 14f : 11.5f) * zoomScl;
+        Color c = pinned ? FUTURE_COLOR : RANGE_COLOR;
+        float a = hovered ? 0.92f : 0.72f;
+
+        Draw.color(Color.black, a * 0.45f);
+        Lines.stroke(3.0f * zoomScl);
+        Lines.arc(x0, y0, rOuter, 0.22f, rot);
+        Lines.arc(x0, y0, rOuter, 0.22f, rot + 180f);
+
+        Draw.color(c, a);
+        Lines.stroke(1.6f * zoomScl);
+        Lines.arc(x0, y0, rOuter, 0.22f, rot);
+        Lines.arc(x0, y0, rOuter, 0.22f, rot + 180f);
+
+        Draw.color(Color.white, a * 0.75f);
+        Lines.stroke(1.1f * zoomScl);
+        Lines.arc(x0, y0, rInner, 0.20f, -rot * 1.4f + 90f);
+        Lines.arc(x0, y0, rInner, 0.20f, -rot * 1.4f + 270f);
+
+        // 四向短标尺
+        float tickLen = 4.5f * zoomScl;
+        Draw.color(c, a * 0.85f);
+        Lines.stroke(1.3f * zoomScl);
+        for (int q = 0; q < 4; q++) {
+            float ang = q * 90f;
+            Lines.lineAngle(x0 + Angles.trnsx(ang, rOuter + 1.5f * zoomScl),
+                    y0 + Angles.trnsy(ang, rOuter + 1.5f * zoomScl), ang, tickLen);
+        }
+    }
+
+    /** 战术范围圈：淡底填充 + 暗衬外环 + 亮色主环 + 四向短刻度 */
+    private static void drawTacticalCircle(float cx, float cy, float radius, Color col,
+                                           float alpha, float stroke, boolean softFill, float zoomScl) {
+        if (softFill) {
+            Draw.color(col, alpha * 0.08f);
+            Fill.circle(cx, cy, radius);
+        }
+        Draw.color(Color.black, alpha * 0.35f);
+        Lines.stroke(stroke + 1.4f * zoomScl);
+        Lines.circle(cx, cy, radius);
+
+        Draw.color(col, alpha);
+        Lines.stroke(stroke);
+        Lines.circle(cx, cy, radius);
+
+        // 四向内缩短刻度，强化雷达测距观感
+        float tick = Math.min(10f * zoomScl, radius * 0.12f);
+        Lines.stroke(stroke * 0.9f);
+        for (int q = 0; q < 4; q++) {
+            float ang = q * 90f;
+            Lines.lineAngle(cx + Angles.trnsx(ang, radius), cy + Angles.trnsy(ang, radius), ang + 180f, tick);
+        }
+    }
+
+    /** 绘制虚线圆（用于前瞻足迹 / 发射预览覆盖范围） */
+    public static void drawDashedCircle(float cx, float cy, float radius, Color col,
+                                        float alpha, float stroke, int dashes) {
+        if (radius <= 0.5f || alpha <= 0.01f || dashes < 4) return;
+        float stepDeg = 360f / dashes;
+        float arcFrac = (stepDeg * 0.52f) / 360f;
+        Lines.stroke(stroke);
+        Draw.color(col, alpha);
+        for (int i = 0; i < dashes; i++) {
+            Lines.arc(cx, cy, radius, arcFrac, i * stepDeg);
+        }
+    }
+
+    /** 绘制指向 angleDeg 的 V 形方向箭头 */
+    public static void drawChevron(float cx, float cy, float angleDeg, float size, float stroke) {
+        Lines.stroke(stroke);
+        float tipX = cx + Angles.trnsx(angleDeg, size * 0.55f);
+        float tipY = cy + Angles.trnsy(angleDeg, size * 0.55f);
+        float lx = tipX + Angles.trnsx(angleDeg + 142f, size);
+        float ly = tipY + Angles.trnsy(angleDeg + 142f, size);
+        float rx = tipX + Angles.trnsx(angleDeg - 142f, size);
+        float ry = tipY + Angles.trnsy(angleDeg - 142f, size);
+        Lines.line(lx, ly, tipX, tipY);
+        Lines.line(rx, ry, tipX, tipY);
+    }
+
+    /** 世界空间紧凑战术标牌（暗底微框 + 描边字，保证各种地形清晰不糊） */
+    private static void drawWorldBadge(String text, float cx, float cy, Color col, float alpha, float zoomScl) {
+        if (text == null || text.isEmpty() || Fonts.outline == null) return;
+        Color prevColor = Tmp.c2.set(Fonts.outline.getColor());
+        float prevSX = Fonts.outline.getData().scaleX;
+        float prevSY = Fonts.outline.getData().scaleY;
+        boolean prevInt = Fonts.outline.usesIntegerPositions();
+
+        float fontScale = Mathf.clamp(0.24f * zoomScl, 0.16f, 0.85f);
+        try {
+            Fonts.outline.setUseIntegerPositions(false);
+            Fonts.outline.getData().setScale(fontScale);
+            labelLayout.setText(Fonts.outline, text);
+            float bw = labelLayout.width + 5f * zoomScl;
+            float bh = labelLayout.height + 3.2f * zoomScl;
+
+            Draw.color(0.04f, 0.07f, 0.11f, alpha * 0.72f);
+            Fill.rect(cx, cy, bw, bh);
+            Draw.color(col, alpha * 0.55f);
+            Lines.stroke(0.9f * zoomScl);
+            Lines.rect(cx - bw * 0.5f, cy - bh * 0.5f, bw, bh);
+
+            Fonts.outline.setColor(col.r, col.g, col.b, alpha);
+            Fonts.outline.draw(text, cx - labelLayout.width * 0.5f, cy + labelLayout.height * 0.5f, Align.left);
+        } finally {
+            Fonts.outline.setColor(prevColor);
+            Fonts.outline.getData().setScale(prevSX, prevSY);
+            Fonts.outline.setUseIntegerPositions(prevInt);
+        }
     }
 }

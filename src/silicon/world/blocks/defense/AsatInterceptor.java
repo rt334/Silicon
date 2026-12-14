@@ -92,6 +92,77 @@ public class AsatInterceptor extends Turret {
     /** 取得新目标时锁定标记的持续时长（tick；60 tick = 1 秒） */
     public float acquireTicks = 36f;
 
+    /** 目标优先级常量：0=优先LOIC（默认），1=残血优先，2=最近优先，3=低轨优先 */
+    public static final int PRIORITY_LOIC = 0;
+    public static final int PRIORITY_LOWEST_HP = 1;
+    public static final int PRIORITY_NEAREST = 2;
+    public static final int PRIORITY_LOW_ORBIT = 3;
+    public static final int PRIORITY_COUNT = 4;
+
+    public static int clampPriority(int p) {
+        return (p >= 0 && p < PRIORITY_COUNT) ? p : PRIORITY_LOIC;
+    }
+
+    public static String priorityKey(int p) {
+        return "block.silicon-asat-interceptor.priority." + clampPriority(p);
+    }
+
+    public static String priorityShortKey(int p) {
+        return "block.silicon-asat-interceptor.priority.short." + clampPriority(p);
+    }
+
+    /** 轨道低优先排序权重：LEO/SSO(低轨)=0，MEO(中轨)=1，GEO(高轨)=2，其它=3 */
+    private static int orbitRank(Unit u) {
+        int orbit = SatelliteUnits.orbitOf(u);
+        if (orbit == silicon.world.blocks.satellite.SatelliteConsole.ORBIT_LEO
+                || orbit == silicon.world.blocks.satellite.SatelliteConsole.ORBIT_SSO) return 0;
+        if (orbit == silicon.world.blocks.satellite.SatelliteConsole.ORBIT_MEO) return 1;
+        if (orbit == silicon.world.blocks.satellite.SatelliteConsole.ORBIT_GEO) return 2;
+        return 3;
+    }
+
+    /**
+     * 纯目标优先级比较器：返回负数表示 {@code a} 比 {@code b} 更优先被拦截。
+     * 所有策略均带确定性次级条件与 {@code unitId} 兜底，防止多目标同分时抖动切换。
+     */
+    public static int compareTargets(Unit a, Unit b, float ox, float oy, int priority) {
+        if (a == b) return 0;
+        if (a == null) return 1;
+        if (b == null) return -1;
+        float da2 = Mathf.dst2(ox, oy, a.x, a.y);
+        float db2 = Mathf.dst2(ox, oy, b.x, b.y);
+        boolean aLoic = a.type == SatelliteUnits.ionLeo;
+        boolean bLoic = b.type == SatelliteUnits.ionLeo;
+
+        switch (clampPriority(priority)) {
+            case PRIORITY_LOIC -> {
+                if (aLoic != bLoic) return aLoic ? -1 : 1;
+                int c = Float.compare(da2, db2);
+                if (c != 0) return c;
+            }
+            case PRIORITY_LOWEST_HP -> {
+                int c = Float.compare(a.health, b.health);
+                if (c != 0) return c;
+                c = Float.compare(da2, db2);
+                if (c != 0) return c;
+            }
+            case PRIORITY_NEAREST -> {
+                int c = Float.compare(da2, db2);
+                if (c != 0) return c;
+                c = Float.compare(a.health, b.health);
+                if (c != 0) return c;
+            }
+            case PRIORITY_LOW_ORBIT -> {
+                int c = Integer.compare(orbitRank(a), orbitRank(b));
+                if (c != 0) return c;
+                if (aLoic != bLoic) return aLoic ? -1 : 1;
+                c = Float.compare(da2, db2);
+                if (c != 0) return c;
+            }
+        }
+        return Integer.compare(a.id, b.id);
+    }
+
     /** 发射瞬间炮口爆燃 + 双侧等离子泄压 + 冲击环特效 */
     public static final Effect ASAT_MUZZLE_FX = new Effect(20f, 96f, e -> {
         float fout = e.fout();
@@ -334,17 +405,45 @@ public class AsatInterceptor extends Turret {
                 moves.add(new DrawPart.PartMove(PartProgress.recoil, 0.35f, -0.5f, -2.5f));
             }});
         }};
-        // 面板保留（只读状态 + 信号绑定），情报不再按队伍自动共享：必须绑定与定位器相同的编码
+        // 面板保留（只读状态 + 信号绑定 + 目标优先级），情报不再按队伍自动共享：必须绑定与定位器相同的编码
         configurable = true;
         config(String.class, (AsatInterceptorBuild b, String value) -> {
             if (value == null || value.isEmpty()) {
                 b.selectedSignal = null;
+                return;
+            }
+            // 支持蓝图复合格式 "CODE|PRIO"（或 "|PRIO"）以及旧版纯 "CODE"
+            int sep = value.indexOf('|');
+            if (sep >= 0) {
+                String codePart = value.substring(0, sep);
+                String prioPart = value.substring(sep + 1);
+                if (codePart.isEmpty()) {
+                    b.selectedSignal = null;
+                } else if (silicon.world.meta.Signal.isValidCode(codePart)) {
+                    b.selectedSignal = codePart;
+                }
+                try {
+                    b.targetPriority = clampPriority(Integer.parseInt(prioPart));
+                } catch (NumberFormatException ignored) {
+                }
             } else if (silicon.world.meta.Signal.isValidCode(value)) {
                 b.selectedSignal = value;
             }
         });
-        configClear((AsatInterceptorBuild b) -> b.selectedSignal = null);
+        config(Integer.class, (AsatInterceptorBuild b, Integer prio) -> {
+            if (prio != null) b.targetPriority = clampPriority(prio);
+        });
+        configClear((AsatInterceptorBuild b) -> {
+            b.selectedSignal = null;
+            b.targetPriority = PRIORITY_LOIC;
+        });
         consumePower(600f / 60f);
+    }
+
+    @Override
+    public void placeEnded(mindustry.world.Tile tile, Unit builder, int rotation, Object config) {
+        super.placeEnded(tile, builder, rotation, config);
+        silicon.util.SignalAutoBind.autoBindOnPlace(tile.build, config);
     }
 
     /**
@@ -399,6 +498,8 @@ public class AsatInterceptor extends Turret {
     public class AsatInterceptorBuild extends TurretBuild {
         /** 绑定的信号编码（null = 未绑定，此时没有目标：情报不再按队伍自动共享） */
         public String selectedSignal = null;
+        /** 目标优先策略（0=优先LOIC，1=残血，2=最近，3=低轨） */
+        public int targetPriority = PRIORITY_LOIC;
         /** 已经锁定当前目标的时间（tick）；换目标或丢失即归零 */
         public float lockTimer = 0f;
         /** 最近一次"取得新目标"的时间（Time.time，单位 tick；绘制锁定标记用） */
@@ -518,18 +619,15 @@ public class AsatInterceptor extends Turret {
             }
             Seq<Unit> intel = SatelliteIntel.get(team, selectedSignal, Time.time);
             Unit best = null;
-            float bestDst = Float.MAX_VALUE;
             float range = range();
             int count = 0;
             for (Unit u : intel) {
                 if (!u.isValid() || u.team == Team.derelict) continue;
                 // 沙盒自测放宽：只放行靶标卫星（satellite-target），不放行本队真正的在轨卫星
                 if (u.team == team && !SatelliteManager.isSandboxTarget(u)) continue;
-                float dst = Mathf.dst(x, y, u.x, u.y);
-                if (dst > range) continue;
+                if (Mathf.dst(x, y, u.x, u.y) > range) continue;
                 count++;
-                if (dst < bestDst) {
-                    bestDst = dst;
+                if (best == null || compareTargets(u, best, x, y, targetPriority) < 0) {
                     best = u;
                 }
             }
@@ -565,12 +663,6 @@ public class AsatInterceptor extends Turret {
             return SatelliteIntel.get(team, selectedSignal, Time.time).contains(u);
         }
 
-        /** 供蓝图/复制粘贴带走绑定的信号编码（情报链路是整座塔的核心配置） */
-        @Override
-        public Object config() {
-            return selectedSignal == null || selectedSignal.isEmpty() ? null : selectedSignal;
-        }
-
         @Override
         public void changeTeam(Team next) {
             target = null;
@@ -596,12 +688,11 @@ public class AsatInterceptor extends Turret {
             }
             lockTimer += delta();
             float needLock = lockTime();
-            // 锁定即将完成且电量充足时，播放一次轻微的原版蓄能提示音
+            // 锁定即将完成且电量充足时，播放定制锁定确认提示音（缺失时回退原版蓄能音）
             if (!chargeCuePlayed && lockTimer >= needLock * 0.65f && canAffordShot()) {
                 chargeCuePlayed = true;
-                if (!Vars.headless && Sounds.chargeLancer != null && Sounds.chargeLancer != Sounds.none) {
-                    Sounds.chargeLancer.at(x, y, Mathf.random(1.05f, 1.18f), 0.45f);
-                }
+                silicon.util.SiliconSounds.playOrFallback("asat-lock", Sounds.chargeLancer,
+                        x, y, Mathf.random(0.97f, 1.04f), 0.55f);
             }
             if (lockTimer < needLock) return;
             if (!canAffordShot()) return;
@@ -672,9 +763,8 @@ public class AsatInterceptor extends Turret {
             chargeCuePlayed = false;
 
             if (!Vars.headless) {
-                if (shootSound != null && shootSound != Sounds.none) {
-                    shootSound.at(mx, my, Mathf.random(0.92f, 1.08f), shootSoundVolume);
-                }
+                silicon.util.SiliconSounds.playOrFallback("asat-fire", shootSound,
+                        mx, my, Mathf.random(0.94f, 1.06f), shootSoundVolume);
                 Effect.shake(shake, shake * 3f, x, y);
             }
 
@@ -735,6 +825,9 @@ public class AsatInterceptor extends Turret {
             boolean wasAlive = u.isValid();
             u.damage(damagePerShot);
             boolean killed = wasAlive && !u.isValid();
+            if (wasAlive && !killed && u.isValid()) {
+                silicon.util.SatelliteAlerts.onSatelliteDamaged(u, damagePerShot, Time.time);
+            }
             triggerShotVisuals(wx, wy, killed);
         }
 
@@ -870,6 +963,23 @@ public class AsatInterceptor extends Turret {
                                         (int) (lockProgress() * 100f))
                                 : Core.bundle.get("block.silicon-asat-interceptor.ui.none"))
                         .color(Color.lightGray).pad(3f).row();
+                // 目标优先策略切换行（优先LOIC / 残血 / 最近 / 低轨）
+                t.table(prioRow -> {
+                    prioRow.add(Core.bundle.get("block.silicon-asat-interceptor.ui.priority"))
+                            .color(Color.lightGray).padRight(4f);
+                    for (int p = 0; p < PRIORITY_COUNT; p++) {
+                        final int mode = p;
+                        arc.scene.ui.TextButton pb = new arc.scene.ui.TextButton(
+                                Core.bundle.get(priorityShortKey(mode)), mindustry.ui.Styles.flatTogglet);
+                        pb.getLabel().setFontScale(0.84f);
+                        pb.update(() -> pb.setChecked(targetPriority == mode));
+                        pb.clicked(() -> {
+                            targetPriority = mode;
+                            configure(Integer.valueOf(mode));
+                        });
+                        prioRow.add(pb).height(28f).pad(1.5f).minWidth(52f);
+                    }
+                }).padTop(3f).padBottom(3f).row();
                 // 信号绑定：必须与定位器绑定同一编码才有情报
                 SignalBindUI.build(t, team, () -> selectedSignal, code -> {
                     selectedSignal = code;
@@ -878,16 +988,25 @@ public class AsatInterceptor extends Turret {
             });
         }
 
+        /** 供蓝图/复制粘贴带走绑定的信号编码与目标优先策略（默认策略下保持纯编码格式以兼容旧代码） */
+        @Override
+        public Object config() {
+            String sig = (selectedSignal == null || selectedSignal.isEmpty()) ? null : selectedSignal;
+            if (targetPriority == PRIORITY_LOIC) return sig;
+            return (sig == null ? "" : sig) + "|" + targetPriority;
+        }
+
         @Override
         public void write(arc.util.io.Writes write) {
             super.write(write);
             write.str(selectedSignal == null ? "" : selectedSignal);
+            write.b((byte) clampPriority(targetPriority));
         }
 
-        /** 存档版本：1 = 绑定的信号编码 */
+        /** 存档版本：1 = 绑定的信号编码；2 = 目标优先策略 */
         @Override
         public byte version() {
-            return 1;
+            return 2;
         }
 
         @Override
@@ -896,6 +1015,11 @@ public class AsatInterceptor extends Turret {
             if (revision >= 1) {
                 String s = read.str();
                 selectedSignal = s.isEmpty() ? null : s;
+            }
+            if (revision >= 2) {
+                targetPriority = clampPriority(read.b());
+            } else {
+                targetPriority = PRIORITY_LOIC;
             }
         }
     }

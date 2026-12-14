@@ -115,6 +115,12 @@ public class SatelliteLocator extends Block {
         consumePower(2000f / 60f);
     }
 
+    @Override
+    public void placeEnded(mindustry.world.Tile tile, Unit builder, int rotation, Object config) {
+        super.placeEnded(tile, builder, rotation, config);
+        silicon.util.SignalAutoBind.autoBindOnPlace(tile.build, config);
+    }
+
     public class SatelliteLocatorBuild extends Building {
         /** 是否向外发布情报（面板里可关；关掉后本队拦截塔在 3 秒内失去目标） */
         public boolean reporting = true;
@@ -168,6 +174,10 @@ public class SatelliteLocator extends Block {
             // 伤害与扣电仍被 isAuthority 挡在权威端。若只在权威端发布，联机时己方炮塔在客机屏幕上
             // 会是一副"不转向、不锁定、没有特效"的样子。
             SatelliteIntel.publish(team, selectedSignal, id, detected, Time.time);
+            // 敌方 LOIC 入侵节流告警（仅权威端触发，同队/单星 30 秒冷却）
+            if (detected.size > 0) {
+                silicon.util.SatelliteAlerts.onLocatorDetected(team, detected, Time.time);
+            }
             // 新目标出现时打一发扫描脉冲（数量增加即视为"发现"；持续不变不再重放，避免刷屏）
             if (detected.size > lastCount) pingAt = Time.time;
             lastCount = detected.size;

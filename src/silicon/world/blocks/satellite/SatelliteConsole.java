@@ -89,6 +89,37 @@ public class SatelliteConsole extends Block {
         s.attackSats = attackSats != 0;
     }
 
+    /** 客机收到主机下发的 LOIC 手动标定同步包时覆盖本地状态 */
+    public static void applyLoicTarget(int unitId, int mode, float p1, float p2) {
+        if (mode == LoicWeapon.MANUAL_GROUND) {
+            LoicWeapon.setManualGround(unitId, p1, p2);
+        } else if (mode == LoicWeapon.MANUAL_UNIT) {
+            LoicWeapon.setManualUnit(unitId, Math.round(p1));
+        } else {
+            LoicWeapon.clearManualTarget(unitId);
+        }
+    }
+
+    /** 主机将某颗 LOIC 的手动点名打击标定同步广播给同队全部在线客机（不泄漏给敌队） */
+    public static void broadcastLoicTarget(mindustry.game.Team team, int unitId, LoicWeapon.State s) {
+        if (Vars.net == null || !Vars.net.server() || team == null || s == null) return;
+        int mode = s.manualMode();
+        String payload;
+        if (mode == LoicWeapon.MANUAL_GROUND) {
+            payload = unitId + "|" + LoicWeapon.MANUAL_GROUND + "|"
+                    + Math.round(s.manualTargetX) + "|" + Math.round(s.manualTargetY);
+        } else if (mode == LoicWeapon.MANUAL_UNIT) {
+            payload = unitId + "|" + LoicWeapon.MANUAL_UNIT + "|" + s.manualTargetUnitId + "|0";
+        } else {
+            payload = unitId + "|" + LoicWeapon.MANUAL_NONE + "|0|0";
+        }
+        for (mindustry.gen.Player p : Groups.player) {
+            if (p.con != null && p.team() == team) {
+                Call.clientPacketReliable(p.con, "sat-loic-target", payload);
+            }
+        }
+    }
+
     /** 耗电（/秒，Mindustry 按 /60 tick 计）：100 电力/秒 */
     public static final float POWER_CONSUMPTION = 100f / 60f;
 
@@ -125,6 +156,12 @@ public class SatelliteConsole extends Block {
         // 发射轨道同步
         config(Integer.class, (SatelliteConsoleBuild b, Integer v) ->
                 b.selectedOrbit = Math.max(ORBIT_LEO, Math.min(ORBIT_SSO, v == null ? ORBIT_LEO : v)));
+    }
+
+    @Override
+    public void placeEnded(mindustry.world.Tile tile, mindustry.gen.Unit builder, int rotation, Object config) {
+        super.placeEnded(tile, builder, rotation, config);
+        silicon.util.SignalAutoBind.autoBindOnPlace(tile.build, config);
     }
 
     public class SatelliteConsoleBuild extends Building {
@@ -282,6 +319,170 @@ public class SatelliteConsole extends Block {
             rec.loicAutoFire = nextAuto;
             rec.loicAttackSats = nextSats;
             SatelliteManager.broadcastState(team);
+        }
+
+        /** 手动标定某颗 LOIC 的地面优先打击坐标（14 格半径）；权威端落盘并同步同队，客机发包请求 */
+        public boolean setLoicManualGround(int unitId, float wx, float wy) {
+            if (!enabled) {
+                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
+                return false;
+            }
+            SatelliteManager.SatelliteRecord rec = SatelliteManager.satellites(team).find(r -> r.unitId == unitId);
+            if (rec == null || rec.type != SatelliteLauncher.TYPE_ION) return false;
+            mindustry.gen.Unit su = Groups.unit.getByID(unitId);
+            if (su != null && su.team != team) return false;
+            if (Float.isNaN(wx) || Float.isNaN(wy) || Float.isInfinite(wx) || Float.isInfinite(wy)) return false;
+
+            float worldW = Vars.world == null ? wx : Math.max(8f, Vars.world.unitWidth());
+            float worldH = Vars.world == null ? wy : Math.max(8f, Vars.world.unitHeight());
+            float cx = arc.math.Mathf.clamp(wx, 0f, worldW);
+            float cy = arc.math.Mathf.clamp(wy, 0f, worldH);
+
+            LoicWeapon.State s = LoicWeapon.state(unitId);
+            if (Vars.net.active() && !SatelliteManager.isAuthority()) {
+                Call.serverPacketReliable("sat-loic-target", tileX() + "," + tileY() + "|" + unitId + "|"
+                        + LoicWeapon.MANUAL_GROUND + "|" + Math.round(cx) + "|" + Math.round(cy));
+                s.setManualGround(cx, cy);
+                return true;
+            }
+            s.setManualGround(cx, cy);
+            rec.loicManualMode = LoicWeapon.MANUAL_GROUND;
+            rec.loicManualX = cx;
+            rec.loicManualY = cy;
+            rec.loicManualUnitId = -1;
+            broadcastLoicTarget(team, unitId, s);
+            return true;
+        }
+
+        /** 手动点名某颗 LOIC 优先拦截指定敌方低轨卫星；若该 LOIC 未开启对星则同步启用 */
+        public boolean setLoicManualUnit(int unitId, int targetUnitId) {
+            if (!enabled) {
+                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
+                return false;
+            }
+            SatelliteManager.SatelliteRecord rec = SatelliteManager.satellites(team).find(r -> r.unitId == unitId);
+            if (rec == null || rec.type != SatelliteLauncher.TYPE_ION) return false;
+            mindustry.gen.Unit su = Groups.unit.getByID(unitId);
+            if (su != null && su.team != team) return false;
+
+            mindustry.gen.Unit tu = Groups.unit.getByID(targetUnitId);
+            if (tu == null || !tu.isValid() || tu.id == unitId || !LoicWeapon.isLowOrbitSatellite(tu)) return false;
+            if (tu.team == mindustry.game.Team.derelict) return false;
+            if (tu.team == team && !SatelliteManager.isSandboxTarget(tu)) return false;
+
+            LoicWeapon.State s = LoicWeapon.state(unitId);
+            if (Vars.net.active() && !SatelliteManager.isAuthority()) {
+                Call.serverPacketReliable("sat-loic-target", tileX() + "," + tileY() + "|" + unitId + "|"
+                        + LoicWeapon.MANUAL_UNIT + "|" + targetUnitId + "|0");
+                s.setManualUnit(targetUnitId);
+                s.attackSats = true;
+                return true;
+            }
+            s.setManualUnit(targetUnitId);
+            rec.loicManualMode = LoicWeapon.MANUAL_UNIT;
+            rec.loicManualX = Float.NaN;
+            rec.loicManualY = Float.NaN;
+            rec.loicManualUnitId = targetUnitId;
+            if (!s.attackSats) {
+                s.attackSats = true;
+                rec.loicAttackSats = true;
+                SatelliteManager.broadcastState(team);
+            }
+            broadcastLoicTarget(team, unitId, s);
+            return true;
+        }
+
+        /** 清除某颗 LOIC 的手动点名标定（恢复自由索敌） */
+        public void clearLoicManualTarget(int unitId) {
+            if (!enabled) {
+                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
+                return;
+            }
+            SatelliteManager.SatelliteRecord rec = SatelliteManager.satellites(team).find(r -> r.unitId == unitId);
+            if (rec == null || rec.type != SatelliteLauncher.TYPE_ION) return;
+            LoicWeapon.State s = LoicWeapon.state(unitId);
+            if (Vars.net.active() && !SatelliteManager.isAuthority()) {
+                Call.serverPacketReliable("sat-loic-target", tileX() + "," + tileY() + "|" + unitId + "|"
+                        + LoicWeapon.MANUAL_NONE + "|0|0");
+                s.clearManualTarget();
+                return;
+            }
+            s.clearManualTarget();
+            rec.loicManualMode = LoicWeapon.MANUAL_NONE;
+            rec.loicManualX = Float.NaN;
+            rec.loicManualY = Float.NaN;
+            rec.loicManualUnitId = -1;
+            broadcastLoicTarget(team, unitId, s);
+        }
+
+        /** 一键清除本队全部在轨 LOIC 的手动点名打击标定 */
+        public void clearAllLoicTargets() {
+            if (!enabled) {
+                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
+                return;
+            }
+            if (Vars.net.active() && !SatelliteManager.isAuthority()) {
+                Call.serverPacketReliable("sat-loic-clear", tileX() + "," + tileY());
+                for (SatelliteManager.SatelliteRecord r : SatelliteManager.satellites(team)) {
+                    if (r.type != SatelliteLauncher.TYPE_ION) continue;
+                    LoicWeapon.clearManualTarget(r.unitId);
+                }
+                return;
+            }
+            int cleared = SatelliteManager.clearAllLoicTargets(team);
+            if (!Vars.headless && Vars.ui != null) {
+                Vars.ui.showInfoToast(Core.bundle.format(
+                        "block.silicon-satellite-console.ui.fcs.clearedToast", cleared), 2.5f);
+            }
+        }
+
+        /**
+         * 防空一键同步：将本队空闲（或全部）定位器与反卫星拦截塔绑定到指定存活信号编码。
+         */
+        public void syncAirDefenseSignal(String code, boolean onlyUnbound) {
+            if (!enabled) {
+                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
+                return;
+            }
+            String clean = code == null ? "" : code.trim();
+            if (!silicon.world.meta.Signal.isValidCode(clean) || !SignalChannel.hasLiveSource(team, clean)) {
+                if (!Vars.headless && Vars.ui != null) {
+                    Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.ui.threat.syncNoSignal"), 2.5f);
+                }
+                return;
+            }
+            if (Vars.net.active() && !SatelliteManager.isAuthority()) {
+                Call.serverPacketReliable("sat-aa-bind",
+                        tileX() + "," + tileY() + "|" + clean + "|" + (onlyUnbound ? 1 : 0));
+                return;
+            }
+            int changed = silicon.util.SignalAutoBind.batchBindAirDefense(team, clean, onlyUnbound);
+            if (!Vars.headless && Vars.ui != null) {
+                Vars.ui.showInfoToast(Core.bundle.format(
+                        "block.silicon-satellite-console.ui.threat.syncBoundToast", changed, clean), 2.5f);
+            }
+        }
+
+        /**
+         * 全队反卫星拦截塔一键切换目标优先策略（0=优先LOIC / 1=残血 / 2=最近 / 3=低轨）。
+         */
+        public void setAllAsatPriority(int priority) {
+            if (!enabled) {
+                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
+                return;
+            }
+            int prio = silicon.world.blocks.defense.AsatInterceptor.clampPriority(priority);
+            if (Vars.net.active() && !SatelliteManager.isAuthority()) {
+                Call.serverPacketReliable("sat-aa-prio", tileX() + "," + tileY() + "|" + prio);
+                return;
+            }
+            int changed = silicon.util.SignalAutoBind.batchSetAsatPriority(team, prio);
+            if (!Vars.headless && Vars.ui != null) {
+                Vars.ui.showInfoToast(Core.bundle.format(
+                        "block.silicon-satellite-console.ui.threat.syncPrioToast",
+                        changed,
+                        Core.bundle.get(silicon.world.blocks.defense.AsatInterceptor.priorityShortKey(prio))), 2.5f);
+            }
         }
 
         /**
@@ -466,6 +667,15 @@ public class SatelliteConsole extends Block {
                 write.i(Float.floatToIntBits(r.loicAmmo));
                 write.b((byte) (r.loicAutoFire ? 1 : 0));
                 write.b((byte) (r.loicAttackSats ? 1 : 0));
+                // v5：LOIC 手动优先打击标定（地面坐标 / 敌方低轨卫星 unitId）
+                byte mMode = (byte) r.loicManualMode;
+                write.b(mMode);
+                if (mMode == LoicWeapon.MANUAL_GROUND) {
+                    write.i(Float.floatToIntBits(r.loicManualX));
+                    write.i(Float.floatToIntBits(r.loicManualY));
+                } else if (mMode == LoicWeapon.MANUAL_UNIT) {
+                    write.i(r.loicManualUnitId);
+                }
             }
         }
 
@@ -504,17 +714,32 @@ public class SatelliteConsole extends Block {
                         loicAuto = read.b() != 0;
                         loicAtk = read.b() != 0;
                     }
+                    // v5 起在该位置追加 LOIC 手动优先打击标定；超限条目同样必须消费全部字节保持 chunk 对齐。
+                    int mMode = LoicWeapon.MANUAL_NONE;
+                    float mX = Float.NaN, mY = Float.NaN;
+                    int mUnitId = -1;
+                    if (revision >= 5) {
+                        mMode = read.b();
+                        if (mMode == LoicWeapon.MANUAL_GROUND) {
+                            mX = Float.intBitsToFloat(read.i());
+                            mY = Float.intBitsToFloat(read.i());
+                        } else if (mMode == LoicWeapon.MANUAL_UNIT) {
+                            mUnitId = read.i();
+                        } else {
+                            mMode = LoicWeapon.MANUAL_NONE;
+                        }
+                    }
                     if (restored >= ROSTER_MAX) continue;
                     restored++;
                     SatelliteManager.restoreRecord(team, unitId, channel, orbit, code, phase, type,
-                            loicAmmo, loicAuto, loicAtk);
+                            loicAmmo, loicAuto, loicAtk, mMode, mX, mY, mUnitId);
                 }
             }
         }
 
         @Override
         public byte version() {
-            return 4;
+            return 5;
         }
     }
 }

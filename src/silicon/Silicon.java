@@ -268,6 +268,61 @@ public class Silicon extends Mod {
             }
         });
 
+        // 离子炮手动优先打击标定请求（客机 → 服务器）：格式 "tx,ty|unitId|mode|p1|p2"
+        // 鉴权与 sat-loic 同级：控制台存在→同队→enabled→unitId 确属本队离子炮卫星。
+        netServer.addPacketHandler("sat-loic-target", (p, data) -> {
+            try {
+                String[] parts = data.split("\\|", -1);
+                if (parts.length != 5) return;
+                String[] xy = parts[0].split(",");
+                if (xy.length != 2) return;
+                mindustry.world.Tile tile = world.tile(
+                        Integer.parseInt(xy[0].trim()), Integer.parseInt(xy[1].trim()));
+                if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb)) {
+                    return;
+                }
+                if (cb.team != p.team() || !cb.enabled) return;
+                int unitId = Integer.parseInt(parts[1].trim());
+                mindustry.gen.Unit su = mindustry.gen.Groups.unit.getByID(unitId);
+                if (su == null || su.team != p.team()) return;
+                silicon.util.SatelliteManager.SatelliteRecord rec = silicon.util.SatelliteManager.recordOf(unitId);
+                if (rec == null || rec.type != silicon.world.blocks.satellite.SatelliteLauncher.TYPE_ION) return;
+
+                int mode = Integer.parseInt(parts[2].trim());
+                silicon.util.LoicWeapon.State st = silicon.util.LoicWeapon.state(unitId);
+                if (mode == silicon.util.LoicWeapon.MANUAL_GROUND) {
+                    float wx = Float.parseFloat(parts[3].trim());
+                    float wy = Float.parseFloat(parts[4].trim());
+                    if (Float.isNaN(wx) || Float.isNaN(wy) || Float.isInfinite(wx) || Float.isInfinite(wy)) return;
+                    float worldW = world == null ? wx : Math.max(8f, world.unitWidth());
+                    float worldH = world == null ? wy : Math.max(8f, world.unitHeight());
+                    st.setManualGround(arc.math.Mathf.clamp(wx, 0f, worldW), arc.math.Mathf.clamp(wy, 0f, worldH));
+                } else if (mode == silicon.util.LoicWeapon.MANUAL_UNIT) {
+                    int targetId = Integer.parseInt(parts[3].trim());
+                    mindustry.gen.Unit tu = mindustry.gen.Groups.unit.getByID(targetId);
+                    if (tu == null || !tu.isValid() || tu.id == unitId
+                            || !silicon.util.LoicWeapon.isLowOrbitSatellite(tu)
+                            || tu.team == mindustry.game.Team.derelict) {
+                        return;
+                    }
+                    if (tu.team == p.team() && !SatelliteManager.isSandboxTarget(tu)) return;
+                    st.setManualUnit(targetId);
+                    if (!st.attackSats) {
+                        st.attackSats = true;
+                        rec.loicAttackSats = true;
+                        SatelliteManager.broadcastState(p.team());
+                    }
+                } else if (mode == silicon.util.LoicWeapon.MANUAL_NONE) {
+                    st.clearManualTarget();
+                } else {
+                    return;
+                }
+                silicon.world.blocks.satellite.SatelliteConsole.broadcastLoicTarget(p.team(), unitId, st);
+            } catch (Exception ex) {
+                SiliconLog.err("sat-loic-target: handler error", ex);
+            }
+        });
+
 
         // 卫星退役请求（客机 → 服务器）：主动击落本队一颗在轨卫星。
         // 鉴权与 sat-loic 同级：坐标→控制台存在→队伍匹配→enabled→unitId 确属本队卫星→限流。
@@ -346,6 +401,65 @@ public class Silicon extends Mod {
                 SatelliteManager.setAllLoic(p.team(), autoVal, satsVal);
             } catch (Exception ex) {
                 SiliconLog.err("sat-loic-all: handler error", ex);
+            }
+        });
+
+        // 全域 LOIC 一键清除手动点名标定请求（客机 → 服务器）：格式 "tx,ty"
+        netServer.addPacketHandler("sat-loic-clear", (p, data) -> {
+            try {
+                String[] xy = data.split(",");
+                if (xy.length != 2) return;
+                mindustry.world.Tile tile = world.tile(
+                        Integer.parseInt(xy[0].trim()), Integer.parseInt(xy[1].trim()));
+                if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb)) {
+                    return;
+                }
+                if (cb.team != p.team() || !cb.enabled) return;
+                SatelliteManager.clearAllLoicTargets(p.team());
+            } catch (Exception ex) {
+                SiliconLog.err("sat-loic-clear: handler error", ex);
+            }
+        });
+
+        // 防空阵地批量信号同步请求（客机 → 服务器）：格式 "tx,ty|CODE|onlyUnbound(0/1)"
+        netServer.addPacketHandler("sat-aa-bind", (p, data) -> {
+            try {
+                String[] parts = data.split("\\|", -1);
+                if (parts.length != 3) return;
+                String[] xy = parts[0].split(",");
+                if (xy.length != 2) return;
+                mindustry.world.Tile tile = world.tile(
+                        Integer.parseInt(xy[0].trim()), Integer.parseInt(xy[1].trim()));
+                if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb)) {
+                    return;
+                }
+                if (cb.team != p.team() || !cb.enabled) return;
+                String code = parts[1].trim();
+                if (!silicon.world.meta.Signal.isValidCode(code)) return;
+                boolean onlyUnbound = Integer.parseInt(parts[2].trim()) != 0;
+                silicon.util.SignalAutoBind.batchBindAirDefense(p.team(), code, onlyUnbound);
+            } catch (Exception ex) {
+                SiliconLog.err("sat-aa-bind: handler error", ex);
+            }
+        });
+
+        // 全队反卫星拦截塔目标优先策略批量切换请求（客机 → 服务器）：格式 "tx,ty|priority(0..3)"
+        netServer.addPacketHandler("sat-aa-prio", (p, data) -> {
+            try {
+                String[] parts = data.split("\\|", -1);
+                if (parts.length != 2) return;
+                String[] xy = parts[0].split(",");
+                if (xy.length != 2) return;
+                mindustry.world.Tile tile = world.tile(
+                        Integer.parseInt(xy[0].trim()), Integer.parseInt(xy[1].trim()));
+                if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb)) {
+                    return;
+                }
+                if (cb.team != p.team() || !cb.enabled) return;
+                int prio = silicon.world.blocks.defense.AsatInterceptor.clampPriority(Integer.parseInt(parts[1].trim()));
+                silicon.util.SignalAutoBind.batchSetAsatPriority(p.team(), prio);
+            } catch (Exception ex) {
+                SiliconLog.err("sat-aa-prio: handler error", ex);
             }
         });
 
@@ -500,9 +614,14 @@ public class Silicon extends Mod {
                     int type = Integer.parseInt(parts[1].trim());
                     int orbit = Integer.parseInt(parts[2].trim());
                     mindustry.world.Tile lt = world.tile(ltx, lty);
+                    float soundX = ltx * 8f, soundY = lty * 8f;
                     if (lt != null && lt.build instanceof silicon.world.blocks.satellite.SatelliteLauncher.SatelliteLauncherBuild lb) {
                         lb.triggerLaunchAnim(type, orbit);
+                        soundX = lb.x;
+                        soundY = lb.y;
                     }
+                    silicon.util.SiliconSounds.playOrFallback("satellite-launch", mindustry.gen.Sounds.coreLaunch,
+                            soundX, soundY, 1f, 1f);
                     if (parts.length >= 4) {
                         String[] cxy = parts[3].split(",");
                         if (cxy.length == 2) {
@@ -526,6 +645,19 @@ public class Silicon extends Mod {
                             Integer.parseInt(f[1].trim()),
                             Integer.parseInt(f[2].trim()));
                 } catch (NumberFormatException ignoredBadResult) {
+                }
+            }));
+            // 离子炮手动优先打击标定广播（服务器 → 同队客机）：格式 "unitId|mode|p1|p2"
+            netClient.addPacketHandler("sat-loic-target", s -> Core.app.post(() -> {
+                try {
+                    String[] f = s.split("\\|", -1);
+                    if (f.length != 4) return;
+                    silicon.world.blocks.satellite.SatelliteConsole.applyLoicTarget(
+                            Integer.parseInt(f[0].trim()),
+                            Integer.parseInt(f[1].trim()),
+                            Float.parseFloat(f[2].trim()),
+                            Float.parseFloat(f[3].trim()));
+                } catch (NumberFormatException ignoredBadTarget) {
                 }
             }));
             // 发射失败反馈（服务器 → 请求者）

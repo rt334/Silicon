@@ -106,6 +106,7 @@ public class OrbitSatelliteController extends AIController {
             dx = worldW;
             dy = amp * k * Mathf.cos(wave);
         }
-        return Mathf.atan2(dy, dx) * 180f / Mathf.pi;
+        // 注意：Arc 的 Mathf.atan2(x, y) 参数顺序与标准库 Math.atan2(y, x) 相反
+        return Mathf.atan2(dx, dy) * Mathf.radDeg;
     }
 }
