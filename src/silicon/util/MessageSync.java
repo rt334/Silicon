@@ -56,8 +56,8 @@ public class MessageSync implements MessageSystem.Listener {
     private static final byte OP_ADD = 0, OP_REMOVE = 1, OP_TRIM = 2, OP_CLEAR = 3, OP_UPDATE = 4;
     /** 客户端 → 服务器：请求操作码（客户端无权威，不得直接改服务器状态，一律请求服务器代为执行）。 */
     private static final byte REQ_ADD = 100, REQ_REMOVE = 101, REQ_UPDATE = 102;
-    /** 持续型消息内容快照的推送节流间隔（秒）：避免逐帧重发整包。 */
-    private static final float UPDATE_INTERVAL = 0.5f;
+    /** 持续型消息内容快照的推送节流间隔（tick，30 tick = 0.5 秒）：避免逐帧重发整包。 */
+    private static final float UPDATE_INTERVAL = 0.5f * 60f;
 
     /** 单例。 */
     public static final MessageSync instance = new MessageSync();
@@ -277,7 +277,10 @@ public class MessageSync implements MessageSystem.Listener {
         try (DataOutputStream out = new DataOutputStream(bytes)) {
             out.writeInt(count);
             for (Message m : MessageSystem.instance.all()) {
-                if (m.visibleTo(p.team()) && replayable(m)) writeMessage(out, m, false);
+                if (m.visibleTo(p.team()) && replayable(m)) {
+                    out.writeByte(OP_ADD);
+                    writeMessage(out, m, false);
+                }
             }
         } catch (IOException e) {
             SiliconLog.info("MessageSync: replay serialize failed: " + e);
@@ -286,9 +289,9 @@ public class MessageSync implements MessageSystem.Listener {
         Call.clientBinaryPacketReliable(p.con, PACKET, bytes.toByteArray());
     }
 
-    /** 补发判定：持续型 = 始终补发；瞬时 = 仅在 TTL 内（迟到加入不重播已过期瞬时）。 */
+    /** 补发判定：持续型 = 始终补发；瞬时 = 仅在 TTL（秒）内（迟到加入不重播已过期瞬时）。 */
     private static boolean replayable(Message m) {
-        return m.type == MessageType.PERSISTENT || m.ttl < 0 || Time.time - m.addedAt < m.ttl;
+        return m.type == MessageType.PERSISTENT || m.ttl < 0 || Time.time - m.addedAt < m.ttl * 60f;
     }
 
     // ---------- 序列化 ----------

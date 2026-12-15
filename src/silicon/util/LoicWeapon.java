@@ -1,0 +1,802 @@
+package silicon.util;
+
+import arc.Core;
+import arc.math.Angles;
+import arc.math.Mathf;
+import arc.math.geom.Vec2;
+import arc.struct.ObjectMap;
+import arc.util.Time;
+import mindustry.content.Fx;
+import mindustry.entities.Predict;
+import mindustry.entities.Sized;
+import mindustry.entities.units.WeaponMount;
+import mindustry.game.Team;
+import mindustry.gen.Building;
+import mindustry.gen.Call;
+import mindustry.gen.Groups;
+import mindustry.gen.Teamc;
+import mindustry.gen.Unit;
+import mindustry.type.Weapon;
+import silicon.content.SatelliteUnits;
+
+/**
+ * 离子炮武器（LOIC 专用）：弹夹 5 发、每 30 秒回 1 发、开火间隔 1 秒；可对地（建筑）与对**低轨卫星**开火。
+ * <p>
+ * 为什么需要 {@link Weapon} 的子类：引擎的武器没有"弹夹"概念（`reload` 只是开火间隔）。
+ * 这里用同一个 `reload` 表达 1 秒连射间隔，另外用一张按 unitId 的状态表表达弹药与两个开关。
+ * <p>
+ * <b>索敌是重写的</b>（而不是在 `super.findTarget` 之后过滤）：后者只会返回"最近的那一个"，
+ * 若最近的恰是卫星而"攻击卫星"关着，就会整个返回 null、连更远的建筑都打不到。这里直接给
+ * `Units.closestTarget` 传带条件的谓词，让引擎在候选集层面就排除掉不该打的东西。
+ * <p>
+ * 状态（弹药 / 两个开关）运行期按 unitId 缓存在内存里，并在存档与广播前同步回名册
+ * （见 {@link SatelliteManager#syncLoicIntoRecords()}，由 {@code SatelliteConsole} v4 存档块持久化、
+ * 经 {@code sat-state} 广播到客机）；开关的权威端语义由主机 {@code sat-loic} 处理器维护。
+ */
+public class LoicWeapon extends Weapon {
+    /** 弹夹容量 */
+    public float maxAmmo = 5f;
+    /** 每恢复 1 发所需时间（tick）：30 秒 */
+    public float rechargeTicks = 30f * 60f;
+    /** 手动标定地面优先打击区域半径（14 格 = 112 世界像素） */
+    public static final float MANUAL_ZONE_RADIUS = 14f * 8f;
+    /** 玩家接管 LOIC 手动瞄准低轨卫星时的光标吸附半径（世界像素） */
+    public static final float MANUAL_SAT_SNAP_RADIUS = 28f;
+    /** 手动点名模式编码（用于多人包同步） */
+    public static final int MANUAL_NONE = 0;
+    public static final int MANUAL_GROUND = 1;
+    public static final int MANUAL_UNIT = 2;
+
+    // —— LOIC 目标优先教范（Phase 2B） ——
+    /** 常规：最近地面建筑或低轨敌星 */
+    public static final int PRIO_NORMAL = 0;
+    /** 反防空（SEAD）：优先打击定位器 > 干扰器 > 反卫星拦截塔 > 信号源 > 其它建筑 */
+    public static final int PRIO_SEAD = 1;
+    /** 反星优先：优先打击射程内敌方低轨卫星，无敌星再转打地面 */
+    public static final int PRIO_ANTI_SAT = 2;
+    public static final int PRIO_COUNT = 3;
+    /** 地面干扰穹顶反制阈值：目标点在 LOIC 信道受干扰强度 ≥ 22 时拒绝自动与手操对地开火（不影响反星） */
+    public static final float LOIC_JAM_THRESHOLD = 22f;
+
+    public static int clampPriority(int p) {
+        return Math.max(PRIO_NORMAL, Math.min(PRIO_ANTI_SAT, p));
+    }
+
+    public static String priorityShortKey(int p) {
+        switch (clampPriority(p)) {
+            case PRIO_SEAD: return "block.silicon-satellite-console.ui.loic.prio.sead";
+            case PRIO_ANTI_SAT: return "block.silicon-satellite-console.ui.loic.prio.antisat";
+            default: return "block.silicon-satellite-console.ui.loic.prio.normal";
+        }
+    }
+
+    public LoicWeapon(String name) {
+        super(name);
+        // 构造期不再无条件写盘：mod 每次加载都会构造武器，无条件 diagLine 等于给每个玩家平白
+        // 在 mods 目录落一个诊断日志文件（生产代码不该有这类副作用）。仅在 debug 开启时记录。
+        if (debug) diagLine("[constructed] " + name + " @ " + System.currentTimeMillis());
+    }
+
+    /** 单颗卫星的武器状态 */
+    public static class State {
+        /** 当前弹药（浮点：恢复是连续累积的） */
+        public float ammo = 5f;
+        /** 是否自动发射（关掉即完全停火） */
+        public boolean autoFire = true;
+        /** 是否攻击低轨卫星（关掉则只打地面建筑） */
+        public boolean attackSats = true;
+        /** 目标优先教范（0=常规 / 1=反防空 SEAD / 2=反星优先） */
+        public int priority = PRIO_NORMAL;
+        /** 运行期状态：是否因上行链路中断而停火（不落存档） */
+        public boolean uplinkLost = false;
+        /** 运行期状态：当前目标区是否受地面强干扰穹顶屏蔽（不落存档） */
+        public boolean jammedBlocked = false;
+        /** 手动优先打击地面坐标（世界像素；NaN 表示未标定地面目标） */
+        public float manualTargetX = Float.NaN;
+        public float manualTargetY = Float.NaN;
+        /** 手动优先打击敌方低轨卫星 unitId（< 0 表示未点名卫星） */
+        public int manualTargetUnitId = -1;
+
+        public boolean hasManualGround() {
+            return !Float.isNaN(manualTargetX) && !Float.isNaN(manualTargetY);
+        }
+
+        public boolean hasManualUnit() {
+            return manualTargetUnitId >= 0;
+        }
+
+        public boolean hasManualOrder() {
+            return hasManualGround() || hasManualUnit();
+        }
+
+        public int manualMode() {
+            if (hasManualUnit()) return MANUAL_UNIT;
+            if (hasManualGround()) return MANUAL_GROUND;
+            return MANUAL_NONE;
+        }
+
+        public void setManualGround(float wx, float wy) {
+            this.manualTargetX = wx;
+            this.manualTargetY = wy;
+            this.manualTargetUnitId = -1;
+        }
+
+        public void setManualUnit(int targetUnitId) {
+            this.manualTargetUnitId = targetUnitId;
+            this.manualTargetX = Float.NaN;
+            this.manualTargetY = Float.NaN;
+        }
+
+        public void clearManualTarget() {
+            this.manualTargetX = Float.NaN;
+            this.manualTargetY = Float.NaN;
+            this.manualTargetUnitId = -1;
+        }
+    }
+
+    private static final ObjectMap<Integer, State> states = new ObjectMap<>();
+
+    /** 取（必要时创建）某卫星的武器状态 */
+    public static State state(int unitId) {
+        State s = states.get(unitId);
+        if (s == null) {
+            s = new State();
+            // 用名册里的持久值初始化：读档后名册由 SatelliteConsole 存档块（v4）恢复，
+            // 中途加入的客机由 sat-state 广播恢复。不这样做的话弹夹会瞬间回满
+            // （可反复存读档刷爆发伤害）、手动关掉的「自动/对星」开关也会静默重置回全开。
+            SatelliteManager.SatelliteRecord r = SatelliteManager.recordOf(unitId);
+            if (r != null) {
+                s.ammo = r.loicAmmo;
+                s.autoFire = r.loicAutoFire;
+                s.attackSats = r.loicAttackSats;
+                s.priority = clampPriority(r.loicPriority);
+                if (r.loicManualMode == MANUAL_GROUND
+                        && !Float.isNaN(r.loicManualX) && !Float.isNaN(r.loicManualY)) {
+                    s.setManualGround(r.loicManualX, r.loicManualY);
+                } else if (r.loicManualMode == MANUAL_UNIT && r.loicManualUnitId >= 0) {
+                    s.setManualUnit(r.loicManualUnitId);
+                }
+            }
+            states.put(unitId, s);
+        }
+        return s;
+    }
+
+    /** 标定某颗 LOIC 的手动优先打击地面坐标 */
+    public static void setManualGround(int unitId, float wx, float wy) {
+        state(unitId).setManualGround(wx, wy);
+    }
+
+    /** 标定某颗 LOIC 的手动优先打击低轨卫星目标 */
+    public static void setManualUnit(int unitId, int targetUnitId) {
+        state(unitId).setManualUnit(targetUnitId);
+    }
+
+    /** 清除某颗 LOIC 的手动优先打击标定（恢复自动索敌） */
+    public static void clearManualTarget(int unitId) {
+        State s = states.get(unitId);
+        if (s != null) s.clearManualTarget();
+    }
+
+    /**
+     * 丢弃某单位的状态。由 {@link SatelliteManager#onUnitDestroyed} 调用。
+     * <p>
+     * 不清理的话，长局多人对战里每被击落一颗 LOIC 就留下一条永不释放的
+     * {@code ammo/autoFire/attackSats} 记录，{@code states} 只增不减。
+     */
+    public static void forget(int unitId) {
+        states.remove(unitId);
+        debugTick.remove(unitId);
+        debugHadTarget.remove(unitId);
+    }
+
+    /** 已知状态（不存在返回 null；UI 只读用，不要凭空创建） */
+    public static State peekState(int unitId) {
+        return states.get(unitId);
+    }
+
+    /** 换图/读档时清空（与 SatelliteIntel 同步，见 SatelliteManager.reset） */
+    public static void clear() {
+        states.clear();
+        debugTick.clear();
+        debugHadTarget.clear();
+    }
+
+    /** 该单位是不是"低轨卫星"（LEO 或 SSO：SSO 与 LEO 同属低轨，只是倾角不同） */
+    public static boolean isLowOrbitSatellite(Unit u) {
+        // 判据必须走机型（SatelliteUnits.orbitOf）：玩家 Ctrl 接管后 controller 被换成 Player，
+        // 按 controller 类型判断会把接管中的低轨卫星漏掉，LOIC 就能对它开火以外的行为全部失明。
+        int orbit = SatelliteUnits.orbitOf(u);
+        return orbit == silicon.world.blocks.satellite.SatelliteConsole.ORBIT_LEO
+                || orbit == silicon.world.blocks.satellite.SatelliteConsole.ORBIT_SSO;
+    }
+
+    /**
+     * 将瞄准坐标截断到 LOIC 最大射程圆内（纯数学工具，供手动准星预览与测试共用，
+     * 与 {@code Weapon.bullet()} 的 {@code scaleLife} 落点公式完全一致）。
+     */
+    public static Vec2 clampAimPoint(float originX, float originY, float aimX, float aimY, float maxRange, Vec2 out) {
+        float dx = aimX - originX;
+        float dy = aimY - originY;
+        float dst2 = dx * dx + dy * dy;
+        if (maxRange > 0f && dst2 > maxRange * maxRange) {
+            float inv = maxRange / (float) Math.sqrt(dst2);
+            return out.set(originX + dx * inv, originY + dy * inv);
+        }
+        return out.set(aimX, aimY);
+    }
+
+    /**
+     * 玩家接管 LOIC 手动瞄准时，检测光标附近是否正指向一颗射程内的合法敌方低轨卫星（或沙盒靶标卫星）。
+     * 因为卫星本身 targetable/hittable = false，命中判定和世界画面瞄准锁定共用本方法，保证"框住就能打中"。
+     */
+    public static Unit findAimedSatellite(Unit loic, float shootX, float shootY, float aimX, float aimY, float limit) {
+        if (loic == null || !loic.isValid()) return null;
+        Unit best = null;
+        float bestCursorDst = Float.MAX_VALUE;
+        for (Unit u : Groups.unit) {
+            if (u == loic || !u.isValid() || u.team == Team.derelict) continue;
+            if (!isLowOrbitSatellite(u)) continue;
+            if (u.team == loic.team && !isSandboxTarget(u)) continue;
+            if (!u.within(shootX, shootY, limit + u.hitSize() / 2f)) continue;
+            float snap = Math.max(u.hitSize() * 0.5f + 16f, MANUAL_SAT_SNAP_RADIUS);
+            float d = Mathf.dst(aimX, aimY, u.x, u.y);
+            if (d <= snap && d < bestCursorDst) {
+                bestCursorDst = d;
+                best = u;
+            }
+        }
+        return best;
+    }
+
+    /** 检查该 LOIC 当前上行链路是否畅通（未绑定编码默认畅通；绑定编码则要求活源或 18s 通信星应急维持期） */
+    public static boolean hasLoicUplink(Unit unit) {
+        if (unit == null) return false;
+        SatelliteManager.SatelliteRecord rec = SatelliteManager.recordOf(unit.id);
+        if (rec == null || rec.code == null || rec.code.isEmpty()) return true;
+        return silicon.world.blocks.signal.SignalChannel.hasUplink(unit.team, rec.code);
+    }
+
+    /** 检查地面坐标 (tx, ty) 是否处于该 LOIC 对应信道的强干扰保护穹顶内（≥ LOIC_JAM_THRESHOLD） */
+    public static boolean isGroundJammedFor(SatelliteManager.SatelliteRecord rec, float tx, float ty) {
+        if (rec != null && rec.channel >= 1 && rec.channel <= silicon.world.blocks.signal.SignalJammer.CHANNEL_MAX) {
+            return silicon.world.blocks.signal.SignalChannel.jammerAt(rec.channel, tx, ty) >= LOIC_JAM_THRESHOLD;
+        }
+        float maxJam = 0f;
+        for (int ch = 1; ch <= silicon.world.blocks.signal.SignalJammer.CHANNEL_MAX; ch++) {
+            float j = silicon.world.blocks.signal.SignalChannel.jammerAt(ch, tx, ty);
+            if (j > maxJam) maxJam = j;
+        }
+        return maxJam >= LOIC_JAM_THRESHOLD;
+    }
+
+    /** SEAD 反防空优先等级（值越小优先级越高：定位器 0 > 干扰器 1 > 反星塔 2 > 信号源 3 > 其它 4） */
+    public static int seadBuildingRank(Building b) {
+        if (b instanceof silicon.world.blocks.signal.SatelliteLocator.SatelliteLocatorBuild lb && lb.reporting && lb.enabled) {
+            return 0;
+        }
+        if (b instanceof silicon.world.blocks.signal.SignalJammer.SignalJammerBuild jb && jb.jamming()) {
+            return 1;
+        }
+        if (b instanceof silicon.world.blocks.defense.AsatInterceptor.AsatInterceptorBuild) {
+            return 2;
+        }
+        if (b instanceof silicon.world.blocks.signal.SignalSource.SignalSourceBuild) {
+            return 3;
+        }
+        return 4;
+    }
+
+    @Override
+    public void update(Unit unit, WeaponMount mount) {
+        State s = state(unit.id);
+        boolean uplinkOk = hasLoicUplink(unit);
+        s.uplinkLost = !uplinkOk;
+        if (!uplinkOk) {
+            // 失联停火：上行完全中断（含 18s 应急维持期结束）后停止索敌、开火并暂停回弹
+            mount.target = null;
+            mount.rotate = false;
+            mount.shoot = false;
+            super.update(unit, mount);
+            return;
+        }
+
+        if (unit.isPlayer()) {
+            // 玩家接管模式（原版单位控制体验）：彻底交出瞄准与开火扳机，清除旧 AI 锁定，
+            // 同步 unit.aimX/aimY/isShooting 到 mount
+            mount.target = null;
+            mount.aimX = unit.aimX();
+            mount.aimY = unit.aimY();
+            mount.shoot = unit.isShooting() && s.ammo >= 1f;
+        } else {
+            // 无人接管模式：走与原版 Weapon.update 完全一致的自动索敌 + 控制台手动优先打击流程
+            boolean can = unit.canShoot();
+            float mountX = unit.x + Angles.trnsx(unit.rotation - 90f, x, y);
+            float mountY = unit.y + Angles.trnsy(unit.rotation - 90f, x, y);
+            if ((mount.retarget -= Time.delta) <= 0f) {
+                mount.target = findTarget(unit, mountX, mountY, bullet.range, bullet.collidesAir, bullet.collidesGround);
+                mount.retarget = mount.target == null ? targetInterval : targetSwitchInterval;
+            }
+            if (mount.target != null && checkTarget(unit, mount.target, mountX, mountY, bullet.range)) {
+                mount.target = null;
+            }
+            boolean shoot = false;
+            if (mount.target != null) {
+                float targetSize = mount.target instanceof Sized sz ? sz.hitSize() / 2f : 0f;
+                shoot = mount.target.within(mountX, mountY, bullet.range + Math.abs(shootY) + targetSize) && can;
+                if (predictTarget) {
+                    Vec2 to = Predict.intercept(unit, mount.target, bullet);
+                    mount.aimX = to.x;
+                    mount.aimY = to.y;
+                } else {
+                    mount.aimX = mount.target.x();
+                    mount.aimY = mount.target.y();
+                }
+            }
+            mount.rotate = shoot;
+            mount.shoot = shoot && s.autoFire && s.ammo >= 1f;
+        }
+
+        super.update(unit, mount);
+        // 弹药恢复：连续累积，30 秒恰好回满 1 发（上行失联时已在上方提前返回暂停回弹）
+        if (s.ammo < maxAmmo) {
+            s.ammo = Math.min(maxAmmo, s.ammo + Time.delta * unit.reloadMultiplier / rechargeTicks);
+        }
+        // 诊断：确认武器更新确实被引擎调用（若此日志不出现，问题在 canShoot/武器挂载，而非索敌）
+        if (debug && debugDue(unit.id)) {
+            dbg(unit.id, "update", "player=" + unit.isPlayer()
+                    + " ammo=" + f2(s.ammo) + " auto=" + s.autoFire + " sats=" + s.attackSats
+                    + " prio=" + s.priority + " jammed=" + s.jammedBlocked
+                    + " manualMode=" + s.manualMode()
+                    + " canShoot=" + unit.canShoot() + " mountTarget=" + desc(mount.target)
+                    + " reload=" + f2(mount.reload) + " mountShoot=" + mount.shoot
+                    + " aim=(" + f0(mount.aimX) + "," + f0(mount.aimY) + ")"
+                    + " hadTarget=" + debugHadTarget.get(unit.id, Boolean.FALSE));
+        }
+    }
+
+    /**
+     * 索敌：自己遍历，而不是用引擎的 `Units.closestTarget`。两个理由：
+     * <ul>
+     *   <li>引擎那个只认**敌方**——沙盒里没有第二个队，只打敌方等于一炮都打不出去；
+     *       因此沙盒放宽到"靶标卫星"（判据统一在 {@link SatelliteManager#isSandboxTarget}，
+     *       与反卫星拦截塔、卫星定位器完全一致——三处若各写一份，必然出现「自己真正的卫星被自己打」这类偏差）；</li>
+     *   <li>需要在候选集层面就排除"普通空中单位"：对星开关打开 ≠ 兼职防空。</li>
+     * </ul>
+     * 若该 LOIC 带有控制台下发的<b>手动优先打击标定</b>（地面坐标或敌方低轨卫星）：
+     * <ul>
+     *   <li>点名敌星时：只打该颗卫星，射程外保持停火留弹；目标被摧毁/失效后自动清除标定并恢复常规索敌；</li>
+     *   <li>标定地面区域时：优先打击标定坐标 14 格内的最近敌方建筑，卫星未飞抵时保持停火留弹；
+     *       飞抵且该区域已无敌方建筑时自动清除标定并恢复常规索敌。</li>
+     * </ul>
+     */
+    @Override
+    protected Teamc findTarget(Unit unit, float x, float y, float range, boolean air, boolean ground) {
+        State s = state(unit.id);
+        s.jammedBlocked = false;
+        SatelliteManager.SatelliteRecord rec = SatelliteManager.recordOf(unit.id);
+        float limit = range + Math.abs(shootY);
+
+        // —— 手动点名模式 1：指定敌方低轨卫星（不受地面干扰穹顶影响） ——
+        if (s.hasManualUnit()) {
+            Unit tu = Groups.unit.getByID(s.manualTargetUnitId);
+            boolean validManualSat = tu != null && tu.isValid() && tu != unit
+                    && tu.team != Team.derelict && isLowOrbitSatellite(tu)
+                    && (tu.team != unit.team || isSandboxTarget(tu));
+            if (!validManualSat) {
+                s.clearManualTarget();
+                silicon.world.blocks.satellite.SatelliteConsole.broadcastLoicTarget(unit.team, unit.id, s);
+            } else {
+                if (s.attackSats && tu.checkTarget(air, ground) && tu.within(x, y, limit + tu.hitSize() / 2f)) {
+                    return tu;
+                }
+                return null;
+            }
+        }
+
+        // —— 手动点名模式 2：指定地面优先打击区（14 格半径，受干扰穹顶屏蔽的建筑不可被锁定） ——
+        if (s.hasManualGround()) {
+            float tx = s.manualTargetX;
+            float ty = s.manualTargetY;
+            boolean anyInZone = false;
+            Building bestInZone = null;
+            float bestToMark = Float.MAX_VALUE;
+            if (ground) {
+                for (Building b : Groups.build) {
+                    if (b.team == Team.derelict || b.team == unit.team) continue;
+                    if (!unit.type.targetUnderBlocks && b.block.underBullets) continue;
+                    float distToMark = Mathf.dst(tx, ty, b.x, b.y);
+                    if (distToMark > MANUAL_ZONE_RADIUS + b.hitSize() / 2f) continue;
+                    anyInZone = true;
+                    if (!b.within(x, y, limit + b.hitSize() / 2f)) continue;
+                    if (isGroundJammedFor(rec, b.x, b.y)) {
+                        s.jammedBlocked = true;
+                        continue;
+                    }
+                    if (distToMark < bestToMark) {
+                        bestToMark = distToMark;
+                        bestInZone = b;
+                    }
+                }
+            }
+            if (bestInZone != null) {
+                return bestInZone;
+            }
+            if (!anyInZone && Mathf.dst(x, y, tx, ty) <= limit) {
+                s.clearManualTarget();
+                silicon.world.blocks.satellite.SatelliteConsole.broadcastLoicTarget(unit.team, unit.id, s);
+            } else {
+                return null;
+            }
+        }
+
+        boolean sats = s.attackSats;
+        int prio = clampPriority(s.priority);
+
+        // 先搜低轨敌星（用于 PRIO_ANTI_SAT 优先，或 NORMAL/SEAD 候选比较）
+        Unit bestSat = null;
+        float bestSatDst = Float.MAX_VALUE;
+        if (sats) {
+            for (Unit u : Groups.unit) {
+                if (u == unit || u.team == Team.derelict) continue;
+                if (!isLowOrbitSatellite(u) || !u.checkTarget(air, ground)) continue;
+                if (u.team == unit.team && !isSandboxTarget(u)) continue;
+                float d = Mathf.dst(x, y, u.x, u.y);
+                if (d > limit || d >= bestSatDst) continue;
+                bestSatDst = d;
+                bestSat = u;
+            }
+        }
+        if (prio == PRIO_ANTI_SAT && bestSat != null) {
+            return bestSat;
+        }
+
+        // 地面建筑：跳过处于强干扰保护穹顶（≥ 22）下的敌方建筑；按教范择优
+        Building bestGround = null;
+        float bestGroundDst = Float.MAX_VALUE;
+        int bestGroundRank = Integer.MAX_VALUE;
+        if (ground) {
+            for (Building b : Groups.build) {
+                if (b.team == Team.derelict || b.team == unit.team) continue;
+                if (!unit.type.targetUnderBlocks && b.block.underBullets) continue;
+                float d = Mathf.dst(x, y, b.x, b.y);
+                if (d > limit) continue;
+                if (isGroundJammedFor(rec, b.x, b.y)) {
+                    s.jammedBlocked = true;
+                    continue;
+                }
+                if (prio == PRIO_SEAD) {
+                    int rank = seadBuildingRank(b);
+                    if (rank < bestGroundRank || (rank == bestGroundRank && d < bestGroundDst)) {
+                        bestGroundRank = rank;
+                        bestGroundDst = d;
+                        bestGround = b;
+                    }
+                } else {
+                    if (d < bestGroundDst) {
+                        bestGroundDst = d;
+                        bestGround = b;
+                    }
+                }
+            }
+        }
+
+        Teamc best;
+        if (prio == PRIO_SEAD) {
+            if (bestGround != null && bestGroundRank < 4) {
+                best = bestGround;
+            } else if (bestSat != null && (bestGround == null || bestSatDst < bestGroundDst)) {
+                best = bestSat;
+            } else {
+                best = bestGround != null ? bestGround : bestSat;
+            }
+        } else {
+            if (bestGround != null && bestSat != null) {
+                best = bestSatDst < bestGroundDst ? bestSat : bestGround;
+            } else {
+                best = bestGround != null ? bestGround : bestSat;
+            }
+        }
+
+        if (debug) {
+            int buildings = 0, satellites = 0;
+            for (Building b : Groups.build) {
+                if (b.team == Team.derelict || b.team == unit.team) continue;
+                if (Mathf.dst(x, y, b.x, b.y) <= limit) buildings++;
+            }
+            for (Unit u : Groups.unit) {
+                if (u == unit || !isLowOrbitSatellite(u)) continue;
+                if (Mathf.dst(x, y, u.x, u.y) <= limit) satellites++;
+            }
+            boolean had = best != null;
+            debugHadTarget.put(unit.id, had);
+            dbg(unit.id, "findTarget", "picked=" + desc(best)
+                    + " prio=" + prio + " jammed=" + s.jammedBlocked
+                    + " limit=" + f2(limit) + " range=" + f2(range)
+                    + " inRangeBuildings=" + buildings + " inRangeSats=" + satellites);
+        }
+        return best;
+    }
+
+    /** 沙盒中的己方靶标卫星是唯一允许的同队 LOIC 目标（判据统一在 SatelliteManager）。 */
+    private static boolean isSandboxTarget(Unit u) {
+        return SatelliteManager.isSandboxTarget(u);
+    }
+
+    /**
+     * 目标<b>失效判定</b>，与自定义索敌对称。
+     * <p>
+     * <b>语义务必看清</b>：引擎在 {@code Weapon.update()} 里的用法是
+     * <pre>
+     * if(mount.target != null &amp;&amp; checkTarget(unit, mount.target, mountX, mountY, bullet.range)){
+     *     mount.target = null;   // 返回 true = 失效 = 清空目标
+     * }
+     * </pre>
+     * 也就是说本方法返回 {@code true} 表示"该目标应被清除"。基类实现走
+     * {@code Units.invalidateTarget}，会把沙盒己方建筑与 {@code targetable=false} 的卫星判为失效。
+     * <p>
+     * 这里改为按本武器的实际目标类型判断：**仍在射程内且类型合法就返回 false（保留）**，
+     * 只有真的不可用（实体消失、被拆、越界、开关关闭或与手动点名目标冲突）才返回 true。
+     */
+    @Override
+    protected boolean checkTarget(Unit unit, Teamc target, float x, float y, float range) {
+        boolean invalid = checkTargetRaw(unit, target, x, y, range);
+        // 诊断：这一步返回 true 会导致 Weapon.update 立刻清空目标（此前语义写反就是在这里静默失败）
+        if (debug && invalid) {
+            dbg(unit.id, "checkTarget", "REJECTED " + desc(target) + " range=" + f2(range));
+        }
+        return invalid;
+    }
+
+    /** 失效判定的实际逻辑（与诊断分离，便于阅读） */
+    private boolean checkTargetRaw(Unit unit, Teamc target, float x, float y, float range) {
+        State s = state(unit.id);
+        float limit = range + Math.abs(shootY);
+
+        if (s.hasManualUnit()) {
+            if (!(target instanceof Unit u) || u.id != s.manualTargetUnitId) return true;
+        } else if (s.hasManualGround()) {
+            if (!(target instanceof Building b)) return true;
+            if (Mathf.dst(s.manualTargetX, s.manualTargetY, b.x, b.y) > MANUAL_ZONE_RADIUS + b.hitSize() / 2f) {
+                return true;
+            }
+        }
+
+        if (target instanceof Building b) {
+            if (!b.isValid() || b.team == Team.derelict) return true;
+            // 与 findTarget 对称：建筑永远只打敌方（不使用沙盒放宽）
+            if (b.team == unit.team) return true;
+            if (!unit.type.targetUnderBlocks && b.block.underBullets) return true;
+            if (isGroundJammedFor(SatelliteManager.recordOf(unit.id), b.x, b.y)) {
+                s.jammedBlocked = true;
+                return true;
+            }
+            return !b.within(x, y, limit + b.hitSize() / 2f);
+        }
+        if (target instanceof Unit u) {
+            if (!u.isValid() || u.team == Team.derelict) return true;
+            if (!isLowOrbitSatellite(u)) return true;
+            if (!s.attackSats) return true;
+            // 与 findTarget 对称：同队只有靶标卫星在沙盒中放行，LOIC/普通卫星永远拒绝。
+            if (u.team == unit.team && !isSandboxTarget(u)) return true;
+            return !u.within(x, y, limit + u.hitSize() / 2f);
+        }
+        return true;
+    }
+
+    /**
+     * 子弹出膛方向：直接取「枪口 → 目标」。
+     * <p>
+     * <b>必须覆写</b>：本武器刻意不转向（{@code rotate = false}），而引擎的默认实现
+     * （{@code Weapon.bulletRotation}）在武器偏移为 0 时会退化成「单位朝向」——
+     * 把 {@code bulletX/bulletY == 单位位置} 代入后，
+     * <pre>
+     * Angles.angle(bulletX, bulletY, aimX, aimY) + (unit.rotation - unit.angleTo(aimX, aimY))
+     * </pre>
+     * 两项相消，结果就是 {@code unit.rotation}（卫星的**轨迹切线**）。
+     * 于是同轨道的卫星（切线相同）全部朝同一方向开火，与各自的目标无关 ——
+     * 这正是实测到的「指向同一个方向而非同一个目标」。
+     * <p>
+     * 这里直接返回枪口到目标的绝对角度，不依赖单位朝向，也不需要武器转向时间。
+     */
+    @Override
+    protected float bulletRotation(Unit unit, WeaponMount mount, float bulletX, float bulletY) {
+        return Angles.angle(bulletX, bulletY, mount.aimX, mount.aimY);
+    }
+
+    /** 开火：先扣弹药；无人接管时受"自动发射"开关约束，玩家亲自接管开火仅受弹药约束 */
+    @Override
+    protected void shoot(Unit unit, WeaponMount mount, float shootX, float shootY, float rotation) {
+        State s = state(unit.id);
+        if (!hasLoicUplink(unit)) {
+            s.uplinkLost = true;
+            return;
+        }
+        boolean manualPlayer = unit.isPlayer();
+        boolean blocked = (!manualPlayer && !s.autoFire) || s.ammo < 1f;
+        dbg(unit.id, "shoot", "entered player=" + manualPlayer
+                + " pos=(" + f0(shootX) + "," + f0(shootY) + ") aim=(" + f0(mount.aimX) + "," + f0(mount.aimY) + ")"
+                + " rot=" + f0(rotation)
+                + " ammo=" + f2(s.ammo) + " auto=" + s.autoFire
+                + " blocked=" + blocked + " target=" + desc(mount.target));
+        if (blocked) return;
+
+        // 先判定目标是否为低轨卫星（反星打击不受地面干扰穹顶阻断）
+        Unit target = null;
+        if (manualPlayer) {
+            target = findAimedSatellite(unit, shootX, shootY, mount.aimX, mount.aimY, bullet.range + Math.abs(shootY));
+        } else if (mount.target instanceof Unit u && isLowOrbitSatellite(u)) {
+            target = u;
+        }
+        // 对地开火前检查地面强干扰保护穹顶（被干扰区拒止，不扣弹药、不开火）
+        if (target == null) {
+            SatelliteManager.SatelliteRecord rec = SatelliteManager.recordOf(unit.id);
+            float checkX = mount.target instanceof Building b ? b.x : mount.aimX;
+            float checkY = mount.target instanceof Building b ? b.y : mount.aimY;
+            if (isGroundJammedFor(rec, checkX, checkY)) {
+                s.jammedBlocked = true;
+                return;
+            }
+        }
+        s.ammo -= 1f;
+
+        // 定制 LOIC 离子束发射音效（对地与对星共用；缺失时回退原版 shootForeshadow）
+        SiliconSounds.playOrFallback("loic-beam", mindustry.gen.Sounds.shootForeshadow,
+                shootX, shootY, Mathf.random(0.95f, 1.05f), 0.9f);
+
+        if (target != null) {
+            float hitX = target.x, hitY = target.y;
+            float beamRot = Angles.angle(shootX, shootY, hitX, hitY);
+            // 卫星目标不生成可碰撞子弹：补齐完整轨道离子束 + 命中爆裂视觉链
+            SatelliteUnits.ionShootFx.at(shootX, shootY, beamRot);
+            SatelliteUnits.ionOrbitalBeamFx.at(shootX, shootY, beamRot, new float[]{hitX, hitY});
+            SatelliteUnits.ionHitFx.at(hitX, hitY, beamRot);
+            Fx.shockwave.at(hitX, hitY);
+            if (!SatelliteManager.isAuthority()) return;
+            float beforeHealth = target.health;
+            target.health -= bullet.damage;
+            target.hitTime = 1f;
+            if (debug) {
+                dbg(unit.id, "satelliteDamage", "target=" + desc(target)
+                        + " hp=" + f2(beforeHealth) + "->" + f2(Math.max(0f, target.health)));
+            }
+            if (target.health <= 0f && target.isValid()) target.kill();
+            if (target.isValid()) {
+                SatelliteAlerts.onSatelliteDamaged(target, bullet.damage, Time.time);
+            } else {
+                Call.effect(Fx.blastExplosion, hitX, hitY, 0f, null);
+                Call.effect(Fx.sparkExplosion, hitX, hitY, 0f, null);
+                if (s.manualTargetUnitId == target.id) {
+                    s.clearManualTarget();
+                    silicon.world.blocks.satellite.SatelliteConsole.broadcastLoicTarget(unit.team, unit.id, s);
+                }
+            }
+            return;
+        }
+        super.shoot(unit, mount, shootX, shootY, rotation);
+    }
+
+    // ————— 诊断辅助 —————
+
+    private static String f0(float v) { return String.valueOf((int) v); }
+    private static String f2(float v) { return String.valueOf(Math.round(v * 100f) / 100f); }
+
+    /** 目标的可读描述（诊断日志用） */
+    private static String desc(Object t) {
+        if (t == null) return "null";
+        if (t instanceof Building b) return "Building(" + b.block.name + ",team=" + b.team + ",hp=" + (int) b.health + ")";
+        if (t instanceof Unit u) return "Unit(" + u.type.name + ",id=" + u.id + ",team=" + u.team + ")";
+        return t.getClass().getSimpleName();
+    }
+
+    /** 是否已就绪（弹药 ≥ 1 且开启自动发射）——UI 与调试用 */
+    public static boolean ready(Unit unit) {
+        State s = state(unit.id);
+        return s.autoFire && s.ammo >= 1f;
+    }
+
+    // ————————————————— 诊断插桩 —————————————————
+    //
+    // 开火链路连续多次判断失误（hasAmmo 门控、沙盒放宽、checkTarget 语义），
+    // 所以这里留下可开关的运行时日志：打开后能一次性区分
+    //   「武器根本没被更新」/「更新了但索敌为空」/「有目标但被校验清掉」/「校验通过却没进 shoot」
+    // 这四种完全不同的故障。默认关闭，避免刷屏。
+    //
+    // 输出**不走引擎日志**：last_log.txt 每次启动都会被清空重写，一次没进图的启动就会把
+    // 上一次的现场冲掉（已实际踩到）。这里直接追加写独立文件，除非手工删除否则不会丢。
+
+    /**
+     * 诊断开关（默认关闭，可在设置里按需打开）。
+     * <p>
+     * 仅在开启时才向数据目录写入 {@code silicon-loic-diag.log}，避免正式游玩时产生无意义的磁盘写入。
+     */
+    public static boolean debug = false;
+
+    /** 诊断文件行数上限（防无限增长；达到后停写并留一行标记） */
+    private static final int DIAG_MAX_LINES = 600;
+    private static int diagLines = 0;
+    private static boolean diagLimitHit = false;
+
+    /** 独立诊断文件（追加写，不经引擎日志系统，避免被 last_log.txt 覆盖） */
+    private static final String DIAG_FILE = "silicon-loic-diag.log";
+
+    /** 诊断输出节流（每颗卫星每 N tick 最多一条） */
+    private static final int DEBUG_INTERVAL = 60;
+    private static final ObjectMap<Integer, Integer> debugTick = new ObjectMap<>();
+
+    /** 诊断是否已被启用过一次（用于只写一次"诊断已启动"标记） */
+    private static boolean diagAnnounced = false;
+
+    /** 该卫星本轮是否应当输出诊断（按 tick 节流；返回 true 时已累计计数） */
+    private static boolean debugDue(int unitId) {
+        int t = debugTick.get(unitId, 0) + 1;
+        if (t >= DEBUG_INTERVAL) {
+            debugTick.put(unitId, 0);
+            return true;
+        }
+        debugTick.put(unitId, t);
+        return false;
+    }
+
+    /**
+     * 追加一行诊断到独立文件。
+     * <p>
+     * 用 {@code arc.Files} 的相对路径落在游戏数据目录（与 mods 同级），便于直接查看；
+     * 写失败绝不影响游戏逻辑（整段包在 try 里，异常直接吞掉）。
+     */
+    private static void diagLine(String text) {
+        if (diagLimitHit) return;
+        try {
+            // 用 java.io.FileWriter 显式 flush：arc 的 Fi.writeString 受缓冲影响，
+            // 之前的会话里出现过"世界已加载但文件仍是启动阶段内容"的假象。
+            java.io.File target = mindustry.Vars.dataDirectory.child(DIAG_FILE).file();
+            java.io.FileWriter fw = new java.io.FileWriter(target, true);
+            fw.write(text + "\n");
+            fw.flush();
+            fw.close();
+            if (++diagLines >= DIAG_MAX_LINES) {
+                diagLimitHit = true;
+                java.io.FileWriter end = new java.io.FileWriter(target, true);
+                end.write("[diag-limit] reached " + DIAG_MAX_LINES + " lines\n");
+                end.flush();
+                end.close();
+            }
+        } catch (Throwable ignored) {
+            // 诊断写失败不影响游戏
+        }
+    }
+
+    /** 统一诊断输出（只在 debug 打开时写文件） */
+    private static void dbg(int unitId, String stage, String detail) {
+        if (!debug) return;
+        if (!diagAnnounced) {
+            diagAnnounced = true;
+            diagLine("=== LOIC 诊断已启用 " + System.currentTimeMillis() + " ===");
+        }
+        diagLine("[" + stage + "] unit=" + unitId + " " + detail);
+    }
+
+    /** 上一次诊断时看到的目标（用于区分"从未找到过目标"与"目标被中途清掉"） */
+    private static final ObjectMap<Integer, Boolean> debugHadTarget = new ObjectMap<>();
+
+    /**
+     * 世界加载探针：由 {@code WorldLoadEvent} 调用（仅在 {@link #debug} 开启时写盘）。
+     * <p>
+     * 用途：区分"世界根本没加载"与"加载了但没有卫星/武器未更新"。
+     */
+    public static void diagWorldLoaded() {
+        if (!debug) return;
+        int sats = 0;
+        int armed = 0;
+        try {
+            for (Unit u : Groups.unit) {
+                if (!SatelliteUnits.isSatellite(u)) continue;
+                sats++;
+                if (u.type != null && u.type.hasWeapons() && u.type.weapons.size > 0) armed++;
+            }
+        } catch (Throwable ignored) {
+        }
+        diagLine("[worldLoaded] t=" + System.currentTimeMillis() + " sats=" + sats + " armedTypes=" + armed
+                + " debug=" + debug);
+    }
+}

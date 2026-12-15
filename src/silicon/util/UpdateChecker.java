@@ -27,8 +27,14 @@ import static mindustry.Vars.ui;
  * 下载后写入游戏 mods 目录（替换旧 Silicon jar），提示玩家重启游戏。
  */
 public class UpdateChecker {
-    /** 检查的 GitHub 仓库 */
-    public static final String REPO = "Xiaobei08/Silicon";
+    /**
+     * 检查的 GitHub 仓库。
+     * <p>
+     * <b>必须是本 fork</b>（rt334/Silicon）：早先沿用上游 Xiaobei08/Silicon，导致 fork 用户
+     * 根本收不到 fork 的构建（fork 的 release 全在 rt334 下），反而在上游发新版时被提示更新，
+     * 一更新就把本地 jar 覆盖成上游版——第二阶段功能（LOIC/反卫星/效率塔等）全部丢失。
+     */
+    public static final String REPO = "rt334/Silicon";
     // 用 /releases 列表而非 /releases/latest：latest 端点不返回 prerelease（本仓库 release 均为 prerelease 时返回 404）
     public static final String API_URL = "https://api.github.com/repos/" + REPO + "/releases";
     public static final String DOWNLOAD_PREFIX = "https://github.com/" + REPO + "/releases/download/";
@@ -165,11 +171,17 @@ public class UpdateChecker {
         return false;
     }
 
-    /** 提取数字段（"va0.10.0.0" → [0,10,0,0]） */
+    /** 提取数字段（"va0.10.0.0" → [0,10,0,0]）；带字母后缀的预览/占位版（"a0.14.0.0p"）额外追加 -1 段 */
     static int[] parse(String v) {
         String digits = v.replaceAll("[^0-9.]", "");
         String[] parts = digits.split("\\.");
-        int[] out = new int[parts.length];
+        // 尾部字母后缀（数字后紧跟字母，如 a0.14.0.0p）：按 Mindustry 的约定，预览/占位版
+        // 低于同号正式版。用追加一个 -1 段表达——
+        // 不处理的话 a0.14.0.0p 与 a0.14.0.0 会被判为相同版本，正式版发布时 p 版用户
+        // 永远收不到更新提示（这正是 fork 占位版长期收不到上游更新的原因之一）。
+        // 注意只认「数字后跟字母」：前缀里的 v/a（va0.13.0.1）不算后缀。
+        boolean hasSuffix = v != null && v.matches(".*\\d[A-Za-z].*");
+        int[] out = new int[parts.length + (hasSuffix ? 1 : 0)];
         for (int i = 0; i < parts.length; i++) {
             try {
                 out[i] = Integer.parseInt(parts[i]);
@@ -177,6 +189,7 @@ public class UpdateChecker {
                 out[i] = 0;
             }
         }
+        if (hasSuffix) out[out.length - 1] = -1;
         return out;
     }
 
@@ -218,7 +231,9 @@ public class UpdateChecker {
                     // jar 即 zip:魔数 "PK"
                     && data[0] == 'P' && data[1] == 'K'
                     // 与 Content-Length 比对(未知时为负数,跳过该项)
-                    && (res.getContentLength() <= 0 || res.getContentLength() == data.length);
+                    && (res.getContentLength() <= 0 || res.getContentLength() == data.length)
+                    // 版本自校验:挡住第三方代理的旧缓存、以及上游仓库的同名 jar(见方法注释)
+                    && jarMatchesTarget(data);
             if (!valid) {
                 // 内容不可信（截断/空响应）。第三方反代的典型故障正是「200 + HTML 错误页」，
                 // 若在这里直接判失败，CDN 抽风期间连直连兜底都不会试——与网络错误一样继续下一个源；
@@ -261,6 +276,50 @@ public class UpdateChecker {
                 Core.app.post(onError);
             }
         });
+    }
+
+    /**
+     * 下载内容是否属于目标版本。
+     * <p>
+     * 本仓库没有发布 SHA-256 资产，无法做密码学校验；这里用**内容自校验**补一道：
+     * 读 jar 内 {@code mod.hjson} 的 {@code version}，与 release tag 比对。
+     * <ul>
+     *   <li>tag 形如 {@code va0.13.0.1}（带 v 前缀）→ 要求 jar 内 version 严格等于 {@code a0.13.0.1}。
+     *       这能挡住两类真实故障：第三方代理返回过期缓存、以及 {@link #REPO} 曾是上游仓库时
+     *       拿到的上游同名 jar（上游版本号不同，会被拒并降级到下一个源）。</li>
+     *   <li>tag 不是版本号（如滚动发布的 {@code fork-latest}）→ 跳过版本比对，只靠 PK 魔数与长度。</li>
+     *   <li>jar 内读不到 {@code mod.hjson} → 跳过版本比对，避免误杀非标准打包。</li>
+     * </ul>
+     */
+    static boolean jarMatchesTarget(byte[] data) {
+        String want = latestVersion != null && latestVersion.startsWith("v")
+                ? latestVersion.substring(1) : null;
+        if (want == null || want.isEmpty()) return true;
+        String got = versionInJar(data);
+        return got == null || got.equals(want);
+    }
+
+    /** 从 jar 字节里读出 mod.hjson 的 version 行；读不到返回 null。 */
+    static String versionInJar(byte[] data) {
+        try (java.util.zip.ZipInputStream zin =
+                     new java.util.zip.ZipInputStream(new java.io.ByteArrayInputStream(data))) {
+            java.util.zip.ZipEntry e;
+            while ((e = zin.getNextEntry()) != null) {
+                if ("mod.hjson".equals(e.getName())) {
+                    byte[] buf = new byte[8192];
+                    int n = zin.read(buf);
+                    if (n <= 0) return null;
+                    String text = new String(buf, 0, n, java.nio.charset.StandardCharsets.UTF_8);
+                    for (String line : text.split("\n")) {
+                        String s = line.trim();
+                        if (s.startsWith("version:")) return s.substring("version:".length()).trim();
+                    }
+                    return null;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
     }
 
     /** 更新弹窗是否已显示（本次会话只弹一次） */

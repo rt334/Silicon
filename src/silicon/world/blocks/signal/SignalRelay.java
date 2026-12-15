@@ -18,6 +18,8 @@ import mindustry.gen.Groups;
 import mindustry.graphics.Drawf;
 import mindustry.ui.Styles;
 import mindustry.world.Block;
+import mindustry.world.meta.Stat;
+import mindustry.world.meta.StatUnit;
 import silicon.util.SignalOverlay;
 
 /**
@@ -58,12 +60,28 @@ public class SignalRelay extends Block {
             } else if (silicon.world.meta.Signal.isValidCode(value)) {
                 b.selectedSource = value;
             }
+            SignalChannel.bumpRevision();
         });
         // active 状态同步（服务器在激活状态变化时下发；客机应用后 H 覆盖可显示级联段）。
         // 客机伪造的 Boolean 会在下一 tick 的 updateActive 被本地重算覆盖，天然自愈。
         config(Boolean.class, (SignalRelayBuild b, Boolean v) -> {
-            if (v != null) b.active = v;
+            if (v != null) {
+                b.active = v;
+                SignalChannel.bumpRevision();
+            }
         });
+    }
+
+    @Override
+    public void setStats() {
+        super.setStats();
+        stats.add(Stat.range, RADIUS, StatUnit.blocks);
+    }
+
+    @Override
+    public void placeEnded(mindustry.world.Tile tile, mindustry.gen.Unit builder, int rotation, Object config) {
+        super.placeEnded(tile, builder, rotation, config);
+        silicon.util.SignalAutoBind.autoBindOnPlace(tile.build, config);
     }
 
     /**
@@ -75,6 +93,7 @@ public class SignalRelay extends Block {
     /** 标记缓存失效（建筑增删时调用） */
     public static void markDirty() {
         dirty = true;
+        SignalChannel.bumpRevision();
     }
 
     static void rebuildCache() {
@@ -97,7 +116,7 @@ public class SignalRelay extends Block {
         if (list.size > 0) {
             for (int i = list.size - 1; i >= 0; i--) {
                 SignalRelayBuild rb = list.get(i);
-                if (rb.removed || !rb.isValid()) {
+                if (rb.removed || !rb.isValid() || rb.team != team) {
                     list.remove(i);
                 }
             }
@@ -149,21 +168,21 @@ public class SignalRelay extends Block {
 
         @Override
         public void changeTeam(Team next) {
+            // 夺取/换队：立即停止沿用旧队编码转发，并失效分队缓存
+            active = false;
+            selectedSource = null;
             super.changeTeam(next);
-            // 夺取/换队：recache 按队分桶，不失效会让旧队仍把本中继当发射机（参与信号/CCI）、
-            // 新队列表却漏掉它（级联断一环）。与 SignalSource / SignalJammer 同款防护。
             SignalRelay.markDirty();
         }
 
         @Override
         public void updateTile() {
-            // 绑定信号自动失效：绑定的编码在本队已无任何存活信号源（源被拆掉/被打掉）时清除绑定。
-            // 编码是随机生成的，源拆掉后无法再建出同名源，留着绑定只会永久显示"信号不足"。
-            // 判定用「编码是否还存在」而非「是否在范围内」——源仍在但断电/超距/被干扰时保留绑定。
+            // 绑定信号自动失效：绑定的编码在本队已无任何存活信号源且超出 18s 通信星应急维持期时清除绑定。
+            // 判定用「上行链路是否还存在」而非「是否在范围内」——源仍在但断电/超距/被干扰时保留绑定。
             // 只在权威端判定，客机跟随 tileConfig 下发（避免网络延迟造成的误清）。
             if (selectedSource != null && !selectedSource.isEmpty()
                     && (!Vars.net.active() || silicon.util.SatelliteManager.isAuthority())
-                    && !SignalChannel.hasLiveSource(team, selectedSource)) {
+                    && !SignalChannel.hasUplink(team, selectedSource)) {
                 selectedSource = null;
                 configure("");
             }
@@ -226,6 +245,20 @@ public class SignalRelay extends Block {
          * <p>卫星链路：{@link silicon.util.SatelliteManager#satelliteStrengthAt} > 阈值（上行门控在内：
          * 编码无存活地面源时卫星静默）。
          */
+        /** 指定编码在 (wx, wy) 处的地面⊕卫星 RSS 合成入站有效强度（与 updateActive / SignalAutoBind 同口径） */
+        public static float inboundCombinedAt(Team team, String code, float wx, float wy) {
+            if (team == null || code == null || code.isEmpty()) return 0f;
+            float g = SignalChannel.groundEffAt(team, code, wx, wy);
+            float s = silicon.util.SatelliteManager.satelliteStrengthAt(team, code, wx, wy);
+            return (float) Math.sqrt((double) g * g + (double) s * s);
+        }
+
+        /** 蓝图/复制粘贴保留绑定编码（未绑定返回 null，仍允许放置时自动绑定） */
+        @Override
+        public Object config() {
+            return (selectedSource == null || selectedSource.isEmpty()) ? null : selectedSource;
+        }
+
         void updateActive() {
             boolean newActive = false;
             inGroundEff = 0f;
@@ -233,12 +266,7 @@ public class SignalRelay extends Block {
             // 被禁用（如开关控制）或断电时不激活；未绑定编码不转发
             if (enabled && hasPower() && selectedSource != null && !selectedSource.isEmpty()) {
                 inGroundEff = SignalChannel.groundEffAt(team, selectedSource, x, y);
-                // 卫星侧总是取（原先只在「地面不达标」时才取，导致面板的「卫星」列在地面有信号时恒显示 0，
-                // 同一面板两行来自两套算法）
                 inSatEff = silicon.util.SatelliteManager.satelliteStrengthAt(team, selectedSource, x, y);
-                // 判定与显示同一口径：显示端（H 覆盖、频谱"可用度"列）用的是 地面 ⊕ 卫星 的非相干功率合成
-                // √(g² + s²)（SignalChannel.usableAll），这里曾用 max(g, s) 判定 —— 两者恒不相等（合成值 ≥ max），
-                // 于是在阈值 3.3 附近会出现"H 上显示 3.4，中继却不转发"。统一到显示端的合成值。
                 float combined = (float) Math.sqrt((double) inGroundEff * inGroundEff + (double) inSatEff * inSatEff);
                 if (combined > FORWARD_THRESHOLD) newActive = true;
             }
@@ -279,7 +307,7 @@ public class SignalRelay extends Block {
             return qi == query.length();
         }
 
-        /** 重建源按钮区（按搜索模糊过滤；无匹配显示提示） */
+        /** 重建源按钮区（按搜索模糊过滤；显示信道 #CH 与本点是否可达 >3.3 绿点；同码去重） */
         void rebuildSourceButtons(Table srcTable, String filter) {
             srcTable.clearChildren();
             srcTable.center();
@@ -287,16 +315,22 @@ public class SignalRelay extends Block {
             boolean any = false;
             arc.scene.ui.ButtonGroup<arc.scene.ui.TextButton> group = new arc.scene.ui.ButtonGroup<>();
             group.setMinCheckCount(0); // 允许全不选（默认 1 会在 add() 时强制勾选第一个按钮，且无法取消）
-            int perRow = 5, count = 0;
+            arc.struct.ObjectSet<String> seen = new arc.struct.ObjectSet<>();
+            int perRow = 4, count = 0;
             for (SignalSource.SignalSourceBuild sb : srcs) {
                 String code = sb.signal == null ? "----" : sb.signal.name;
+                if (!seen.add(code)) continue;
                 if (!filter.isEmpty() && !fuzzyMatch(code, filter)) continue;
                 any = true;
-                arc.scene.ui.TextButton btn = new arc.scene.ui.TextButton(code, Styles.flatTogglet);
+                boolean reachable = inboundCombinedAt(team, code, x, y) > FORWARD_THRESHOLD;
+                String dot = reachable ? "[green]●[] " : "[lightgray]○[] ";
+                String label = dot + code + " [lightgray]#" + sb.channel + "[]";
+                arc.scene.ui.TextButton btn = new arc.scene.ui.TextButton(label, Styles.flatTogglet);
+                btn.name = code;
                 btn.setChecked(code.equals(selectedSource));
                 btn.clicked(() -> configure(code));
                 group.add(btn);
-                srcTable.add(btn).size(88f, 40f).pad(1f);
+                srcTable.add(btn).size(112f, 38f).pad(1f);
                 if (++count % perRow == 0) srcTable.row();
             }
             srcBtnGroup = group;
@@ -306,13 +340,15 @@ public class SignalRelay extends Block {
             }
         }
 
-        /** 信号源列表签名（数量 + 编号集合），用于检测列表变化 */
+        /** 信号源列表签名（数量 + 编码 + 信道 + 本点是否可达），用于检测列表或可达性变化 */
         String sourceSignature() {
             StringBuilder sb = new StringBuilder();
             Seq<SignalSource.SignalSourceBuild> srcs = SignalSource.allSources(team);
             sb.append(srcs.size).append(':');
             for (SignalSource.SignalSourceBuild s : srcs) {
-                sb.append(s.signal == null ? "----" : s.signal.name).append(',');
+                String code = s.signal == null ? "----" : s.signal.name;
+                boolean reach = inboundCombinedAt(team, code, x, y) > FORWARD_THRESHOLD;
+                sb.append(code).append('#').append(s.channel).append(reach ? '+' : '-').append(',');
             }
             return sb.toString();
         }
@@ -337,7 +373,7 @@ public class SignalRelay extends Block {
                 t.add(Core.bundle.get("block.silicon-signal-relay.source")).colspan(SignalJammer.CHANNEL_MAX).center()
                         .color(mindustry.graphics.Pal.accent).pad(2f);
                 t.row();
-                // 源按钮区（先声明，供搜索框回调引用）：ScrollPane 限制高度，每行 5 个换行，按钮网格居中
+                // 源按钮区（先声明，供搜索框回调引用）：ScrollPane 限制高度，每行 4 个换行，按钮网格居中
                 Table srcTable = new Table();
                 // 搜索框（标题下方）：按编号过滤信号源
                 arc.scene.ui.TextField search = t.field("", text -> rebuildSourceButtons(srcTable, text.trim()))
@@ -348,27 +384,30 @@ public class SignalRelay extends Block {
                 arc.scene.ui.ScrollPane pane = new arc.scene.ui.ScrollPane(srcTable, Styles.noBarPane);
                 pane.setScrollingDisabled(true, false); // 禁水平滚动，允许垂直滚轮翻页
                 // 跨满整行（与标题同宽），限高
-                t.add(pane).height(160f).colspan(SignalJammer.CHANNEL_MAX).growX().padTop(2f);
+                t.add(pane).height(152f).minWidth(456f).colspan(SignalJammer.CHANNEL_MAX).growX().padTop(2f);
                 t.row();
                 // 清除按钮（跨满整行居中，与标题/按钮对齐）
                 t.button(Core.bundle.get("block.silicon-signal-relay.source.clear"), Styles.defaultt,
-                        () -> configure("")).colspan(SignalJammer.CHANNEL_MAX).center().size(88f, 40f).padTop(2f);
+                        () -> configure("")).colspan(SignalJammer.CHANNEL_MAX).center().size(88f, 38f).padTop(2f);
                 t.row();
                 // 信号频谱：本点 5 信道占用/干扰/可用强度（当前转发信道行高亮）
                 silicon.ui.SignalSpectrum.buildSection(t, this, () -> signalChannel());
-                // 实时刷新：信号源列表变化（增删/编号变更）时重建按钮区（保持搜索过滤；点击不受影响）
+                // 实时刷新：信号源列表/信道/可达性变化时重建按钮区（5 tick 节流避免每帧重算入站强度）
                 lastSrcSignature = "";
+                int[] sigTick = {4};
                 pane.update(() -> {
-                    String sig = sourceSignature();
-                    if (!sig.equals(lastSrcSignature)) {
-                        lastSrcSignature = sig;
-                        rebuildSourceButtons(srcTable, search.getText().trim());
+                    if (++sigTick[0] >= 5) {
+                        sigTick[0] = 0;
+                        String sig = sourceSignature();
+                        if (!sig.equals(lastSrcSignature)) {
+                            lastSrcSignature = sig;
+                            rebuildSourceButtons(srcTable, search.getText().trim());
+                        }
                     }
-                    // 选中态实时同步：清除绑定/外部 configure 变更不触发重建，这里让按钮高亮始终
-                    // 跟随 selectedSource（未绑定=全部不亮，杜绝"未绑定却残留选中黄框"）
+                    // 选中态实时同步：按 btn.name 匹配纯编码（不受彩色标记影响）
                     if (srcBtnGroup != null) {
                         for (arc.scene.ui.TextButton b : srcBtnGroup.getButtons()) {
-                            b.setChecked(selectedSource != null && selectedSource.contentEquals(b.getText()));
+                            b.setChecked(selectedSource != null && selectedSource.equals(b.name));
                         }
                     }
                 });
@@ -383,18 +422,48 @@ public class SignalRelay extends Block {
             return SignalSource.strengthAt(x, y, wx, wy);
         }
 
-        /** 选中时显示信号范围（激活=深蓝，未激活=灰色） */
+        /** 悬停/选中时显示本队中继器绑定编码、信道与实时状态（对敌方隐藏） */
+        @Override
+        public void display(Table table) {
+            super.display(table);
+            if (Vars.player != null && Vars.player.team() != team) return;
+            table.row();
+            table.label(() -> {
+                String key = forwardStatusKey();
+                String state = key == null ? Core.bundle.get("block.silicon-signal-relay.active")
+                        : "[lightgray]" + Core.bundle.get(key) + "[]";
+                if (selectedSource == null || selectedSource.isEmpty()) {
+                    return state;
+                }
+                return Core.bundle.format("block.silicon-signal-relay.hover", selectedSource, signalChannel(), state);
+            }).color(arc.graphics.Color.lightGray).pad(2f).width(190f).wrap().left();
+        }
+
+        /** 选中时显示信号范围与同编码上游连线（激活=深蓝，未激活=灰色/断链绯红；纯卫星供信显星轨青菱标） */
         @Override
         public void drawSelect() {
             super.drawSelect();
             Draw.color(active ? SignalOverlay.SIGNAL_COLOR : SignalOverlay.NO_SIGNAL_COLOR, active ? 0.6f : 0.3f);
             Lines.stroke(2f);
             Lines.circle(x, y, RADIUS * 8f);
+            if (selectedSource != null && !selectedSource.isEmpty()
+                    && (Vars.player == null || Vars.player.team() == team)) {
+                Building up = SignalOverlay.findRelayUpstream(team, this);
+                if (up != null) {
+                    float dist = Mathf.dst(up.x, up.y, x, y);
+                    int segs = Math.max(4, (int) (dist / 10f));
+                    Lines.stroke(1.6f);
+                    Draw.color(active ? SignalOverlay.SIGNAL_COLOR : SignalJammer.JAM_COLOR, active ? 0.8f : 0.65f);
+                    Lines.dashLine(up.x, up.y, x, y, segs);
+                    Lines.circle(up.x, up.y, 6f);
+                } else if (active) {
+                    Lines.stroke(1.6f);
+                    Draw.color(arc.graphics.Color.valueOf("4de0ff"), 0.85f);
+                    Lines.poly(x, y, 4, 10f, 45f);
+                }
+            }
             Draw.reset();
         }
-
-        // 悬停信息面板不再追加自定义行：只保留原版 bar（生命/电力）。
-        // 绑定编号与实时转发状态仍在配置面板里显示（statusText），悬停面板保持与原版方块一致。
 
         /** 存档版本：2 = bool(active) + i(channel) + str(selectedSource)；覆写 version() 使读档时绑定/信道不丢失 */
         @Override

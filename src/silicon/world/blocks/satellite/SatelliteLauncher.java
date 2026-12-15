@@ -2,33 +2,25 @@ package silicon.world.blocks.satellite;
 
 import arc.Core;
 import arc.func.Boolp;
-import arc.graphics.Blending;
-import arc.graphics.Color;
 import arc.graphics.g2d.Draw;
-import arc.graphics.g2d.Fill;
-import arc.graphics.g2d.Lines;
-import arc.math.Angles;
+import arc.graphics.g2d.TextureRegion;
 import arc.math.Mathf;
 import arc.scene.Element;
-import arc.scene.ui.ButtonGroup;
 import arc.scene.ui.Image;
 import arc.scene.ui.Label;
-import arc.scene.ui.TextButton;
 import arc.scene.ui.layout.Table;
 import arc.struct.Seq;
 import arc.util.Time;
 import arc.util.io.Reads;
 import arc.util.io.Writes;
-import mindustry.graphics.Layer;
+import mindustry.entities.Effect;
 
 import java.util.Locale;
 import mindustry.content.Items;
 import mindustry.content.Liquids;
-import mindustry.ctype.UnlockableContent;
 import mindustry.gen.Building;
-import mindustry.gen.Call;
 import mindustry.gen.Groups;
-import mindustry.gen.Tex;
+import mindustry.graphics.Drawf;
 import mindustry.graphics.Pal;
 import mindustry.type.Item;
 import mindustry.type.ItemStack;
@@ -39,6 +31,10 @@ import mindustry.Vars;
 import mindustry.world.Block;
 import mindustry.world.meta.Stat;
 import mindustry.world.meta.StatUnit;
+import silicon.ui.SatelliteLauncherDialog;
+import silicon.ui.SatelliteUiTheme;
+import silicon.util.MessageSystem;
+import silicon.util.SatelliteLaunchVfx;
 import silicon.util.SatelliteManager;
 import silicon.world.blocks.signal.SignalChannel;
 
@@ -54,8 +50,6 @@ import static mindustry.type.ItemStack.with;
 public class SatelliteLauncher extends Block {
     /** 信号卫星生产耗时（tick），60 秒 */
     public static final float PRODUCE_TIME_SIGNAL = 60f * 60f;
-    /** 测试卫星生产耗时（tick），1 秒 */
-    public static final float PRODUCE_TIME_TEST = 60f;
     /** 生产阶段耗电（/秒，Mindustry 按 /60 tick 计） */
     public static final float POWER_CONSUMPTION = 5000f / 60f;
     /** 发射所需缓冲电力 */
@@ -66,7 +60,11 @@ public class SatelliteLauncher extends Block {
     public static final int OIL_CAPACITY = SatelliteConsole.ORBIT_MAX_FUEL;
     /** 生产所需冷冻液 */
     public static final int COST_CRYOFLUID = 1000;
-    /** 生产所需物品材料 */
+    /** 离子炮卫星所需冷冻液（比信号卫星多一倍：它是武器，产线也更重） */
+    public static final int COST_CRYOFLUID_ION = 2000;
+    /** 离子炮卫星生产耗时（120 秒，是信号卫星的两倍） */
+    public static final float PRODUCE_TIME_ION = 60f * 120f;
+    /** 生产所需物品材料（信号卫星） */
     public static final ItemStack[] PRODUCTION_ITEMS = with(
             Items.copper, 5000,
             Items.silicon, 5000,
@@ -74,27 +72,74 @@ public class SatelliteLauncher extends Block {
             Items.surgeAlloy, 1250
     );
 
+    /**
+     * 所有类型配方的材料**并集**：发射中枢的输入过滤与容量按它算。
+     * <p>
+     * 之前输入过滤用的是 {@link #PRODUCTION_ITEMS}（信号卫星那一套：铜/硅/塑钢/巨浪），
+     * 于是**离子炮需要的钍被 {@code acceptItem} 直接拒收**——表现为"钍送不进去、配方永远凑不齐"。
+     * 数量取各类型的最大值，仅用于容量核算（过滤只看材料种类）。
+     */
+    public static final ItemStack[] ALL_PRODUCTION_ITEMS = with(
+            Items.copper, 5000,
+            Items.silicon, 8000,
+            Items.thorium, 3000,
+            Items.plastanium, 2000,
+            Items.surgeAlloy, 2000
+    );
+
     /** 卫星种类：信号卫星 */
     public static final int TYPE_SIGNAL = 0;
-    /** 卫星种类：测试卫星（材料 1 硅，效果同信号卫星：星下点覆盖；低成本快速生产，仅用于测试；沙盒模式专属） */
-    public static final int TYPE_TEST = 1;
+    /**
+     * 卫星种类：**近地轨道离子炮（LOIC）**——对地武器卫星。
+     * <p>
+     * "近地"二字就是它的轨道约束：只能发射到 {@code SatelliteConsole.ORBIT_LEO}（见 {@code orbitAllowed}）。
+     * 它是本阶段循环的进攻端：LOIC 威胁地面建筑，地面的反卫星拦截塔反过来威胁它，而它只有 400 血、
+     * 两发拦截就掉——武器卫星本身是需要保护的资产。
+     * <p>
+     * 编号保持 2：编号 1 是已删除的"测试卫星"，为不改动存档里的类型编号而留空。
+     */
+    public static final int TYPE_ION = 2;
+    /** 类型编号上界（含已废弃编号；读档夹取越界值时用） */
+    public static final int TYPE_COUNT = 3;
+    /** 全部**有效**类型（UI 遍历用；不含已废弃的编号 1） */
+    public static final int[] TYPES = {TYPE_SIGNAL, TYPE_ION};
+    /**
+     * 类型是否有效。
+     * <p>编号 1 是已删除的"测试卫星"：旧存档里可能残留，读档时一律按信号卫星处理。
+     */
+    public static boolean isValidType(int type) {
+        return type == TYPE_SIGNAL || type == TYPE_ION;
+    }
 
-    /** 测试卫星的生产材料（1 硅，无冷冻液） */
-    public static final ItemStack[] TEST_PRODUCTION_ITEMS = with(Items.silicon, 1);
+    /** 将越界或已废弃的编号（如旧版测试卫星 1）归一化为信号卫星，避免配置/快照/读档落入无效档位 */
+    public static int normalizeType(int type) {
+        return isValidType(type) ? type : TYPE_SIGNAL;
+    }
+
+    /** 离子炮卫星的生产材料：硅与钍打底，再叠塑钢与巨浪——它是武器，门槛要压住 */
+    public static final ItemStack[] ION_PRODUCTION_ITEMS = with(
+            Items.silicon, 8000,
+            Items.thorium, 3000,
+            Items.plastanium, 2000,
+            Items.surgeAlloy, 2000
+    );
 
     /** 按种类返回生产所需物品材料 */
     public static ItemStack[] productionItems(int type) {
-        return type == TYPE_TEST ? TEST_PRODUCTION_ITEMS : PRODUCTION_ITEMS;
+        if (type == TYPE_ION) return ION_PRODUCTION_ITEMS;
+        return PRODUCTION_ITEMS;
     }
 
     /** 按种类返回生产所需冷冻液 */
     public static int productionCryofluid(int type) {
-        return type == TYPE_TEST ? 0 : COST_CRYOFLUID;
+        if (type == TYPE_ION) return COST_CRYOFLUID_ION;
+        return COST_CRYOFLUID;
     }
 
-    /** 按种类返回生产耗时（测试卫星 1 秒，信号卫星 60 秒） */
+    /** 按种类返回生产耗时（信号卫星 60 秒，离子炮 120 秒） */
     public static float produceTime(int type) {
-        return type == TYPE_TEST ? PRODUCE_TIME_TEST : PRODUCE_TIME_SIGNAL;
+        if (type == TYPE_ION) return PRODUCE_TIME_ION;
+        return PRODUCE_TIME_SIGNAL;
     }
 
     /** 数量格式化（原版风格）：>=1000 显示为 x.xk（5000→5.0k、1250→1.3k、1000→1.0k，k 后缀灰色），小于 1000 原样显示 */
@@ -122,6 +167,9 @@ public class SatelliteLauncher extends Block {
         }
     }
 
+    /** 开井底座贴图（用于实机内动态绘制机械爪、组装全息与发射井余热；缺图时回落到默认 region） */
+    public TextureRegion baseRegion;
+
     public SatelliteLauncher(String name) {
         super(name);
         buildType = SatelliteLauncherBuild::new;
@@ -130,19 +178,34 @@ public class SatelliteLauncher extends Block {
         destructible = true;
         update = true;
         configurable = true;
+        // 卫星升空光柱与入轨星芒高达 380px+，放大裁剪半径防止镜头微移时特效被提前裁切
+        clipSize = 900f;
         // 生产阶段耗电（电网直耗）；发射用 10000 缓冲由本方块充电积累
         consumePower(POWER_CONSUMPTION);
         // 材料储存（物品 + 液体：石油/冷冻液）
         hasItems = true;
         acceptsItems = true;
-        itemCapacity = 5000 + 5000 + 1250 + 1250;
+        /** 物品容量：按所有类型里最大的那套配方算（离子炮 硅8000+钍3000+塑钢2000+巨浪2000 = 15000） */
+        itemCapacity = 15000;
         hasLiquids = true;
-        liquidCapacity = OIL_CAPACITY + COST_CRYOFLUID;
+        // 液体容量必须按「最高轨道石油 + 最贵配方冷冻液」算：LOIC 要 2000 冷冻液，
+        // 原先只加 COST_CRYOFLUID（1000）→ 油满 8000 时冷冻液最多存到 9000 上限的一千，
+        // 表现为「冷冻液怎么也凑不到 2000，离子炮永远开不了工」。
+        liquidCapacity = OIL_CAPACITY + Math.max(COST_CRYOFLUID, COST_CRYOFLUID_ION);
         // 卫星种类走 configure 同步（服务器权威下发，各端选中类型一致）
         config(Integer.class, (SatelliteLauncherBuild b, Integer v) ->
-                b.selectedType = Math.max(TYPE_SIGNAL, Math.min(TYPE_TEST, v == null ? TYPE_SIGNAL : v)));
-        // 运行时快照（battery|progress|produced）：服务器周期下发，客机应用镜像，使面板/提示与主机一致
+                b.selectedType = normalizeType(v == null ? TYPE_SIGNAL : v));
+        // 运行时快照（battery|progress|produced|lockedType）：服务器周期下发，客机应用镜像，使面板/提示与主机一致
         config(String.class, (SatelliteLauncherBuild b, String s) -> b.applySnapshot(s));
+    }
+
+    @Override
+    public void load() {
+        super.load();
+        baseRegion = Core.atlas.find(name + "-base");
+        if (!baseRegion.found()) {
+            baseRegion = Core.atlas.find("satellite-launcher-base");
+        }
     }
 
     /** 快照字段分隔符 */
@@ -155,23 +218,49 @@ public class SatelliteLauncher extends Block {
     public void setStats() {
         super.setStats();
         stats.add(Stat.powerCapacity, LAUNCH_POWER, StatUnit.powerSecond);
-        stats.add(Stat.productionTime, produceTime(TYPE_SIGNAL) / 60f, StatUnit.seconds);
-        for (ItemStack stack : PRODUCTION_ITEMS) {
+        // 两种卫星的配方与耗时不同，必须分别列出：此前只写信号卫星口径，
+        // 离子炮的 120 秒 / 冷冻液 2000 在图鉴里完全看不到。
+        stats.add(Stat.productionTime, Core.bundle.format("block.silicon-satellite-launcher.stat.time",
+                (int) (produceTime(TYPE_SIGNAL) / 60f), (int) (produceTime(TYPE_ION) / 60f)));
+        for (ItemStack stack : ALL_PRODUCTION_ITEMS) {
             stats.add(Stat.input, stack);
         }
+        stats.add(Stat.input, Liquids.cryofluid,
+                Math.max(COST_CRYOFLUID, COST_CRYOFLUID_ION), false);
     }
 
     public class SatelliteLauncherBuild extends Building {
         /** 当前选择的卫星种类（0=信号卫星） */
         public int selectedType = TYPE_SIGNAL;
+        /**
+         * 本次生产锁定的类型：在**生产开始**（首次扣材料）时确定，之后切换选择器不影响这一颗。
+         * <p>
+         * 没有它的时候，类型的唯一来源是 {@link #selectedType}（当前选择），于是"用 A 的配方生产、
+         * 切成 B 再发射"会发射出 B —— 材料与成品不符，离子炮那套贵配方（硅 8000 · 钍 3000 …）
+         * 尤其明显。生产面板、发射与存档都改用本字段。
+         */
+        public int lockedType = TYPE_SIGNAL;
         /** 生产进度（tick） */
         public float progress = 0f;
         /** 发射缓冲电量（0~10000，电网供电时充电积累，发射时一次性消耗） */
         public float battery = 0f;
         /** 本中枢是否已生产完成一颗（待发射） */
         public boolean produced = false;
-        /** 发射动画计时（tick，-1=未在发射）：由 SatelliteManager 在发射成功时启动，方块自绘特效（绕开 Effect 渲染管线，保证可见） */
+        /** 发射动画计时（tick，-1=未在发射）：权威端发射成功时启动，联机客机由 sat-launch-fx 同步启动 */
         public float launchAnim = -1f;
+        /** 本次发射动画对应的卫星种类与轨道（纯客户端表现字段，不落存档） */
+        public int launchType = TYPE_SIGNAL;
+        public int launchOrbit = SatelliteConsole.ORBIT_LEO;
+
+        /** 启动五阶段发射特效并触发近场震屏（单机/主机/客机统一入口） */
+        public void triggerLaunchAnim(int type, int orbit) {
+            this.launchType = isValidType(type) ? type : TYPE_SIGNAL;
+            this.launchOrbit = Mathf.clamp(orbit, SatelliteConsole.ORBIT_LEO, SatelliteConsole.ORBIT_SSO);
+            this.launchAnim = 0f;
+            if (!Vars.headless) {
+                Effect.shake(7.5f, 45f, x, y);
+            }
+        }
         /** 石油需求显示用轨道：绑定本中枢的唯一控制台的所选轨道（无唯一绑定控制台为 -1 → 面板显示区间） */
         private int displayOrbit = -1;
         /** 控制台轨道扫描节流（显示面板帧） */
@@ -185,12 +274,13 @@ public class SatelliteLauncher extends Block {
         /** 运行状态快照同步计时（服务器每 SNAPSHOT_INTERVAL tick 向客机下发一次） */
         private int snapshotTimer = 0;
 
-        /** 服务器构造本中枢运行快照（整数化减小包体） */
+        /** 服务器构造本中枢运行快照（整数化减小包体；v2 追加 lockedType） */
         String snapshot() {
-            return (int) battery + "" + SNAP_SEP + (int) progress + SNAP_SEP + (produced ? "1" : "0");
+            return (int) battery + "" + SNAP_SEP + (int) progress + SNAP_SEP + (produced ? "1" : "0")
+                    + SNAP_SEP + lockedType;
         }
 
-        /** 客机应用主机下发的运行快照（battery|progress|produced）；解析失败忽略（防伪造串） */
+        /** 客机应用主机下发的运行快照（battery|progress|produced|lockedType）；解析失败忽略 */
         void applySnapshot(String s) {
             // 主机权威守卫:该处理器挂在 tileConfig 双向通道上,任何同队客户端都能向服务器
             // 发包走这里——若不拦截,发一条 "10000|0|1" 即可在主机上凭空造出跳过全部
@@ -199,10 +289,14 @@ public class SatelliteLauncher extends Block {
             if (Vars.net.server()) return;
             try {
                 String[] p = s.split("\\" + SNAP_SEP, -1);
-                if (p.length != 3) return;
+                if (p.length != 3 && p.length != 4) return;
                 battery = Math.max(0f, Math.min(LAUNCH_POWER, Integer.parseInt(p[0])));
-                progress = Math.max(0f, Math.min(produceTime(selectedType), Integer.parseInt(p[1])));
+                if (p.length == 4) {
+                    lockedType = normalizeType(Integer.parseInt(p[3]));
+                }
                 produced = p[2].equals("1");
+                int progressType = produced ? lockedType : (p.length == 4 ? lockedType : selectedType);
+                progress = Math.max(0f, Math.min(produceTime(progressType), Integer.parseInt(p[1])));
             } catch (NumberFormatException ignored) {
             }
         }
@@ -238,17 +332,28 @@ public class SatelliteLauncher extends Block {
             }
             // 断电不生产（进度保留）
             if (power == null || power.status <= 0.001f) return;
-            // 测试卫星沙盒专属：非沙盒模式不生产（配置被存档/原理图带入时兜底；不消耗任何材料）
-            if (selectedType == TYPE_TEST && !SatelliteManager.testSatelliteAvailable()) return;
-            // 生产开始：检查并一次性扣除材料（进度 > 0 表示已扣）
+            // 生产开始：检查并一次性扣除材料（进度 > 0 表示已扣）。
+            // **同时锁定这一颗的类型**：否则会出现"用离子炮的材料生产完、切到信号卫星再发射"
+            // （或者反过来），材料与成品不符。锁定后，切换类型选择器只影响下一颗。
             if (progress <= 0f) {
                 if (!hasProductionMaterials()) return;
                 consumeProductionMaterials();
+                lockedType = selectedType;
             }
             progress += delta();
-            if (progress >= produceTime(selectedType)) {
-                progress = produceTime(selectedType);
+            if (progress >= produceTime(lockedType)) {
+                progress = produceTime(lockedType);
                 produced = true;
+                String typeKey = lockedType == TYPE_ION
+                        ? "block.silicon-satellite-launcher.type.ion"
+                        : "block.silicon-satellite-launcher.type.signal";
+                // 生产完成提示属于队内私有情报：仅在本地玩家同队（或单机无玩家上下文）时弹出，避免泄露敌方产星时机
+                if (!Vars.headless && (Vars.player == null || Vars.player.team() == team)) {
+                    MessageSystem.instance.post(MessageSystem.info(
+                            Core.bundle.get("block.silicon-satellite-launcher.complete.title"),
+                            Core.bundle.format("block.silicon-satellite-launcher.complete",
+                                    Core.bundle.get(typeKey)), 8f));
+                }
                 register();
             }
         }
@@ -283,11 +388,11 @@ public class SatelliteLauncher extends Block {
             }
         }
 
-        /** 物品输入：仅接受生产所需材料（铜/硅/塑钢/巨浪合金），且未满库存（override 默认的 consumesItem 检查） */
+        /** 物品输入：接受**所有类型**的生产材料（并集，含离子炮要的钍），且未满库存 */
         @Override
         public boolean acceptItem(Building source, Item item) {
             if (items.get(item) >= itemCapacity) return false;
-            for (ItemStack stack : PRODUCTION_ITEMS) {
+            for (ItemStack stack : ALL_PRODUCTION_ITEMS) {
                 if (stack.item == item) return true;
             }
             return false;
@@ -336,106 +441,92 @@ public class SatelliteLauncher extends Block {
             unregister();
         }
 
-        /** 绘制：生产完成时方块上方悬浮「可发射」提示；发射时自绘光柱尾焰发射特效（方块可见即特效可见） */
+        @Override
+        public void changeTeam(mindustry.game.Team next) {
+            // 必须在 super.changeTeam 之前从旧队待发射列表摘除，再按新队重新登记，
+            // 否则旧队 readyLaunchers 永久残留幽灵项且新队看不到这台已就绪中枢。
+            unregister();
+            displayOrbit = -1;
+            super.changeTeam(next);
+            if (produced) register();
+        }
+
+        /** 绘制：开井底座 + 井内实时生产/就绪载荷与四臂机械爪 + 五阶段电影级发射特效 */
         @Override
         public void draw() {
-            super.draw();
-            // 发射特效：方块自绘（光柱尾焰 + 向上粒子 + 烟柱），绕开引擎 Effect 渲染管线
+            if (baseRegion != null && baseRegion.found()) {
+                Draw.rect(baseRegion, x, y);
+            } else {
+                super.draw();
+            }
+            boolean hasPow = power != null && power.status > 0.001f;
+            int shownType = (produced || progress > 0f) ? lockedType : selectedType;
+            float total = produceTime(shownType);
+            float prodFrac = produced ? 1f : (total > 0f ? Mathf.clamp(progress / total) : 0f);
+            float batFrac = Mathf.clamp(battery / LAUNCH_POWER);
+
+            SatelliteLaunchVfx.drawSiloState(x, y, hasPow, enabled, produced, prodFrac, batFrac, shownType, launchAnim);
+
+            // 定时发射最后 5 秒井口暖红预热与泄压蒸汽（仅同队/本地可见，零目标坐标泄露）
+            if (launchAnim < 0f && (Vars.player == null || Vars.player.team() == team)) {
+                if (Time.time - lastSelectConsoleScan >= 15f || Time.time < lastSelectConsoleScan) {
+                    lastSelectConsoleScan = Time.time;
+                    cachedSelectConsole = findBoundConsole();
+                }
+                if (cachedSelectConsole != null && cachedSelectConsole.isValid()
+                        && cachedSelectConsole.team == team && cachedSelectConsole.isPreheating()) {
+                    float preheatP = 1f - Mathf.clamp(cachedSelectConsole.scheduleRemainingTicks / SatelliteConsole.PREHEAT_TICKS);
+                    SatelliteLaunchVfx.drawSiloPreheat(x, y, preheatP);
+                }
+            }
+
             if (launchAnim >= 0f) {
                 launchAnim += Time.delta;
-                if (launchAnim > 90f) {
+                if (launchAnim >= SatelliteLaunchVfx.DURATION_TICKS) {
                     launchAnim = -1f;
                 } else {
-                    float t = Math.min(1f, launchAnim / 90f);
-                    Draw.z(Layer.effect);
-
-                    // —— 地面段：起喷白闪 + 扩散冲击环（前 45%，加色混合）——
-                    if (t < 0.45f) {
-                        float rt = t / 0.45f;
-                        Draw.blend(Blending.additive);
-                        Draw.color(Color.white, 0.55f * (1f - rt));
-                        Fill.circle(x, y, 4f + rt * 16f);
-                        Draw.color(Pal.lightOrange, 0.7f * (1f - rt));
-                        Lines.stroke(0.5f + 3f * (1f - rt));
-                        Lines.circle(x, y, 6f + rt * 36f);
-                        Draw.blend(Blending.normal);
-                    }
-
-                    // —— 垂直光柱：外层辉光 → 橙色主体 → 白色内核，底宽顶窄、随时间收束（加色混合）——
-                    float bh = 130f * Mathf.pow(t, 0.3f);          // 柱高快速长成
-                    float bw = 5.5f * (1f - t * 0.55f);            // 底半宽随时间收束
-                    Draw.blend(Blending.additive);
-                    Draw.color(Pal.lightOrange, 0.22f * (1f - t * 0.35f));
-                    Fill.quad(x - bw, y, x + bw, y, x + bw * 0.55f, y + bh, x - bw * 0.55f, y + bh);
-                    Draw.color(Pal.lightOrange, 0.65f * (1f - t * 0.45f));
-                    Fill.quad(x - bw * 0.42f, y, x + bw * 0.42f, y, x + bw * 0.16f, y + bh, x - bw * 0.16f, y + bh);
-                    Draw.color(Color.white, 0.5f * (1f - t));
-                    Fill.quad(x - bw * 0.14f, y, x + bw * 0.14f, y, x + bw * 0.05f, y + bh * 0.9f, x - bw * 0.05f, y + bh * 0.9f);
-
-                    // —— 上升粒子流：种子化确定性轨迹（初相错落 + 正弦横漂 + 升高缩小），替代逐帧随机抖动 ——
-                    for (int i = 0; i < 14; i++) {
-                        float pt = (t * 1.7f + i * 0.37f) % 1f;    // 粒子生命周期 0..1（初相错落）
-                        float px = x + Mathf.sin((pt * 7f + i * 1.9f) * Mathf.pi) * (1.5f + pt * 4.5f);
-                        float py = y + 2f + pt * bh;
-                        float pr = 0.6f + (1f - pt) * 2.8f;
-                        float pa = (pt < 0.1f ? pt / 0.1f : 1f) * (1f - pt);
-                        Draw.color(i % 3 == 0 ? Pal.ammo : Pal.lightOrange, pa * 0.8f);
-                        Fill.circle(px, py, pr);
-                    }
-                    Draw.blend(Blending.normal);
-
-                    // —— 上升卫星体（15%~85%）：星体+双太阳翼剪影沿柱升空，渐远渐小渐淡，带锥形尾迹 ——
-                    if (t > 0.15f && t < 0.85f) {
-                        float st = (t - 0.15f) / 0.7f;
-                        float sy = y + 10f + st * (bh + 26f);
-                        float ss = 1.25f - st * 0.65f;             // 渐小=升远
-                        float sa = st < 0.18f ? st / 0.18f : 1f - (st - 0.18f) / 0.82f; // 淡出于天际
-                        Draw.color(Pal.lightOrange, sa * 0.45f);
-                        Fill.quad(x - 1.8f * ss, y + 8f, x + 1.8f * ss, y + 8f, x + 0.5f * ss, sy, x - 0.5f * ss, sy);
-                        Draw.color(Color.lightGray, sa);
-                        Fill.square(x, sy, 3.2f * ss, 0f);                  // 星体
-                        Fill.rect(x - 5.6f * ss, sy, 4.2f * ss, 1.6f * ss); // 左太阳翼
-                        Fill.rect(x + 5.6f * ss, sy, 4.2f * ss, 1.6f * ss); // 右太阳翼
-                    }
-
-                    // —— 贴地喷射云（全程，普通混合）：两侧翻腾扩张 ——
-                    Draw.color(Color.lightGray, 0.45f * (1f - t));
-                    Fill.circle(x - 5f, y + 1f, 3f + t * 10f);
-                    Fill.circle(x + 5f, y + 1f, 2.5f + t * 8f);
-                    Draw.reset();
+                    SatelliteLaunchVfx.drawLaunchSequence(x, y, launchAnim, launchType, launchOrbit);
                 }
             }
         }
 
-        /** 配置面板：选择卫星种类（生产所需种类） */
+        /** 点击方块直接打开卫星发射中枢终端窗口（与卫星控制台一致） */
         @Override
         public void buildConfiguration(Table table) {
             table.clearChildren();
             table.top();
-            table.add(Core.bundle.get("block.silicon-satellite-launcher.type")).pad(4f);
-            table.row();
-            ButtonGroup<TextButton> group = new ButtonGroup<>();
-            TextButton signalBtn = new TextButton(Core.bundle.get("block.silicon-satellite-launcher.type.signal"), Styles.flatTogglet);
-            signalBtn.setChecked(selectedType == TYPE_SIGNAL);
-            // configure 同步（服务器权威下发，各端选中类型一致）；乐观先设本地保证即时反馈
-            signalBtn.clicked(() -> { selectedType = TYPE_SIGNAL; configure(TYPE_SIGNAL); });
-            group.add(signalBtn);
-            table.add(signalBtn).size(200f, 44f).pad(3f);
-            table.row();
-            // 测试卫星沙盒专属：非沙盒模式不出现该选项（配置被带入时由生产/发射权威端兜底拦截）
-            if (SatelliteManager.testSatelliteAvailable()) {
-                TextButton testBtn = new TextButton(Core.bundle.get("block.silicon-satellite-launcher.type.test"), Styles.flatTogglet);
-                testBtn.setChecked(selectedType == TYPE_TEST);
-                testBtn.clicked(() -> { selectedType = TYPE_TEST; configure(TYPE_TEST); });
-                group.add(testBtn);
-                table.add(testBtn).size(200f, 44f).pad(3f);
-            } else if (selectedType == TYPE_TEST) {
-                // 非沙盒模式下面板只显示信号卫星选项，选中态归位
-                signalBtn.setChecked(true);
+            if (Vars.control != null && Vars.control.input != null) {
+                Vars.control.input.config.hideConfig();
+            }
+            openDialog();
+        }
+
+        /** 打开卫星发射中枢终端窗口 */
+        public void openDialog() {
+            new SatelliteLauncherDialog(this).show();
+        }
+
+        private SatelliteConsole.SatelliteConsoleBuild cachedSelectConsole = null;
+        private float lastSelectConsoleScan = Float.NEGATIVE_INFINITY;
+
+        /** 悬停/选中时高亮与配对卫星控制台之间的 1:1 链路连线（仅同队可见） */
+        @Override
+        public void drawSelect() {
+            super.drawSelect();
+            if (Vars.player != null && Vars.player.team() != team) return;
+            if (Time.time - lastSelectConsoleScan >= 15f || Time.time < lastSelectConsoleScan) {
+                lastSelectConsoleScan = Time.time;
+                cachedSelectConsole = findBoundConsole();
+            }
+            if (cachedSelectConsole != null && cachedSelectConsole.isValid() && cachedSelectConsole.team == team) {
+                Drawf.dashLine(SatelliteUiTheme.COL_CYAN, x, y, cachedSelectConsole.x, cachedSelectConsole.y);
+                Drawf.select(cachedSelectConsole.x, cachedSelectConsole.y,
+                        cachedSelectConsole.block.size * 4f + 2f, SatelliteUiTheme.COL_CYAN);
+                Draw.reset();
             }
         }
 
-        /** 选中面板（按原版空军工厂样式）：需求材料+石油（图标+数量角标下边缘居中）、进度条、石油条、电力条（长度与原版 bar 一致） */
+        /** 选中面板（与控制台终端配色对齐）：当前载荷、需求材料+石油、制造进度条、石油条、缓冲电力条 */
         @Override
         public void display(Table table) {
             super.display(table);
@@ -443,22 +534,42 @@ public class SatelliteLauncher extends Block {
             // info 表撑满面板宽度，使各 bar 长度与原版（生命值等）bar 一致，而非随物品行宽度变化
             table.table(info -> {
                 info.left();
+                info.label(() -> {
+                    boolean locked = produced || progress > 0f;
+                    int type = locked ? lockedType : selectedType;
+                    String typeKey = type == TYPE_ION
+                            ? "block.silicon-satellite-console.type.short.ion"
+                            : "block.silicon-satellite-console.type.short.signal";
+                    String name = Core.bundle.get(typeKey);
+                    if (locked) {
+                        return "[#ffb35c]" + Core.bundle.format("block.silicon-satellite-console.type.locked", name) + "[]";
+                    }
+                    return "[#6fd8ff]" + Core.bundle.format("block.silicon-satellite-launcher.type.current", name) + "[]";
+                }).left().padBottom(4f);
+                info.row();
                 // 需求材料 + 石油（图标横排，需求数量角标覆盖在物品下边缘居中；切换种类即时重建）
                 info.add(materialTable);
                 info.row();
                 // 卫星制造进度条（上方留白与原版一致，避免与材料行/相邻 bar 挤在一起）
-                float total = produceTime(selectedType);
+                // 已开始生产（或已生产完）的那一颗按**锁定类型**算时长；尚未开始时按当前选择预览。
+                // 必须在 lambda 内动态求值：若在打开面板时捕获局部变量，切类型或开始生产后进度条分母会陈旧。
                 info.add(new Bar(
-                        () -> produced ? Core.bundle.get("block.silicon-satellite-launcher.ready")
-                                : Core.bundle.format("block.silicon-satellite-launcher.progress", (int) (Math.min(1f, progress / total) * 100f)),
-                        () -> produced ? Pal.accent : Pal.ammo,
-                        () -> produced ? 1f : Math.min(1f, progress / total)))
+                        () -> {
+                            float total = produceTime(progress > 0f || produced ? lockedType : selectedType);
+                            return produced ? Core.bundle.get("block.silicon-satellite-launcher.ready")
+                                    : Core.bundle.format("block.silicon-satellite-launcher.progress", (int) (Math.min(1f, progress / total) * 100f));
+                        },
+                        () -> produced ? SatelliteUiTheme.COL_OK : SatelliteUiTheme.COL_CYAN,
+                        () -> {
+                            float total = produceTime(progress > 0f || produced ? lockedType : selectedType);
+                            return produced ? 1f : Math.min(1f, progress / total);
+                        }))
                         .height(18f).growX().padTop(8f);
                 info.row();
                 // 石油储备条（储量到最高轨道需求；实际发射消耗按控制台所选轨道）
                 info.add(new Bar(
                         () -> Core.bundle.format("block.silicon-satellite-launcher.fuel", (int) liquids.get(Liquids.oil), OIL_CAPACITY),
-                        () -> Pal.ammo,
+                        () -> SatelliteUiTheme.COL_AMBER,
                         () -> Math.min(1f, liquids.get(Liquids.oil) / OIL_CAPACITY)))
                         .height(18f).growX().padTop(8f);
                 info.row();
@@ -487,13 +598,14 @@ public class SatelliteLauncher extends Block {
                     ).size(40f);
                 }).padRight(4f);
             }
-            if (productionCryofluid(selectedType) > 0) {
+            int cryoCost = productionCryofluid(selectedType);
+            if (cryoCost > 0) {
                 materialTable.table(r -> {
                     r.left();
                     r.stack(
                             new Image(Liquids.cryofluid.uiIcon),
-                            new InsufficientLine(() -> liquids.get(Liquids.cryofluid) < COST_CRYOFLUID),
-                            new Table(t -> t.add(new Label(formatCount(COST_CRYOFLUID), Styles.outlineLabel) {{
+                            new InsufficientLine(() -> liquids.get(Liquids.cryofluid) < cryoCost),
+                            new Table(t -> t.add(new Label(formatCount(cryoCost), Styles.outlineLabel) {{
                                 setFontScale(0.95f);
                             }}).expand().bottom().left().padBottom(2f).padLeft(2f))
                     ).size(40f);
@@ -520,9 +632,8 @@ public class SatelliteLauncher extends Block {
             }).padRight(4f);
         }
 
-        /** 刷新石油需求显示轨道：找绑定本中枢的控制台（与控制台侧 boundHub 判定完全对称——
-         *  信号有效、控制台自身在信号范围内、且本中枢为其信号"地面覆盖"内唯一中枢），取其所选轨道 */
-        void refreshDisplayOrbit() {
+        /** 查找绑定本中枢的唯一卫星控制台（与控制台侧 boundHub 判定对称），同时刷新石油显示轨道 */
+        public SatelliteConsole.SatelliteConsoleBuild findBoundConsole() {
             displayOrbit = -1;
             for (Building b : Groups.build) {
                 if (!(b instanceof SatelliteConsole.SatelliteConsoleBuild cb) || cb.team != team) continue;
@@ -530,31 +641,45 @@ public class SatelliteLauncher extends Block {
                 if (sig == null || sig.isEmpty()) continue;
                 if (!SignalChannel.inSignalRange(team, sig, cb.x, cb.y)) continue;
                 Seq<SatelliteLauncher.SatelliteLauncherBuild> hubs = SatelliteManager.hubsInSignal(team, sig);
-                if (hubs.size == 1 && hubs.first() == this) {
+                if (hubs.size == 1 && hubs.first() == this && SatelliteManager.consolesInSignal(team, sig) == 1) {
                     displayOrbit = cb.selectedOrbit;
-                    return;
+                    return cb;
                 }
             }
+            return null;
+        }
+
+        /** 刷新石油需求显示轨道 */
+        void refreshDisplayOrbit() {
+            findBoundConsole();
+        }
+
+        /** 供蓝图/复制粘贴带走所选卫星种类 */
+        @Override
+        public Object config() {
+            return selectedType;
         }
 
         @Override
         public void write(Writes write) {
             super.write(write);
             write.i(selectedType);
+            write.i(lockedType);
             write.f(progress);
             write.bool(produced);
             write.f(battery);
         }
 
         /**
-         * 存档版本：v0 = 历史（当初未覆写本方法，revision 恒为 0）；v1 = 显式声明。
-         * 与 {@code SatelliteConsole} 的 v2 机制对齐——**将来增删字段必须新增 revision 分支**，
+         * 存档版本：v0 = 历史（当初未覆写本方法，revision 恒为 0）；v1 = 显式声明；
+         * v2 = 新增 {@code lockedType}（生产锁定的类型）。
+         * 与 {@code SatelliteConsole} 的 v3 机制对齐——**将来增删字段必须新增 revision 分支**，
          * 否则多读/少读的字节会让后续 tile 的 chunk 前缀被当数据读（引擎的 readChunk 不做按长度对齐，
          * 与 SatelliteConsole 名册那条是同一类问题）。
          */
         @Override
         public byte version() {
-            return 1;
+            return 2;
         }
 
         @Override
@@ -562,7 +687,17 @@ public class SatelliteLauncher extends Block {
             super.read(read, revision);
             if (revision <= 1) {
                 // v0 与 v1 的字段集相同：selectedType → progress → produced → battery
-                selectedType = Mathf.clamp(read.i(), TYPE_SIGNAL, TYPE_TEST); // 越界档位夹回，避免畸形档污染 UI
+                selectedType = normalizeType(read.i()); // 越界或已废弃档位夹回，避免畸形档污染 UI
+                progress = read.f();
+                produced = read.bool();
+                battery = read.f();
+                // 旧档没有锁定类型：退化为"当前选择"。旧档生产出的那一颗本就按 selectedType 发射，
+                // 所以这与旧行为一致；只有"存档前刚切换过选择器"这种边缘情况会退化。
+                lockedType = selectedType;
+            } else {
+                // v2：selectedType → lockedType → progress → produced → battery（与 write 严格同序）
+                selectedType = normalizeType(read.i());
+                lockedType = normalizeType(read.i());
                 progress = read.f();
                 produced = read.bool();
                 battery = read.f();

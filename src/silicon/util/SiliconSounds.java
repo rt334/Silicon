@@ -39,6 +39,18 @@ public class SiliconSounds {
     /** 电力保护器告警音效 {@code sounds/power-protector.ogg}。 */
     public static Sound powerProtector() { return get("power-protector"); }
 
+    /** 卫星发射升空音效 {@code sounds/satellite-launch.ogg}。 */
+    public static Sound satelliteLaunch() { return get("satellite-launch"); }
+
+    /** LOIC 离子束发射音效 {@code sounds/loic-beam.ogg}。 */
+    public static Sound loicBeam() { return get("loic-beam"); }
+
+    /** 反卫星电磁炮开火音效 {@code sounds/asat-fire.ogg}。 */
+    public static Sound asatFire() { return get("asat-fire"); }
+
+    /** 反卫星拦截塔锁定确认音效 {@code sounds/asat-lock.ogg}。 */
+    public static Sound asatLock() { return get("asat-lock"); }
+
     // ==================== 防重叠属性 ====================
 
     /** 禁止重叠播放的音效名集合。同一音效的上一次播放未结束前，拒绝所有新的播放请求。 */
@@ -145,6 +157,29 @@ public class SiliconSounds {
     public static int play(String name, float x, float y, float volume) {
         Sound s = get(name);
         return s != null ? guarded(name, s, volume, x, y, true) : -1;
+    }
+
+    /**
+     * 在世界坐标以指定音高与音量播放模组定制音效；若无头端跳过，若资源尚未载入/缺失则安全回退到原版音效。
+     */
+    public static void playOrFallback(String name, Sound fallback, float x, float y, float pitch, float volume) {
+        if (Vars.headless) return;
+        Sound s = get(name);
+        if (s != null) {
+            if (exclusive.contains(name) && playing.contains(name)) return;
+            s.at(x, y, pitch, volume);
+            if (exclusive.contains(name)) {
+                playing.add(name);
+                Float dur = exclusiveDuration.get(name);
+                if (dur == null || dur <= 0f) dur = 3f;
+                final String n = name;
+                Timer.schedule(() -> playing.remove(n), dur);
+            }
+            return;
+        }
+        if (fallback != null && fallback != mindustry.gen.Sounds.none) {
+            fallback.at(x, y, pitch, volume);
+        }
     }
 
     // ==================== 内部：防重叠调度 ====================
