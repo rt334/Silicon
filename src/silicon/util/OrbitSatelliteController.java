@@ -72,39 +72,52 @@ public class OrbitSatelliteController extends AIController {
         // 相位是自累加的存档字段（+= delta/周期），因此位置与 Time.time 这类全局时钟无关——
         // 引擎读档不会重置 Time.time（arc Time.clear() 只清 runs），若用「相位 + 全局时钟/周期」
         // 结算，同一次会话内读档会多绕「存档时运行时长/周期」圈（实测踩坑）。
+        if (rec.ecmCooldown > 0f) {
+            rec.ecmCooldown = Math.max(0f, rec.ecmCooldown - Time.delta);
+        }
         if (orbit != SatelliteConsole.ORBIT_GEO) {
-            rec.phase += Time.delta / SatelliteManager.orbitPeriod(orbit);
+            int dir = rec.orbitDir < 0 ? -1 : 1;
+            rec.phase += dir * (Time.delta / SatelliteManager.orbitPeriod(orbit));
         }
         u.set(SatelliteManager.scanX(rec), SatelliteManager.scanY(rec));
         u.vel.set(0f, 0f);
         if (orbit == SatelliteConsole.ORBIT_GEO) return; // 定点：朝向不更新
-        // 切线方向（装饰）：与 SatelliteManager.scanXAt/scanYAt 完全一致的解析导数
-        // （旧实现误用 SCAN_MARGIN 替代 scanInset(orbit)，导致正弦摆动幅度偏大、卫星相对轨迹侧滑）
         u.rotation = tangentAngle(
                 orbit,
                 SatelliteManager.scanU(rec),
+                rec.waveOffset,
+                rec.orbitDir,
                 Vars.world.unitWidth(),
                 Vars.world.unitHeight(),
                 SatelliteManager.scanInset(orbit));
     }
 
     /**
-     * 星下点轨迹在进度 {@code u} 处的解析切线角（度，与 {@code scanXAt/scanYAt} 严格一致）。
-     * GEO 定点轨道返回 90°（正北）。
+     * 星下点轨迹在进度 {@code u} 处的解析切线角（默认波偏 0、顺行 +1，向后兼容旧签名）。
      */
     public static float tangentAngle(int orbit, float u, float worldW, float worldH, float inset) {
+        return tangentAngle(orbit, u, 0f, 1, worldW, worldH, inset);
+    }
+
+    /**
+     * 广义星下点轨迹解析切线角（支持波偏 waveOffset 与顺/逆行方向 orbitDir）。
+     * GEO 定点轨道返回 90°（正北）。
+     */
+    public static float tangentAngle(int orbit, float u, float waveOffset, int orbitDir,
+                                     float worldW, float worldH, float inset) {
         if (orbit == SatelliteConsole.ORBIT_GEO) return 90f;
         float k = Mathf.PI2 * (1f + SatelliteManager.SCAN_DRIFT);
-        float wave = k * u;
+        float wave = k * u + waveOffset;
+        float dir = orbitDir < 0 ? -1f : 1f;
         float dx, dy;
         if (orbit == SatelliteConsole.ORBIT_SSO) {
             float amp = Math.max(worldW / 2f - inset, SatelliteManager.SCAN_MARGIN);
-            dx = amp * k * Mathf.cos(wave);
-            dy = worldH;
+            dx = amp * k * Mathf.cos(wave) * dir;
+            dy = worldH * dir;
         } else {
             float amp = Math.max(worldH / 2f - inset, SatelliteManager.SCAN_MARGIN);
-            dx = worldW;
-            dy = amp * k * Mathf.cos(wave);
+            dx = worldW * dir;
+            dy = amp * k * Mathf.cos(wave) * dir;
         }
         // 注意：Arc 的 Mathf.atan2(x, y) 参数顺序与标准库 Math.atan2(y, x) 相反
         return Mathf.atan2(dx, dy) * Mathf.radDeg;

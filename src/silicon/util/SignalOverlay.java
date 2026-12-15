@@ -3,16 +3,21 @@ package silicon.util;
 import arc.Core;
 import arc.Events;
 import arc.graphics.Color;
+import arc.graphics.Pixmap;
+import arc.graphics.Texture;
 import arc.graphics.g2d.Draw;
 import arc.graphics.g2d.Fill;
 import arc.graphics.g2d.GlyphLayout;
+import arc.graphics.g2d.Lines;
+import arc.graphics.g2d.TextureRegion;
 import arc.math.Mathf;
 import arc.math.geom.Rect;
-import arc.scene.ui.Label;
+import arc.math.geom.Vec2;
 import arc.struct.ObjectIntMap;
 import arc.struct.ObjectMap;
 import arc.struct.Seq;
 import arc.util.Align;
+import arc.util.Time;
 import arc.util.Tmp;
 import mindustry.Vars;
 import mindustry.game.EventType;
@@ -21,23 +26,27 @@ import mindustry.gen.Building;
 import mindustry.gen.Groups;
 import mindustry.gen.Player;
 import mindustry.gen.Unit;
+import mindustry.graphics.Drawf;
+import mindustry.graphics.Layer;
 import mindustry.ui.Fonts;
-import mindustry.ui.Styles;
+import silicon.ui.SignalOverlayHud;
 import silicon.world.blocks.signal.SignalChannel;
 import silicon.world.blocks.signal.SignalJammer;
+import silicon.world.blocks.signal.SignalJammer.SignalJammerBuild;
 import silicon.world.blocks.signal.SignalRelay;
 import silicon.world.blocks.signal.SignalRelay.SignalRelayBuild;
 import silicon.world.blocks.signal.SignalSource;
 import silicon.world.blocks.signal.SignalSource.SignalSourceBuild;
-import silicon.util.SatelliteManager;
 
 /**
- * 信号覆盖显示：H 键查看信号源覆盖。
- * 无论设置开关如何，按住 H 键始终显示信号强度；
- * 设置开启「切换」时，按一下 H 键可切换显示/隐藏（按住仍优先显示）。
- * 进入显示模式时屏幕下方中间显示一行提示小字。
- * 缩放视角较小时（视野 &gt; 阈值）逐格以数字显示信号强度；
- * 缩放视角较大时以绿色显示信号范围（强度随距离变淡），无信号显示为灰色。
+ * 信号覆盖显示：H 键查看信号源覆盖、网络拓扑、光标实时探针与交互筛选。
+ * <ul>
+ *   <li>无论设置开关如何，按住 H 键始终显示信号强度；设置开启「切换」时按一下 H 键切换显示/隐藏；</li>
+ *   <li>缩放滞回（560px ↔ 640px）平滑切换数字模式与范围热力图模式，消除阈值附近闪屏；</li>
+ *   <li>范围模式使用视口预裁剪 + 节流 {@link Pixmap}/{@link Texture} 缓存，整层 1 次绘制调用；</li>
+ *   <li>中继转发阈值（3.3）在数字与范围模式中均做视觉区分，并叠加本队信号拓扑与己方干扰半径；</li>
+ *   <li>底部交互栏支持光标格探针读数、按信道（#1~#5）筛选与点击图例锁定单码。</li>
+ * </ul>
  */
 public class SignalOverlay {
     /** 信号显示颜色渐变：高强度=深蓝，低强度=浅蓝（不同强度颜色差异明显） */
@@ -47,6 +56,8 @@ public class SignalOverlay {
     public static final Color SIGNAL_COLOR = Color.valueOf("3a6fe0");
     /** 无信号颜色（灰色） */
     public static final Color NO_SIGNAL_COLOR = Color.valueOf("9a9a9a");
+    /** 卫星直连中继标识色（星轨青） */
+    private static final Color SAT_RELAY_COLOR = Color.valueOf("4de0ff");
     /** 信号源区分色板（备用：无编码时兜底；有编码时按 HSV 色相生成，颜色数量不限） */
     public static final Color[] SOURCE_COLORS = {
             Color.valueOf("e05555"), // 红
@@ -72,8 +83,17 @@ public class SignalOverlay {
     private static final Seq<Float> usedHues = new Seq<>();
     /** 色相使用次数：同色系（色相接近）时按次数交替亮度，进一步拉开区分 */
     private static final ObjectIntMap<Float> hueCount = new ObjectIntMap<>();
-    /** 缩放阈值（相机视野宽度，像素）：视野宽于该值（缩小视角）显示蓝色范围，否则显示数字 */
+
+    /** 缩放基准阈值（兼容常量）及滞回上下界：进入范围模式 ≥ 640px，退回数字模式 ≤ 560px，避免边界闪屏 */
     public static final float ZOOM_THRESHOLD_WIDTH = 600f;
+    public static final float ZOOM_RANGE_ENTER = 640f;
+    public static final float ZOOM_DIGIT_ENTER = 560f;
+
+    /** 范围热力图节流刷新周期（tick，约 12 Hz；拓扑/视角/筛选变化时立即刷新） */
+    private static final float RANGE_REFRESH_TICKS = 5f;
+    /** 范围热力图单边最大像素尺寸（超大图极远缩放时自动降采样步长 step≥2） */
+    private static final int MAX_HEATMAP_DIM = 512;
+
     /** 预计算的强度数字字符串（0~MAX_STRENGTH），避免每帧分配 */
     private static final String[] NUMBER_STRINGS = new String[SignalSource.MAX_STRENGTH + 1];
     /** 逐格量字用的 GlyphLayout（静态复用，避免每格分配） */
@@ -85,17 +105,42 @@ public class SignalOverlay {
         }
     }
 
+    /** 光标格实时探针读数（纯数据结构，支持无头单元测试） */
+    public static final class ProbeResult {
+        public int gx, gy;
+        public float totalEff;
+        public float groundEff;
+        public float satEff;
+        public float interference;
+        public int channel;
+        public String code;
+        public boolean jammed;
+        public boolean relayCapable;
+    }
+
+    /** 滞回判定当前应处于范围模式还是数字模式（消除在 600px 附近来回缩放时的闪烁） */
+    public static boolean nextRangeMode(boolean currentRangeMode, float cameraWidth) {
+        return currentRangeMode ? cameraWidth > ZOOM_DIGIT_ENTER : cameraWidth >= ZOOM_RANGE_ENTER;
+    }
+
+    /** 按优先级解析当前查看的编码：显式锁定 > 配置面板打开 > 鼠标悬停 > null(自动) */
+    public static String resolveViewCode(String locked, String config, String hover) {
+        if (locked != null && !locked.isEmpty()) return locked;
+        if (config != null && !config.isEmpty()) return config;
+        if (hover != null && !hover.isEmpty()) return hover;
+        return null;
+    }
+
     /** 信号专属颜色：色相动态分配——新编码选择与所有已用颜色色相距离最大、且与所在区块背景色相差异大的色相
      *  （避开背景相近色，优先补色方向；bgHue=-1 表示背景无彩/未知，不限制）。
-     *  信号间区分：色相最远点（主）；信号极多导致色相被迫接近（同色系）时，按色相使用次数交替亮度（0.75/0.55/0.95）
-     *  与地图区分：有彩背景按色相避开 ±45°，无彩背景靠固定亮度（0.75）天然对比。结果缓存复用 */
+     *  信号间区分：色相最远点（主）；信号极多导致色相被迫接近（同色系）时，按色相使用次数交替亮度（75/40/100）
+     *  与地图区分：有彩背景按色相避开 ±45°，无彩背景靠固定亮度（75）天然对比。结果缓存复用 */
     public static Color signalColor(String code, float bgHue) {
         Color cached = colorCache.get(code);
         if (cached != null) return cached;
         float hue;
-        float minDist; // 与已用色相的最小距离（用于判断是否同色系）
+        float minDist;
         if (usedHues.isEmpty()) {
-            // 第一个：取编码哈希色相，若与背景色相近则偏移到补色方向
             int h0 = code.hashCode() & 0x7fffffff;
             hue = h0 % 360f;
             if (bgHue >= 0f && hueDist(hue, bgHue) < 45f) {
@@ -103,11 +148,9 @@ public class SignalOverlay {
             }
             minDist = 360f;
         } else {
-            // 贪心最远点：遍历候选色相（5° 步进），剔除与背景色相相近的候选，
-            // 选与已用色相环距离最小者最大化的候选（颜色间必然明显可辨）
             float bestHue = 0f, bestMin = -1f;
             for (float cand = 0f; cand < 360f; cand += 5f) {
-                if (bgHue >= 0f && hueDist(cand, bgHue) < 45f) continue; // 与背景太近，跳过
+                if (bgHue >= 0f && hueDist(cand, bgHue) < 45f) continue;
                 float curMin = 360f;
                 for (int i = 0; i < usedHues.size; i++) {
                     float d = hueDist(cand, usedHues.get(i));
@@ -122,8 +165,6 @@ public class SignalOverlay {
             minDist = bestMin;
         }
         usedHues.add(hue);
-        // 亮度：默认 75（0~100，arc HSVtoRGB 的 value 为百分比）；同色系（色相最小距离 < 30°）时
-        // 按该色相使用次数交替 100/40/75（亮/暗/标准），明暗差异明显
         int count = hueCount.get(hue, 0);
         float value = 75f;
         if (minDist < 30f) {
@@ -131,19 +172,16 @@ public class SignalOverlay {
             value = m == 1 ? 40f : (m == 2 ? 100f : 75f);
         }
         hueCount.put(hue, count + 1);
-        // 饱和度 85%（0~100）；亮度按上取值——注意 arc HSVtoRGB 的 s/v 是 0~100 百分比（0~1 会导致近黑）
         Color c = Color.HSVtoRGB(hue, 85f, value);
         colorCache.put(code, c);
         return c;
     }
 
-    /** 色相环最短距离（0~180） */
     static float hueDist(float a, float b) {
         float d = Math.abs(a - b);
         return d > 180f ? 360f - d : d;
     }
 
-    /** RGB 颜色 → 色相（度，0~360；无彩/近灰返回 -1） */
     static float hueOf(Color c) {
         float r = c.r, g = c.g, b = c.b;
         float max = Math.max(r, Math.max(g, b)), min = Math.min(r, Math.min(g, b));
@@ -156,27 +194,22 @@ public class SignalOverlay {
         return h;
     }
 
-    /** 世界坐标处地形区块颜色色相（基于地面 mapColor；无地面/无彩返回 -1） */
     static float groundHue(float wx, float wy) {
+        if (Vars.world == null) return -1f;
         mindustry.world.Tile t = Vars.world.tileWorld(wx, wy);
         if (t == null || t.floor() == null) return -1f;
         return hueOf(t.floor().mapColor);
     }
 
-    /** 信号源颜色：基于信号编码 + 所在区块背景色相生成（同一信号源颜色稳定） */
     public static Color sourceColor(SignalSourceBuild sb) {
         if (sb.signal == null) return SOURCE_COLORS[0];
         return signalColor(sb.signal.name, groundHue(sb.x, sb.y));
     }
 
-    /** 中继器颜色：基于世界坐标 + 该处区块背景色相生成（标识不同转发来源，稳定） */
     public static Color relayColor(SignalRelayBuild rb) {
-        // 身份串走缓存（SignalRelayBuild.cacheId）：覆盖绘制每帧对每台中继都要取，不能现拼字符串
         return signalColor(rb.cacheId(), groundHue(rb.x, rb.y));
     }
 
-    /** 卫星覆盖颜色：按编码专属色（与所选信号源同色，编码相同命中同一缓存）；
-     *  无编码（未绑定兜底记录）→ 浅蓝→深蓝强度渐变 */
     static Color satelliteColor(String code, float t, Color out) {
         if (code != null) {
             out.set(signalColor(code, -1f));
@@ -186,11 +219,10 @@ public class SignalOverlay {
         return out;
     }
 
-    /** 覆盖中某建筑的信号颜色：中继器绑定信号源后与所选源同色（信号身份一致），未绑定用自身色 */
     static Color buildingColor(Building b) {
         if (b instanceof SignalSourceBuild sb) return sourceColor(sb);
         if (b instanceof SignalRelayBuild rb) {
-            SignalSource.SignalSourceBuild src = rb.findSource();
+            SignalSourceBuild src = rb.findSource();
             return src != null ? sourceColor(src) : relayColor(rb);
         }
         return LIGHT_BLUE;
@@ -199,143 +231,180 @@ public class SignalOverlay {
     private static boolean visible = false;
     private static boolean toggleVisible = false;
     private static boolean prevDown = false;
-    /** 淡入淡出透明度（0~1，每帧向目标过渡） */
+    /** 淡入淡出透明度（0~1，每帧向目标过渡；模式切换时不再归零） */
     private static float displayAlpha = 0f;
-    /** 当前显示模式（true=范围，false=数字），用于切换时淡入淡出 */
-    private static boolean lastRangeMode = false;
-    /** 底部提示标签 */
-    private static Label hintLabel;
+    /** 当前显示模式（true=范围，false=数字），使用滞回边界平滑切换 */
+    private static boolean rangeMode = false;
 
-    public static void init() {
-        // 无头服务器跳过（无渲染循环/无 UI），避免访问 Vars.ui.hudGroup 崩溃
-        if (Vars.headless) return;
-        // 渲染循环最末段绘制（drawOver：全部世界渲染——方块/单位/子弹/特效——之后触发），
-        // 覆盖层画在子弹与枪口加色光之上，避免射击时被冲淡
-        Events.run(EventType.Trigger.drawOver, SignalOverlay::update);
-        // 客户端加载完成后创建底部提示标签
-        Events.on(EventType.ClientLoadEvent.class, e -> {
-            // 模组重载等场景重复触发时先移除旧标签，避免泄漏
-            if (hintLabel != null) hintLabel.remove();
-            hintLabel = new Label(Core.bundle.get("signal.overlay.hint"), Styles.outlineLabel);
-            hintLabel.setFontScale(0.7f);
-            hintLabel.visible = false;
-            Vars.ui.hudGroup.addChild(hintLabel);
-        });
+    /** 用户在底部图例显式锁定的信号编码（null = 不锁定，跟随悬停/配置/自动） */
+    private static String lockedCode = null;
+    /** 信道筛选：0 = 全部信道，1~5 = 仅显示指定信道 */
+    private static int filterChannel = 0;
+
+    public static String lockedCode() {
+        return lockedCode;
     }
 
-    /** 世界加载时重置：清空颜色缓存/色相分配，避免跨世界累积（新地图重新分配颜色、缓存不泄漏） */
+    public static void setLockedCode(String code) {
+        lockedCode = (code == null || code.isEmpty()) ? null : code;
+        invalidateHeatmap();
+    }
+
+    public static void toggleLockedCode(String code) {
+        if (code == null || code.isEmpty()) {
+            lockedCode = null;
+        } else {
+            lockedCode = code.equals(lockedCode) ? null : code;
+        }
+        invalidateHeatmap();
+    }
+
+    public static int filterChannel() {
+        return filterChannel;
+    }
+
+    public static void setFilterChannel(int ch) {
+        filterChannel = (ch >= 1 && ch <= SignalJammer.CHANNEL_MAX) ? ch : 0;
+        invalidateHeatmap();
+    }
+
+    public static void toggleFilterChannel(int ch) {
+        if (ch < 1 || ch > SignalJammer.CHANNEL_MAX) {
+            filterChannel = 0;
+        } else {
+            filterChannel = (filterChannel == ch) ? 0 : ch;
+        }
+        invalidateHeatmap();
+    }
+
+    // —— 范围热力图缓存（Pixmap + Texture，整层 1 次绘制调用） ——
+    private static Pixmap rangePixmap;
+    private static Texture rangeTexture;
+    private static TextureRegion rangeRegion;
+    private static int cacheCapW = 0, cacheCapH = 0;
+    private static int cacheGx0 = Integer.MIN_VALUE, cacheGy0 = Integer.MIN_VALUE;
+    private static int cachePw = 0, cachePh = 0, cacheStep = 1;
+    private static Team cacheTeam = null;
+    private static String cacheViewCode = null;
+    private static int cacheFilterCh = -1;
+    private static int cacheTopoRev = -1;
+    private static float cacheBuiltTime = -999f;
+    private static boolean heatmapValid = false;
+
+    private static void invalidateHeatmap() {
+        heatmapValid = false;
+    }
+
+    private static void disposeHeatmap() {
+        if (rangeTexture != null) {
+            rangeTexture.dispose();
+            rangeTexture = null;
+        }
+        if (rangePixmap != null) {
+            rangePixmap.dispose();
+            rangePixmap = null;
+        }
+        rangeRegion = null;
+        cacheCapW = 0;
+        cacheCapH = 0;
+        heatmapValid = false;
+    }
+
+    public static void init() {
+        if (Vars.headless) return;
+        Events.run(EventType.Trigger.drawOver, SignalOverlay::update);
+        Events.on(EventType.ClientLoadEvent.class, e -> SignalOverlayHud.init());
+    }
+
+    /** 世界加载时重置：清空颜色缓存/色相分配/锁定筛选/热力图纹理 */
     public static void reset() {
         colorCache.clear();
         usedHues.clear();
         hueCount.clear();
-        // 重置显示状态，避免上一个世界的 H 键切换状态残留
         visible = false;
         toggleVisible = false;
         prevDown = false;
         displayAlpha = 0f;
-        // 显示模式一并复位,否则跨图首帧 rangeMode 与残留的 lastRangeMode 不一致
-        // 会触发一次无意义的淡入重启
-        lastRangeMode = false;
+        rangeMode = false;
+        lockedCode = null;
+        filterChannel = 0;
+        disposeHeatmap();
+        SignalOverlayHud.reset();
     }
 
     static void update() {
-        // 先取局部引用再判空，避免 null 检查与 team() 调用之间玩家断线导致的空指针
         Player player = Vars.player;
         if (player == null) return;
         Team team = player.team();
+        // 锁定的编码若已无可用上行（含 18s 应急维持窗口），自动释放回自动模式
+        if (lockedCode != null && !SignalChannel.hasUplink(team, lockedCode)) {
+            lockedCode = null;
+            invalidateHeatmap();
+        }
         boolean toggleMode = Core.settings.getBool("signal.hkey.toggle", true);
-        // H 键走官方 KeyBind 通道（Silicon.init 注册，默认 H，可在按键设置重绑定；
-        // headless 下 bind 未注册/无输入源时恒为 false，覆盖层在专用服务器本就不绘制）
         boolean hold = silicon.Silicon.keySignalView != null && Core.input.keyDown(silicon.Silicon.keySignalView);
-        // 无论设置开关如何，按住 H 始终显示信号强度
         if (toggleMode) {
-            // 切换模式：按一下 H 翻转切换状态（按住优先显示）
             if (hold && !prevDown) toggleVisible = !toggleVisible;
             prevDown = hold;
             visible = hold || toggleVisible;
         } else {
-            // 按住模式：按住显示，松开隐藏
             visible = hold;
         }
-        // 淡入淡出：透明度每帧向目标过渡（约 6 帧完成）
-        displayAlpha = Mathf.lerp(displayAlpha, visible ? 1f : 0f, 0.15f);
-        // 当前查看的编码只解析一次/帧（鼠标悬停或配置面板打开的建筑），逐格复用
-        String view = viewCode();
+        displayAlpha = Mathf.lerp(displayAlpha, visible ? 1f : 0f, 0.18f);
+        String view = viewCode(team);
         if (displayAlpha > 0.01f) {
             drawOverlay(team, displayAlpha, view);
         }
         if (visible) {
-            showHint(view);
+            Vec2 m = Core.input.mouseWorld();
+            ProbeResult probe = probeTile(team, m.x, m.y, view, filterChannel);
+            SignalOverlayHud.update(team, view, lockedCode, filterChannel, probe);
         } else if (displayAlpha < 0.01f) {
-            hideHint();
+            SignalOverlayHud.hide();
         }
-    }
-
-    /** 显示底部提示小字（屏幕下方中间）+ 当前聚合范围（查看的编码 / 自动） */
-    static void showHint(String viewCode) {
-        if (hintLabel == null) return;
-        hintLabel.setText(Core.bundle.get("signal.overlay.hint") + (viewCode == null
-                ? Core.bundle.get("signal.overlay.view.auto")
-                : Core.bundle.format("signal.overlay.view.code", viewCode)));
-        hintLabel.setPosition(Core.graphics.getWidth() / 2f - hintLabel.getPrefWidth() / 2f, 40f);
-        hintLabel.visible = true;
-    }
-
-    static void hideHint() {
-        if (hintLabel != null) hintLabel.visible = false;
     }
 
     static void drawOverlay(Team team, float alpha, String viewCode) {
-        // 显式抬高绘制层级：drawOver 时点当前 z 不确定，锁定在 overlayUI 之上保证压过所有世界内容
-        Draw.z(mindustry.graphics.Layer.overlayUI + 1f);
-        // 视野宽（缩小视角）显示蓝色范围；视野窄（放大视角）显示数字
-        boolean rangeMode = Core.camera.width >= ZOOM_THRESHOLD_WIDTH;
-        // 模式切换时重新淡入（数字 ↔ 范围淡入淡出）
-        if (rangeMode != lastRangeMode) {
-            lastRangeMode = rangeMode;
-            displayAlpha = 0f;
-        }
+        Draw.z(Layer.overlayUI + 1f);
+        // 滞回判定：不归零 displayAlpha，彻底消除 600px 附近来回缩放的闪屏
+        rangeMode = nextRangeMode(rangeMode, Core.camera.width);
         if (rangeMode) {
-            // 范围模式：逐格合成绘制（地面信号源与在轨卫星同一模型，按同一编码聚合）
             drawRangeComposite(team, alpha, viewCode);
         } else {
-            // 数字模式：逐格取该格最强编码的有效信号（含底噪/CCI/ACI/干扰器），每格只绘制一次
             drawNumbersOverlay(team, alpha, viewCode);
         }
+        // 叠加本队信号网络拓扑（信号源浮标、级联虚线、断链/卫星中继提示、己方干扰范围圈）
+        drawTopology(team, alpha, viewCode);
         Draw.reset();
     }
 
-    /** 每信道有效强度/最强源缓冲（静态复用） */
+    /** 每信道有效强度/最强源/干扰/编码缓冲（静态复用） */
     private static final float[] effBuf = new float[SignalJammer.CHANNEL_MAX + 1];
     private static final Building[] srcBuf = new Building[SignalJammer.CHANNEL_MAX + 1];
-    /** 每信道结果所属编码缓冲（按编码视图 / 自动模式下该信道最强身份的编码） */
+    private static final float[] intBuf = new float[SignalJammer.CHANNEL_MAX + 1];
     private static final String[] codeBuf = new String[SignalJammer.CHANNEL_MAX + 1];
-    /** 最强来源/最强卫星编码出参复用（渲染线程内串行使用,两处 draw 循环共享一份） */
     private static final Building[] bestSrcTmp = new Building[1];
     private static final String[] bestCodeTmp = new String[1];
+    private static final ProbeResult probeTmp = new ProbeResult();
 
-    /**
-     * 当前查看的编码（显示端按它聚合，与判定端口径一致）：
-     * ① 配置面板打开的建筑（信号源=自身编码 / 中继=绑定编码 / 控制台=所选编码）；
-     * ② 鼠标悬停的建筑（同上，便于随手核对某个中继的覆盖）；
-     * ③ 都没有 → null = 自动模式（每格取最强的那**一个**编码，而不是跨编码求和）。
-     */
-    static String viewCode() {
-        Building b = null;
+    /** 当前查看的编码：锁定编码 > 打开的配置面板 > 鼠标悬停本队建筑 > null（自动） */
+    static String viewCode(Team team) {
+        String cfgCode = null;
         if (Vars.control != null && Vars.control.input != null && Vars.control.input.config != null
                 && Vars.control.input.config.isShown()) {
-            b = Vars.control.input.config.getSelected();
+            Building b = Vars.control.input.config.getSelected();
+            if (b != null && b.team == team) cfgCode = codeOf(b);
         }
-        if (b == null && Vars.world != null) {
-            arc.math.geom.Vec2 m = Core.input.mouseWorld();
-            b = Vars.world.buildWorld(m.x, m.y);
+        String hoverCode = null;
+        if (Vars.world != null) {
+            Vec2 m = Core.input.mouseWorld();
+            Building b = Vars.world.buildWorld(m.x, m.y);
+            if (b != null && b.team == team) hoverCode = codeOf(b);
         }
-        // 只看本队建筑：悬停敌方信号源时不该切成对方的编码口径（本队没有该编码就显示自动）
-        if (b != null && Vars.player != null && b.team != Vars.player.team()) b = null;
-        return codeOf(b);
+        return resolveViewCode(lockedCode, cfgCode, hoverCode);
     }
 
-    /** 建筑携带的编码：信号源=自身编码；中继=绑定编码；卫星控制台=所选编码；其余（含检测器）→ null */
+    /** 建筑携带的编码：信号源=自身编码；中继=绑定编码；卫星控制台/定位器/反卫星拦截塔=所选编码；其余（含检测器）→ null */
     public static String codeOf(Building b) {
         if (b instanceof SignalSourceBuild sb) {
             return sb.signal == null ? null : sb.signal.name;
@@ -344,20 +413,76 @@ public class SignalOverlay {
             return (rb.selectedSource == null || rb.selectedSource.isEmpty()) ? null : rb.selectedSource;
         }
         if (b instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb) {
-            return cb.selectedSignal;
+            return (cb.selectedSignal == null || cb.selectedSignal.isEmpty()) ? null : cb.selectedSignal;
+        }
+        if (b instanceof silicon.world.blocks.signal.SatelliteLocator.SatelliteLocatorBuild lb) {
+            return (lb.selectedSignal == null || lb.selectedSignal.isEmpty()) ? null : lb.selectedSignal;
+        }
+        if (b instanceof silicon.world.blocks.defense.AsatInterceptor.AsatInterceptorBuild ab) {
+            return (ab.selectedSignal == null || ab.selectedSignal.isEmpty()) ? null : ab.selectedSignal;
         }
         return null;
     }
 
-    /** 每格最大有效信号（**与频谱面板同一实现**：SignalChannel.usableAll，逐信道地面 SINR ⊕ 同编码卫星 RSS）。     *  返回该格最强信道的可用度、贡献来源建筑与归属编码——因此 H 上的数字必然等于频谱里最高的那一行。
-     *  <p>viewCode 非 null 时只算该编码（悬停/配置面板打开的建筑）；为 null 时自动：逐信道取该信道地面最强编码，
-     *  该信道没有地面信号才取该信道最强卫星编码，绝不跨编码求和。</p> */
-    static float bestSignal(Team team, float wx, float wy, Building[] bestSrcOut, String[] bestCodeOut, String viewCode) {
+    /**
+     * 探测指定世界坐标所在格的实时信号状态（光标探针用，纯计算无渲染依赖）。
+     * 严格遵循当前 {@code viewCode} 与 {@code filterCh}（0=全信道，1~5=单信道）。
+     */
+    public static ProbeResult probeTile(Team team, float worldX, float worldY, String viewCode, int filterCh) {
+        int gx = Mathf.round(worldX / 8f);
+        int gy = Mathf.round(worldY / 8f);
+        float wx = gx * 8f, wy = gy * 8f;
+        SignalChannel.usableAll(team, wx, wy, effBuf, srcBuf, intBuf, codeBuf, viewCode);
+
+        ProbeResult r = probeTmp;
+        r.gx = gx;
+        r.gy = gy;
+        r.totalEff = 0f;
+        r.groundEff = 0f;
+        r.satEff = 0f;
+        r.interference = 0f;
+        r.channel = 0;
+        r.code = null;
+        r.jammed = false;
+        r.relayCapable = false;
+
+        int chStart = (filterCh >= 1 && filterCh <= SignalJammer.CHANNEL_MAX) ? filterCh : 1;
+        int chEnd = (filterCh >= 1 && filterCh <= SignalJammer.CHANNEL_MAX) ? filterCh : SignalJammer.CHANNEL_MAX;
+        float maxJamInt = 0f;
+        for (int ch = chStart; ch <= chEnd; ch++) {
+            float e = effBuf[ch];
+            if (e > r.totalEff) {
+                r.totalEff = e;
+                r.channel = ch;
+                r.code = codeBuf[ch];
+                r.groundEff = SignalChannel.lastGroundEff(ch);
+                r.satEff = SignalChannel.lastSatEff(ch);
+                r.interference = Math.max(0f, intBuf[ch] - SignalChannel.NOISE_FLOOR);
+            }
+            if (SignalChannel.lastUsableJammed(ch)) {
+                float extra = Math.max(0f, intBuf[ch] - SignalChannel.NOISE_FLOOR);
+                if (extra > maxJamInt) maxJamInt = extra;
+            }
+        }
+        if (r.totalEff > 0f) {
+            r.relayCapable = r.totalEff > SignalRelay.FORWARD_THRESHOLD;
+        } else if (SignalChannel.lastUsableJammed(filterCh)) {
+            r.jammed = true;
+            r.interference = maxJamInt;
+        }
+        return r;
+    }
+
+    /** 每格最大有效信号（支持按 filterCh 过滤单信道；与频谱面板共用 SignalChannel.usableAll） */
+    static float bestSignal(Team team, float wx, float wy, Building[] bestSrcOut, String[] bestCodeOut,
+                            String viewCode, int filterCh) {
         SignalChannel.usableAll(team, wx, wy, effBuf, srcBuf, null, codeBuf, viewCode);
         float best = 0f;
         Building bestSrc = null;
         String bestCode = null;
-        for (int ch = 1; ch <= SignalJammer.CHANNEL_MAX; ch++) {
+        int chStart = (filterCh >= 1 && filterCh <= SignalJammer.CHANNEL_MAX) ? filterCh : 1;
+        int chEnd = (filterCh >= 1 && filterCh <= SignalJammer.CHANNEL_MAX) ? filterCh : SignalJammer.CHANNEL_MAX;
+        for (int ch = chStart; ch <= chEnd; ch++) {
             if (effBuf[ch] > best) {
                 best = effBuf[ch];
                 bestSrc = srcBuf[ch];
@@ -365,20 +490,20 @@ public class SignalOverlay {
             }
         }
         bestSrcOut[0] = bestSrc;
-        // 卫星层主导（或无地面信号）时用编码色；编码为 null（未绑定卫星）时绘制端走蓝色渐变
         bestCodeOut[0] = bestSrc == null ? bestCode : null;
         return best;
     }
 
-    /** 本帧"可能有信号"的包围盒（本队源 / 已激活中继 / 在轨卫星覆盖圆的并集）——逐格绘制前的廉价裁剪。
-     *  干扰器只会压制、不会产生信号，所以不参与包围盒。 */
+    /** 本帧"可能有信号"的包围盒（按当前 viewCode 与 filterCh 精确裁剪，显著减少无用遍历） */
     private static final Rect coverBounds = new Rect();
 
-    static void computeCoverBounds(Team team) {
+    static boolean computeCoverBounds(Team team, String viewCode, int filterCh) {
         float r = SignalSource.RADIUS * 8f;
         float minx = Float.MAX_VALUE, miny = Float.MAX_VALUE, maxx = -Float.MAX_VALUE, maxy = -Float.MAX_VALUE;
         for (SignalSourceBuild sb : SignalSource.allSources(team)) {
             if (sb.signal == null) continue;
+            if (viewCode != null && !viewCode.equals(sb.signal.name)) continue;
+            if (filterCh > 0 && sb.channel != filterCh) continue;
             minx = Math.min(minx, sb.x - r);
             miny = Math.min(miny, sb.y - r);
             maxx = Math.max(maxx, sb.x + r);
@@ -386,122 +511,394 @@ public class SignalOverlay {
         }
         for (SignalRelayBuild rb : SignalRelay.allRelays(team)) {
             if (!rb.active) continue;
+            if (viewCode != null && !viewCode.equals(rb.selectedSource)) continue;
+            if (filterCh > 0 && rb.signalChannel() != filterCh) continue;
             minx = Math.min(minx, rb.x - r);
             miny = Math.min(miny, rb.y - r);
             maxx = Math.max(maxx, rb.x + r);
             maxy = Math.max(maxy, rb.y + r);
         }
         for (SatelliteManager.SatelliteRecord rec : SatelliteManager.satellites(team)) {
+            if (viewCode != null && !viewCode.equals(rec.code)) continue;
+            if (filterCh > 0 && rec.channel != filterCh) continue;
+            if (rec.code != null && !SignalChannel.hasUplink(team, rec.code)) continue;
             Unit u = Groups.unit.getByID(rec.unitId);
             if (u == null) continue;
-            float cr = SatelliteManager.coverageRadius(rec.orbit);
+            float cr = SatelliteManager.coverageRadius(rec);
             minx = Math.min(minx, u.x - cr);
             miny = Math.min(miny, u.y - cr);
             maxx = Math.max(maxx, u.x + cr);
             maxy = Math.max(maxy, u.y + cr);
         }
         if (minx > maxx) {
-            coverBounds.set(0f, 0f, 0f, 0f); // 本队没有任何发射机：整帧跳过
-        } else {
-            coverBounds.set(minx, miny, maxx - minx, maxy - miny);
+            coverBounds.set(0f, 0f, 0f, 0f);
+            return false;
         }
+        coverBounds.set(minx, miny, maxx - minx, maxy - miny);
+        return true;
     }
 
-    /** 数字模式：可见区域内逐格取各信道最大有效信号，每格只绘制一次（字号覆盖一格 8px）；颜色取最强来源的专属色 */
+    /** 数字模式：可见区域内逐格显示可用度数字；≤ 3.3 弱信号边缘灰暗区分，被干扰盲区标绯红 × */
     static void drawNumbersOverlay(Team team, float alpha, String viewCode) {
+        if (!computeCoverBounds(team, viewCode, filterChannel)) return;
         Rect view = Core.camera.bounds(Tmp.r1);
-        int x0 = (int) (view.x / 8f) - 1, x1 = (int) ((view.x + view.width) / 8f) + 1;
-        int y0 = (int) (view.y / 8f) - 1, y1 = (int) ((view.y + view.height) / 8f) + 1;
+        int x0 = Math.max((int) Math.floor(view.x / 8f) - 1, (int) Math.floor(coverBounds.x / 8f));
+        int x1 = Math.min((int) Math.ceil((view.x + view.width) / 8f) + 1, (int) Math.ceil((coverBounds.x + coverBounds.width) / 8f));
+        int y0 = Math.max((int) Math.floor(view.y / 8f) - 1, (int) Math.floor(coverBounds.y / 8f));
+        int y1 = Math.min((int) Math.ceil((view.y + view.height) / 8f) + 1, (int) Math.ceil((coverBounds.y + coverBounds.height) / 8f));
+        if (Vars.world != null) {
+            x0 = Math.max(0, x0);
+            y0 = Math.max(0, y0);
+            x1 = Math.min(Vars.world.width() - 1, x1);
+            y1 = Math.min(Vars.world.height() - 1, y1);
+        }
+        if (x0 > x1 || y0 > y1) return;
+
         float digitAlpha = Core.settings.getInt("signal.digitAlpha", 80) / 100f;
-        // 保存字体原始颜色与比例，绘制后恢复（try-finally 保证异常时也恢复）
         Color oldFontColor = Fonts.def.getColor();
         float oldScale = Fonts.def.getData().scaleX;
-        // 字号按显示屏大小动态变化（非相机缩放）：动态检测屏幕（物理显示）高度与当前游戏（逻辑）分辨率高度。
-        // 全屏 2K（uiScale=1）时二者相等 → 字号 0.2（基准）；高 DPI（uiScale>1）时按 1/uiScale 缩小，物理观感稳定
         float screenH = Core.graphics.getBackBufferHeight();
         float scale = Mathf.clamp(0.2f * Core.graphics.getHeight() / (screenH <= 0f ? 1440f : screenH), 0.1f, 0.5f);
         Fonts.def.getData().setScale(scale);
         Building[] bestSrc = bestSrcTmp;
         String[] bestCode = bestCodeTmp;
+
+        SignalChannel.setOverlayBounds(team, x0 * 8f, y0 * 8f, x1 * 8f, y1 * 8f);
         try {
-            // 采样点 = 建筑所在网格：引擎里 1×1 建筑的 (x,y) 就是 8 的整数倍（tile 索引 × 8），
-            // 多格建筑的中心同样落在 8 的整数倍上。旧代码用 gx*8 + 4 采样，整整偏了半格——普通信号源
-            // 只是"数字向方块右上角偏移"，而半径 0.5 格的调试探针每个采样点距离都是 √2/2 ≈ 0.707 格 > 0.5，
-            // 于是整格采不到、看起来像"不发射"（实测 off = -0.50,-0.50 定位到此）。采样与绘字都改用
-            // gx*8（= tile 索引 × 8）后，数字才落在建筑/地格的格心上。
-            // 对齐方式：**自己按度量算锚点**，不依赖 arc 的 Align 语义。
-            // 实测（探针截图逐像素量）：`Font.draw(str, x, y, Align.left)` 的锚点是文字的**上边缘**
-            // （GlyphLayout/FontCache 那一层把 y 当行顶，内部再按 ascent 折算基线），且水平是左边缘；
-            // 所以要把数字摆到采样点正中，锚点 = (采样点.x − 宽/2, 采样点.y + 字高/2)。
-            // 字高取 capHeight（数字无降部）。方向搞反会让数字整行沉到格心下方约半格（实测过）。
-            float cell = 8f;
+            final float cell = 8f;
             final float digitH = Fonts.def.getCapHeight();
-            computeCoverBounds(team); // 本帧覆盖包围盒：盒外格子直接跳过，避免每格跑完整 SINR 批算
             for (int gx = x0; gx <= x1; gx++) {
                 for (int gy = y0; gy <= y1; gy++) {
-                    float wx = gx * cell, wy = gy * cell; // 建筑网格点（引擎里 tile 索引 × 8）
-                    if (!coverBounds.contains(wx, wy)) continue;
-                    float s = bestSignal(team, wx, wy, bestSrc, bestCode, viewCode);
-                    if (s <= 0f) continue;
+                    float wx = gx * cell, wy = gy * cell;
+                    float s = bestSignal(team, wx, wy, bestSrc, bestCode, viewCode, filterChannel);
+                    if (s <= 0f) {
+                        if (SignalChannel.lastUsableJammed(filterChannel)) {
+                            Tmp.c1.set(SignalJammer.JAM_COLOR).a(0.68f * digitAlpha * alpha);
+                            Fonts.def.setColor(Tmp.c1);
+                            measure.setText(Fonts.def, "×");
+                            Fonts.def.draw("×", wx - measure.width * 0.5f, wy + digitH * 0.5f, Align.left);
+                        }
+                        continue;
+                    }
                     int val = Mathf.round(s);
                     float t = s / SignalSource.MAX_STRENGTH;
-                    // 颜色：最强来源的专属色（信号源/中继器不同色）；仅卫星信号时为最强贡献卫星的编码色（未绑定浅蓝→深蓝渐变）
                     if (bestSrc[0] != null) {
                         Tmp.c1.set(buildingColor(bestSrc[0]));
                     } else {
                         satelliteColor(bestCode[0], t, Tmp.c1);
                     }
-                    Tmp.c1.a((0.6f + 0.4f * t) * digitAlpha * alpha);
-                    // 复用预计算字符串避免分配
+                    // 中继转发阈值（3.3）视觉区分：不可转发的弱边缘明显降饱和与透明度
+                    if (s <= SignalRelay.FORWARD_THRESHOLD) {
+                        Tmp.c1.lerp(NO_SIGNAL_COLOR, 0.55f);
+                        Tmp.c1.a(0.45f * digitAlpha * alpha);
+                    } else {
+                        Tmp.c1.a((0.68f + 0.32f * t) * digitAlpha * alpha);
+                    }
                     String num = NUMBER_STRINGS[Mathf.clamp(val, 0, SignalSource.MAX_STRENGTH)];
                     Fonts.def.setColor(Tmp.c1);
                     measure.setText(Fonts.def, num);
-                    Fonts.def.draw(num,
-                            wx - measure.width * 0.5f,
-                            wy + digitH * 0.5f,
-                            Align.left);
+                    Fonts.def.draw(num, wx - measure.width * 0.5f, wy + digitH * 0.5f, Align.left);
                 }
             }
         } finally {
-            // 恢复默认颜色与字号，避免影响其他字体渲染
+            SignalChannel.clearOverlayBounds();
             Fonts.def.setColor(oldFontColor);
             Fonts.def.getData().setScale(oldScale);
         }
     }
 
-    /** 范围模式（逐格合成）：每格按"当前查看的编码"聚合地面与卫星（卫星层为非相干功率合成 √(Σeᵢ²)，
-     *  与地面 RSS 合成 total = √(g² + s²)），用最强来源的专属颜色绘制（重叠/干扰区显示最强或空白）。
-     *  卫星信号与地面信号源共用同一透明度公式 (0.45+0.35t)·rangeAlpha·alpha 与同一强度标度
-     *  （t = 强度/MAX_STRENGTH），每格只绘制一次——卫星覆盖透明度与信号源完全一致 */
+    private static int nextBucket(int size) {
+        int b = ((size + 63) / 64) * 64;
+        return Math.max(64, Math.min(MAX_HEATMAP_DIM, b));
+    }
+
+    /**
+     * 范围模式（节流 Pixmap/Texture 缓存）：
+     * - 仅计算视口与覆盖包围盒的交集（去掉旧版 ±15 格无效外扩），并在单帧预裁剪视口内源/中继/干扰器；
+     * - 正常每 5 tick 更新一次（拓扑变更/视口移动/编码或信道切换时立即更新），整层仅 1 次 Draw.rect；
+     * - 超过转发阈值（3.3）的格全饱和绘制，0 < eff ≤ 3.3 的弱边缘明显变淡形成清晰可转发轮廓，受干扰盲区绘绯红块。
+     */
     static void drawRangeComposite(Team team, float alpha, String viewCode) {
+        if (!computeCoverBounds(team, viewCode, filterChannel)) return;
         Rect view = Core.camera.bounds(Tmp.r1);
-        float rpx = SignalSource.RADIUS * 8f;
-        // 格子范围：视口外扩一个覆盖半径（源在视口外但覆盖进入视口）
-        int x0 = (int) ((view.x - rpx) / 8f) - 1, x1 = (int) ((view.x + view.width + rpx) / 8f) + 1;
-        int y0 = (int) ((view.y - rpx) / 8f) - 1, y1 = (int) ((view.y + view.height + rpx) / 8f) + 1;
-        // 范围模式透明度（0~100，设置项）
-        float rangeAlpha = Core.settings.getInt("signal.rangeAlpha", 45) / 100f;
+        int x0 = Math.max((int) Math.floor(view.x / 8f) - 1, (int) Math.floor(coverBounds.x / 8f));
+        int x1 = Math.min((int) Math.ceil((view.x + view.width) / 8f) + 1, (int) Math.ceil((coverBounds.x + coverBounds.width) / 8f));
+        int y0 = Math.max((int) Math.floor(view.y / 8f) - 1, (int) Math.floor(coverBounds.y / 8f));
+        int y1 = Math.min((int) Math.ceil((view.y + view.height) / 8f) + 1, (int) Math.ceil((coverBounds.y + coverBounds.height) / 8f));
+        if (Vars.world != null) {
+            x0 = Math.max(0, x0);
+            y0 = Math.max(0, y0);
+            x1 = Math.min(Vars.world.width() - 1, x1);
+            y1 = Math.min(Vars.world.height() - 1, y1);
+        }
+        if (x0 > x1 || y0 > y1) return;
+
+        int tileW = x1 - x0 + 1;
+        int tileH = y1 - y0 + 1;
+        int step = Math.max(1, (Math.max(tileW, tileH) + MAX_HEATMAP_DIM - 1) / MAX_HEATMAP_DIM);
+        int pw = (tileW + step - 1) / step;
+        int ph = (tileH + step - 1) / step;
+
+        int topoRev = SignalChannel.topologyRevision();
+        boolean sameView = heatmapValid
+                && cacheGx0 == x0 && cacheGy0 == y0 && cachePw == pw && cachePh == ph && cacheStep == step
+                && cacheTeam == team
+                && (viewCode == null ? cacheViewCode == null : viewCode.equals(cacheViewCode))
+                && cacheFilterCh == filterChannel
+                && cacheTopoRev == topoRev;
+        // 静态地面网无需高频重算；有在轨卫星移动时按 5 tick 节流平滑刷新
+        boolean hasMovingSat = !SatelliteManager.satellites(team).isEmpty();
+        boolean expired = hasMovingSat && (Time.time - cacheBuiltTime >= RANGE_REFRESH_TICKS || Time.time < cacheBuiltTime);
+
+        if (!sameView || expired) {
+            rebuildRangeHeatmap(team, viewCode, x0, y0, pw, ph, step, topoRev);
+        }
+
+        if (rangeRegion != null && cachePw > 0 && cachePh > 0) {
+            float rangeAlpha = Core.settings.getInt("signal.rangeAlpha", 45) / 100f;
+            float worldW = cachePw * cacheStep * 8f;
+            float worldH = cachePh * cacheStep * 8f;
+            // 像素中心对齐格心（tile gx 占据 [gx*8 - 4, gx*8 + 4]）
+            float cx = cacheGx0 * 8f - 4f + worldW * 0.5f;
+            float cy = cacheGy0 * 8f - 4f + worldH * 0.5f;
+            Draw.color(1f, 1f, 1f, rangeAlpha * alpha);
+            Draw.rect(rangeRegion, cx, cy, worldW, worldH);
+            Draw.color();
+        }
+    }
+
+    private static void rebuildRangeHeatmap(Team team, String viewCode, int x0, int y0,
+                                            int pw, int ph, int step, int topoRev) {
+        int needW = nextBucket(pw);
+        int needH = nextBucket(ph);
+        if (rangePixmap == null || needW > cacheCapW || needH > cacheCapH
+                || needW * 2 < cacheCapW || needH * 2 < cacheCapH) {
+            disposeHeatmap();
+            cacheCapW = needW;
+            cacheCapH = needH;
+            rangePixmap = new Pixmap(cacheCapW, cacheCapH);
+            rangeTexture = new Texture(rangePixmap);
+            rangeTexture.setFilter(Texture.TextureFilter.nearest);
+            rangeRegion = new TextureRegion(rangeTexture);
+        }
+        rangePixmap.fill(0);
+
         Building[] bestSrc = bestSrcTmp;
         String[] bestCode = bestCodeTmp;
-        computeCoverBounds(team); // 盒外格子直接跳过
-        for (int gx = x0; gx <= x1; gx++) {
-            for (int gy = y0; gy <= y1; gy++) {
-                // 采样点 = 建筑网格点（tile 索引 × 8，见 drawNumbersOverlay 里的说明）：
-                // Fill.rect 以中心为锚，采样点与填充中心同一处，格网才与建筑/地格对齐
-                float wx = gx * 8f, wy = gy * 8f;
-                if (!coverBounds.contains(wx, wy)) continue;
-                float s = bestSignal(team, wx, wy, bestSrc, bestCode, viewCode);
-                if (s <= 0f) continue;
-                float t = s / SignalSource.MAX_STRENGTH;
-                // 最强来源的专属颜色（仅卫星时为最强贡献卫星的编码色，未绑定浅蓝），不透明度随强度
-                if (bestSrc[0] != null) {
-                    Draw.color(buildingColor(bestSrc[0]), (0.45f + 0.35f * t) * rangeAlpha * alpha);
-                } else {
-                    satelliteColor(bestCode[0], t, Tmp.c2);
-                    Draw.color(Tmp.c2, (0.45f + 0.35f * t) * rangeAlpha * alpha);
+        float maxWx = (x0 + (pw - 1) * step) * 8f;
+        float maxWy = (y0 + (ph - 1) * step) * 8f;
+
+        SignalChannel.setOverlayBounds(team, x0 * 8f, y0 * 8f, maxWx, maxWy);
+        try {
+            float halfStepOffset = (step - 1) * 4f;
+            for (int ix = 0; ix < pw; ix++) {
+                float wx = (x0 + ix * step) * 8f + halfStepOffset;
+                for (int iy = 0; iy < ph; iy++) {
+                    float wy = (y0 + iy * step) * 8f + halfStepOffset;
+                    float s = bestSignal(team, wx, wy, bestSrc, bestCode, viewCode, filterChannel);
+                    int py = ph - 1 - iy; // Pixmap Y 向下，世界 Y 向上
+                    if (s <= 0f) {
+                        if (SignalChannel.lastUsableJammed(filterChannel)) {
+                            Tmp.c2.set(SignalJammer.JAM_COLOR).a(0.46f);
+                            rangePixmap.setRaw(ix, py, Tmp.c2.rgba());
+                        }
+                        continue;
+                    }
+                    float t = s / SignalSource.MAX_STRENGTH;
+                    if (bestSrc[0] != null) {
+                        Tmp.c2.set(buildingColor(bestSrc[0]));
+                    } else {
+                        satelliteColor(bestCode[0], t, Tmp.c2);
+                    }
+                    // 中继转发阈值（3.3）分界：可转发区饱和高亮，弱边缘明显淡化灰移
+                    if (s <= SignalRelay.FORWARD_THRESHOLD) {
+                        Tmp.c2.lerp(NO_SIGNAL_COLOR, 0.35f).a(0.22f);
+                    } else {
+                        Tmp.c2.a(0.48f + 0.38f * t);
+                    }
+                    rangePixmap.setRaw(ix, py, Tmp.c2.rgba());
                 }
-                Fill.rect(wx, wy, 8f, 8f);
+            }
+        } finally {
+            SignalChannel.clearOverlayBounds();
+        }
+
+        rangeTexture.draw(rangePixmap);
+        rangeRegion.set(0, 0, pw, ph);
+        cacheGx0 = x0;
+        cacheGy0 = y0;
+        cachePw = pw;
+        cachePh = ph;
+        cacheStep = step;
+        cacheTeam = team;
+        cacheViewCode = viewCode;
+        cacheFilterCh = filterChannel;
+        cacheTopoRev = topoRev;
+        cacheBuiltTime = Time.time;
+        heatmapValid = true;
+    }
+
+    /**
+     * H 键网络拓扑叠加层（严格只绘制本队建筑，零战争迷雾泄露）：
+     * - 信号源：编码色定位圈 + 小型悬浮标签 {@code CODE #CH}（断电/停用灰显）；
+     * - 信号中继器：源 → 中继 → 下一跳级联虚线、激活/断链状态环、纯卫星供电中继青色菱标；
+     * - 己方运行中的干扰器：淡绯红 15 格干扰范围圈。
+     */
+    static void drawTopology(Team team, float alpha, String viewCode) {
+        Rect view = Core.camera.bounds(Tmp.r2);
+        float margin = SignalSource.RADIUS * 8f + 16f;
+        float vx0 = view.x - margin, vy0 = view.y - margin;
+        float vx1 = view.x + view.width + margin, vy1 = view.y + view.height + margin;
+
+        Seq<SignalSourceBuild> sources = SignalSource.allSources(team);
+        Seq<SignalRelayBuild> relays = SignalRelay.allRelays(team);
+
+        // 1) 己方运行中的干扰器 15 格淡圈（不显示敌方干扰器）
+        for (int i = 0; i < SignalJammer.allJammers().size; i++) {
+            SignalJammerBuild jb = SignalJammer.allJammers().get(i);
+            if (jb.team != team || !jb.jamming()) continue;
+            if (jb.x < vx0 || jb.x > vx1 || jb.y < vy0 || jb.y > vy1) continue;
+            if (filterChannel > 0 && jb.jamChannel != SignalJammer.ALL && jb.jamChannel != filterChannel) continue;
+            Tmp.c1.set(SignalJammer.JAM_COLOR).a(0.42f * alpha);
+            Drawf.dashCircle(jb.x, jb.y, SignalSource.RADIUS * 8f, Tmp.c1);
+        }
+
+        // 1.5) 本队信号检测器的被动干扰测向扇区（±18°，仅方向不泄坐标）
+        Seq<silicon.world.blocks.signal.SignalDetector.SignalDetectorBuild> detectors =
+                silicon.world.blocks.signal.SignalDetector.allDetectors(team);
+        for (int i = 0; i < detectors.size; i++) {
+            silicon.world.blocks.signal.SignalDetector.SignalDetectorBuild db = detectors.get(i);
+            if (db.x < vx0 || db.x > vx1 || db.y < vy0 || db.y > vy1) continue;
+            if (silicon.world.blocks.signal.SignalDetector.computeJammerBearing(team, db.x, db.y, Tmp.v1) > 0f) {
+                silicon.world.blocks.signal.SignalDetector.drawDfCone(db.x, db.y, Tmp.v1, 0.75f * alpha);
             }
         }
+
+        // 2) 中继器级联连线 + 状态环
+        for (int i = 0; i < relays.size; i++) {
+            SignalRelayBuild rb = relays.get(i);
+            if (rb.x < vx0 || rb.x > vx1 || rb.y < vy0 || rb.y > vy1) continue;
+            String code = rb.selectedSource;
+            if (viewCode != null && !viewCode.equals(code)) continue;
+            if (filterChannel > 0 && rb.signalChannel() != filterChannel) continue;
+
+            if (code == null || code.isEmpty()) {
+                Lines.stroke(1.1f);
+                Draw.color(NO_SIGNAL_COLOR, 0.55f * alpha);
+                Lines.square(rb.x, rb.y, 6f, 45f);
+                continue;
+            }
+
+            Color sigCol = buildingColor(rb);
+            Building upstream = findUpstream(rb, sources, relays);
+            if (upstream != null) {
+                float dist = Mathf.dst(upstream.x, upstream.y, rb.x, rb.y);
+                int segs = Math.max(4, (int) (dist / 10f));
+                Lines.stroke(rb.active ? 1.4f : 1.1f);
+                if (rb.active) {
+                    Draw.color(sigCol, 0.72f * alpha);
+                } else {
+                    Draw.color(SignalJammer.JAM_COLOR, 0.58f * alpha);
+                }
+                Lines.dashLine(upstream.x, upstream.y, rb.x, rb.y, segs);
+            } else if (rb.active) {
+                // 地面无直连上游但处于激活态 → 由在轨卫星供信，标出星轨青菱形
+                Lines.stroke(1.4f);
+                Draw.color(SAT_RELAY_COLOR, 0.85f * alpha);
+                Lines.poly(rb.x, rb.y, 4, 8.5f, 45f);
+            }
+
+            Lines.stroke(1.4f);
+            Draw.color(rb.active ? sigCol : SignalJammer.JAM_COLOR, 0.85f * alpha);
+            Lines.square(rb.x, rb.y, 5.5f, 45f);
+        }
+
+        // 3) 信号源标记环 + 精简悬浮标签（CODE #CH）
+        Color oldCol = Fonts.outline.getColor();
+        float oldScale = Fonts.outline.getData().scaleX;
+        float tagScale = Mathf.clamp(Core.camera.width / 2600f, 0.16f, 0.34f);
+        Fonts.outline.getData().setScale(tagScale);
+        try {
+            float capH = Fonts.outline.getCapHeight();
+            for (int i = 0; i < sources.size; i++) {
+                SignalSourceBuild sb = sources.get(i);
+                if (sb.signal == null) continue;
+                if (sb.x < vx0 || sb.x > vx1 || sb.y < vy0 || sb.y > vy1) continue;
+                if (viewCode != null && !viewCode.equals(sb.signal.name)) continue;
+                if (filterChannel > 0 && sb.channel != filterChannel) continue;
+
+                boolean online = sb.strengthAt(sb.x, sb.y) > 0f;
+                Color col = online ? sourceColor(sb) : NO_SIGNAL_COLOR;
+                Lines.stroke(1.6f);
+                Draw.color(col, 0.9f * alpha);
+                Lines.circle(sb.x, sb.y, 6.5f);
+
+                String tag = sb.signal.name + " #" + sb.channel + (online ? "" : " ×");
+                measure.setText(Fonts.outline, tag);
+                float ty = sb.y + 9f + capH;
+                Draw.color(0f, 0f, 0f, 0.52f * alpha);
+                Fill.rect(sb.x, ty - capH * 0.5f, measure.width + 4f, capH + 3f);
+                Tmp.c1.set(col).a(0.95f * alpha);
+                Fonts.outline.setColor(Tmp.c1);
+                Fonts.outline.draw(tag, sb.x - measure.width * 0.5f, ty, Align.left);
+            }
+        } finally {
+            Fonts.outline.setColor(oldCol);
+            Fonts.outline.getData().setScale(oldScale);
+        }
+    }
+
+    /** 供中继器选中绘制与拓扑叠加共用：查找中继器最近的同编码上游地面发射机 */
+    public static Building findRelayUpstream(Team team, SignalRelayBuild rb) {
+        if (team == null || rb == null) return null;
+        return findUpstream(rb, SignalSource.allSources(team), SignalRelay.allRelays(team));
+    }
+
+    /** 查找中继器最近的同编码上游地面发射机（优先 15 格内信号源，其次更近源的激活同码中继） */
+    private static Building findUpstream(SignalRelayBuild rb, Seq<SignalSourceBuild> sources, Seq<SignalRelayBuild> relays) {
+        String code = rb.selectedSource;
+        if (code == null || code.isEmpty()) return null;
+        float maxR2 = (SignalSource.RADIUS * 8f) * (SignalSource.RADIUS * 8f);
+
+        SignalSourceBuild bestSrc = null;
+        float bestSrcD2 = maxR2;
+        float myMinSrcD2 = Float.MAX_VALUE;
+        for (int i = 0; i < sources.size; i++) {
+            SignalSourceBuild sb = sources.get(i);
+            if (sb.signal == null || !code.equals(sb.signal.name)) continue;
+            float d2 = Mathf.dst2(rb.x, rb.y, sb.x, sb.y);
+            if (d2 < myMinSrcD2) myMinSrcD2 = d2;
+            if (d2 < bestSrcD2) {
+                bestSrcD2 = d2;
+                bestSrc = sb;
+            }
+        }
+        if (bestSrc != null) return bestSrc;
+
+        SignalRelayBuild bestRelay = null;
+        float bestRelayD2 = maxR2;
+        for (int i = 0; i < relays.size; i++) {
+            SignalRelayBuild other = relays.get(i);
+            if (other == rb || !other.active || !code.equals(other.selectedSource)) continue;
+            float d2 = Mathf.dst2(rb.x, rb.y, other.x, other.y);
+            if (d2 >= bestRelayD2) continue;
+            float otherMinSrcD2 = minDist2ToSource(other.x, other.y, code, sources);
+            if (otherMinSrcD2 < myMinSrcD2 - 1f || (Math.abs(otherMinSrcD2 - myMinSrcD2) <= 1f && other.id < rb.id)) {
+                bestRelayD2 = d2;
+                bestRelay = other;
+            }
+        }
+        return bestRelay;
+    }
+
+    private static float minDist2ToSource(float x, float y, String code, Seq<SignalSourceBuild> sources) {
+        float best = Float.MAX_VALUE;
+        for (int i = 0; i < sources.size; i++) {
+            SignalSourceBuild sb = sources.get(i);
+            if (sb.signal == null || !code.equals(sb.signal.name)) continue;
+            float d2 = Mathf.dst2(x, y, sb.x, sb.y);
+            if (d2 < best) best = d2;
+        }
+        return best;
     }
 }

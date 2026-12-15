@@ -19,6 +19,8 @@ import mindustry.gen.Groups;
 import mindustry.graphics.Drawf;
 import mindustry.ui.Styles;
 import mindustry.world.Block;
+import mindustry.world.meta.Stat;
+import mindustry.world.meta.StatUnit;
 import silicon.util.SignalOverlay;
 import silicon.world.meta.Signal;
 
@@ -31,6 +33,9 @@ import silicon.world.meta.Signal;
 public class SignalSource extends Block {
     /** 信号覆盖半径（格） */
     public static final float RADIUS = 15f;
+    /** 覆盖半径（世界像素）及平方（热路径先判 d² ≥ R² 免开方与对数） */
+    private static final float RADIUS_PX = RADIUS * 8f;
+    private static final float RADIUS_PX2 = RADIUS_PX * RADIUS_PX;
     /** 信号最大强度（中心原始强度；也是覆盖数字与强度条的标度上限） */
     public static final int MAX_STRENGTH = 99;
     /** 对数衰减的尺度（格）：raw = MAX·(1 − ln(1+d/σ)/ln(1+R/σ))，σ 越大核心区越平缓 */
@@ -39,6 +44,18 @@ public class SignalSource extends Block {
     private static final float LOG_SCALE = (float) Math.log(1.0 + RADIUS / LOG_SIGMA);
     /** 信号名称长度 */
     public static final int NAME_LENGTH = 4;
+    /** 常规广播功耗（150 电力/秒） */
+    public static final float BASE_POWER = 150f / 60f;
+    /** 开启自动跳频附加功耗（+150 电力/秒，合计 300 电力/秒） */
+    public static final float AUTO_HOP_EXTRA_POWER = 150f / 60f;
+    /** 自动跳频冷却（12 秒 = 720 tick，防止与敌方手动改频陷入高频乒乓） */
+    public static final float HOP_COOLDOWN_TICKS = 12f * 60f;
+    /** 触发自动跳频的本点外部干扰下限 */
+    public static final float HOP_TRIGGER_JAM = 8f;
+    /** 自动跳频要求的最低净收益（当前干扰 - 目标信道干扰 ≥ 5） */
+    public static final float HOP_MIN_GAIN = 5f;
+    /** 自动跳频巡检周期（30 tick = 0.5 秒） */
+    private static final int HOP_CHECK_INTERVAL = 30;
 
     public SignalSource(String name) {
         super(name);
@@ -50,8 +67,10 @@ public class SignalSource extends Block {
         // 必须 update=true：Groups.build（活动建筑组）只包含需要更新的建筑，否则放置后无法被查询/绘制
         update = true;
         configurable = true;
-        // 需要供电才能广播信号：150 电力/秒（Mindustry 功耗按 /60 tick 计）
-        consumePower(150f / 60f);
+        // 常规 150/s；开启自动跳频 300/s
+        consumePowerDynamic((SignalSourceBuild b) -> b.autoHop
+                ? (BASE_POWER + AUTO_HOP_EXTRA_POWER)
+                : BASE_POWER);
         // 用于客户端同步信号名（服务器通过 tileConfig 下发）
         config(String.class, (SignalSourceBuild b, String value) -> {
             // tileConfig 双向通道同队客户端可发包:必须校验格式(4 位大写字母/数字, 统一走 Signal.isValidCode),
@@ -60,9 +79,25 @@ public class SignalSource extends Block {
             b.signal = new Signal(value);
             // 客机编码经 tileConfig 到位会改变上行门控判定（placed 时 signal 还是 null，缓存可能已记 false）
             SignalChannel.invalidateLiveSources();
+            SignalChannel.bumpRevision();
         });
         // 信道（1~5）
-        config(Integer.class, (SignalSourceBuild b, Integer v) -> b.channel = Math.max(1, Math.min(SignalJammer.CHANNEL_MAX, v)));
+        config(Integer.class, (SignalSourceBuild b, Integer v) -> {
+            b.channel = Math.max(1, Math.min(SignalJammer.CHANNEL_MAX, v));
+            SignalChannel.bumpRevision();
+        });
+        // 自动跳频开关
+        config(Boolean.class, (SignalSourceBuild b, Boolean v) -> {
+            b.autoHop = Boolean.TRUE.equals(v);
+            SignalChannel.bumpRevision();
+        });
+    }
+
+    @Override
+    public void setStats() {
+        super.setStats();
+        stats.add(Stat.range, RADIUS, StatUnit.blocks);
+        stats.add(Stat.powerUse, BASE_POWER * 60f, StatUnit.powerSecond);
     }
 
     /**
@@ -76,8 +111,10 @@ public class SignalSource extends Block {
      * 通用方法：信号源、信号中继器、干扰器共用。
      */
     public static float strengthAt(float cx, float cy, float wx, float wy) {
-        float dist = Mathf.dst(wx, wy, cx, cy) / 8f; // 像素 → 格
-        if (dist >= RADIUS) return 0f; // 无信号区域强度为 0
+        float dx = wx - cx, dy = wy - cy;
+        float d2 = dx * dx + dy * dy;
+        if (d2 >= RADIUS_PX2) return 0f; // 半径外免 sqrt/log 直接归零
+        float dist = (float) Math.sqrt(d2) / 8f; // 像素 → 格
         float loss = (float) Math.log(1.0 + dist / LOG_SIGMA);
         return MAX_STRENGTH * (1f - loss / LOG_SCALE);
     }
@@ -92,6 +129,7 @@ public class SignalSource extends Block {
     public static void markDirty() {
         dirty = true;
         SignalChannel.invalidateLiveSources();
+        SignalChannel.bumpRevision();
     }
 
     static void rebuildCache() {
@@ -185,8 +223,42 @@ public class SignalSource extends Block {
         public Signal signal;
         /** 信道（1~5，默认 1）：同信道信号互相隔离；被干扰器压制时失效 */
         public int channel = 1;
+        /** 是否开启自动跳频（+150/s 耗电；受干扰≥8 且存在净收益≥5 的更干净信道时自动切频并同步绑定卫星） */
+        public boolean autoHop = false;
+        /** 自动跳频冷却剩余 tick */
+        public float hopCooldown = 0f;
+        /** 跳频巡检节流计数 */
+        private int hopScanTimer = 0;
         /** 是否已进入拆除流程（onRemoved 置位）：拆除瞬间触发的缓存重建不得再把本源算进去 */
         public boolean removed;
+
+        @Override
+        public void updateTile() {
+            super.updateTile();
+            if (hopCooldown > 0f) {
+                hopCooldown = Math.max(0f, hopCooldown - delta());
+            }
+            if (!autoHop || !emitting() || hopCooldown > 0f) return;
+            if (Vars.net.active() && !silicon.util.SatelliteManager.isAuthority()) return;
+            if (++hopScanTimer < HOP_CHECK_INTERVAL) return;
+            hopScanTimer = 0;
+            float curJam = SignalChannel.jammerAt(channel, x, y);
+            if (curJam < HOP_TRIGGER_JAM) return;
+            int clean = SignalChannel.cleanestChannel(team, x, y, this);
+            if (clean == channel) return;
+            float nextJam = SignalChannel.jammerAt(clean, x, y);
+            if (curJam - nextJam < HOP_MIN_GAIN) return;
+            channel = clean;
+            hopCooldown = HOP_COOLDOWN_TICKS;
+            SignalChannel.bumpRevision();
+            if (Vars.net.server()) {
+                silicon.util.NetSync.sendTeamConfig(this, Integer.valueOf(clean));
+            }
+            // 同步绑定本编码的在轨卫星频段，避免地面跳频后卫星留在被干扰频段
+            if (signal != null) {
+                silicon.util.SatelliteManager.syncSatChannelForCode(team, signal.name, clean);
+            }
+        }
 
         @Override
         public void placed() {
@@ -252,35 +324,99 @@ public class SignalSource extends Block {
             return signal != null && hasPower() && enabled;
         }
 
-        /** 配置面板（选择信道界面，灰底面板）：顶部显示本信号源编号，下方选信道 */
+        /** 蓝图/复制粘贴保留所选信道（编码保持每台新源独立生成，需要同码恢复时可用面板自定义输入） */
+        @Override
+        public Object config() {
+            return Integer.valueOf(channel);
+        }
+
+        /** 配置面板（选择信道与自定义编码界面，灰底面板）：顶部当前编号与自定义输入，中间信道 1~5 与一键最干净信道，底部频谱 */
         @Override
         public void buildConfiguration(Table table) {
             table.clearChildren();
             table.top();
             table.table(Styles.grayPanel, t -> {
                 t.top();
-                // 编号跨满整行（避免挤占首列导致按钮间距不均），居中
+                // 编号跨满整行居中
                 t.label(() -> Core.bundle.format("block.silicon-signal-source.code",
                         signal == null ? "----" : signal.name)).colspan(SignalJammer.CHANNEL_MAX).center().pad(2f);
+                t.row();
+                // 自定义 4 位编码输入 + 应用按钮（可用于命名主网如 MAIN/AA01，或重放同编码以恢复天上静默卫星）
+                t.table(row -> {
+                    arc.scene.ui.TextField codeField = row.field(signal == null ? "" : signal.name, s -> {})
+                            .width(120f).padRight(4f).get();
+                    codeField.setMaxLength(NAME_LENGTH);
+                    codeField.setMessageText(Core.bundle.get("block.silicon-signal-source.code.hint"));
+                    codeField.setFilter((field, c) ->
+                            (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'));
+                    row.button(Core.bundle.get("block.silicon-signal-source.code.apply"), Styles.defaultt, () -> {
+                        String norm = codeField.getText().trim().toUpperCase(java.util.Locale.ROOT);
+                        if (Signal.isValidCode(norm)) {
+                            configure(norm);
+                            codeField.setText(norm);
+                        }
+                    }).size(72f, 36f);
+                }).colspan(SignalJammer.CHANNEL_MAX).center().padBottom(4f);
                 t.row();
                 // 标题居中，原版黄色
                 t.add(Core.bundle.get("block.silicon-signal-source.channel")).colspan(SignalJammer.CHANNEL_MAX).center()
                         .color(mindustry.graphics.Pal.accent).pad(2f);
                 t.row();
                 arc.scene.ui.ButtonGroup<arc.scene.ui.TextButton> group = new arc.scene.ui.ButtonGroup<>();
+                arc.scene.ui.TextButton[] chBtns = new arc.scene.ui.TextButton[SignalJammer.CHANNEL_MAX + 1];
                 for (int i = 1; i <= SignalJammer.CHANNEL_MAX; i++) {
                     arc.scene.ui.TextButton btn = new arc.scene.ui.TextButton(String.valueOf(i), Styles.flatTogglet);
                     btn.setChecked(channel == i);
                     int ch = i;
                     btn.clicked(() -> configure(ch));
                     group.add(btn);
+                    chBtns[i] = btn;
                     // growX 均分宿主列宽：按钮 1 贴紧左缘、按钮 5 贴紧右缘，整行铺满无空隙
                     t.add(btn).growX().height(40f).minWidth(44f).pad(1f);
                 }
                 t.row();
+                // 一键跳到当前点外部干扰最低的信道 + 自动跳频开关（+150/s）
+                arc.scene.ui.TextButton[] hopBtnRef = new arc.scene.ui.TextButton[1];
+                t.table(row -> {
+                    row.button(Core.bundle.get("block.silicon-signal-source.channel.clean"), Styles.defaultt, () -> {
+                        int best = SignalChannel.cleanestChannel(team, x, y, this);
+                        configure(best);
+                    }).growX().height(34f).padRight(3f);
+                    arc.scene.ui.TextButton hopBtn = new arc.scene.ui.TextButton(
+                            Core.bundle.get("block.silicon-signal-source.autohop"), Styles.flatTogglet);
+                    hopBtn.setChecked(autoHop);
+                    hopBtn.clicked(() -> configure(Boolean.valueOf(!autoHop)));
+                    hopBtnRef[0] = hopBtn;
+                    row.add(hopBtn).growX().height(34f);
+                }).colspan(SignalJammer.CHANNEL_MAX).growX().padTop(3f).padBottom(2f);
+                t.row();
+                t.update(() -> {
+                    for (int i = 1; i <= SignalJammer.CHANNEL_MAX; i++) {
+                        if (chBtns[i] != null) chBtns[i].setChecked(channel == i);
+                    }
+                    if (hopBtnRef[0] != null) hopBtnRef[0].setChecked(autoHop);
+                });
                 // 信号频谱：本点 5 信道占用/干扰/可用强度（SINR 制的信道选择对策信息）
                 silicon.ui.SignalSpectrum.buildSection(t, this, () -> channel);
             }).pad(4f);
+        }
+
+        /** 悬停/选中时显示本队信号源的编码、信道与自动跳频状态（不向敌队泄露编码） */
+        @Override
+        public void display(Table table) {
+            super.display(table);
+            if (Vars.player != null && Vars.player.team() != team) return;
+            table.row();
+            table.label(() -> {
+                String base = Core.bundle.format("block.silicon-signal-source.hover",
+                        signal == null ? "----" : signal.name, channel);
+                if (!autoHop) return base;
+                if (hopCooldown > 0.5f) {
+                    return base + " · " + Core.bundle.format("block.silicon-signal-source.autohop.cd",
+                            Mathf.ceil(hopCooldown / 60f));
+                }
+                return base + " · " + Core.bundle.get("block.silicon-signal-source.autohop.on");
+            }).color(Color.lightGray).pad(2f);
         }
 
         /** 选中时显示信号覆盖范围（供电=深蓝，断电=灰色；填充圆 + 圆环，类似电力节点；半径为像素，15 格 = 120px） */
@@ -296,10 +432,10 @@ public class SignalSource extends Block {
             Draw.reset();
         }
 
-        /** 存档版本：1 = str(signal) + i(channel)；覆写 version() 使读档时 revision 正确（否则 channel 不读取） */
+        /** 存档版本：1 = str(signal) + i(channel)；2 = +bool(autoHop) */
         @Override
         public byte version() {
-            return 1;
+            return 2;
         }
 
         @Override
@@ -307,6 +443,7 @@ public class SignalSource extends Block {
             super.write(write);
             write.str(signal == null ? "" : signal.name);
             write.i(channel);
+            write.bool(autoHop);
         }
 
         @Override
@@ -321,6 +458,9 @@ public class SignalSource extends Block {
                 // 0 同样不合法，归到信道 1（详见 SignalJammer.config 的说明）。
                 channel = Mathf.clamp(read.i(), 1, silicon.world.blocks.signal.SignalJammer.CHANNEL_MAX);
             }
+            autoHop = revision >= 2 && read.bool();
+            hopCooldown = 0f;
+            hopScanTimer = 0;
         }
     }
 }

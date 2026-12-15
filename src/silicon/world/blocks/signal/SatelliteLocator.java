@@ -49,6 +49,20 @@ public class SatelliteLocator extends Block {
      * 「探得到就打得到」；原先是不限距离的全图探测，一座定位器即可覆盖整张图。
      */
     public static final float DETECT_RANGE_TILES = 80f;
+    /** 强干扰但尚有微弱有效信号时的降距下限（格） */
+    public static final float DEGRADED_RANGE_MIN_TILES = 40f;
+
+    /**
+     * 纯函数：按本地绑定信道有效强度与干扰强度计算定位器实际探测半径（格）。
+     * 无本地干扰时维持满 80 格；受干扰且有效强度归零时致盲（0 格）；介于 (0, 3.3) 时线性降距至 40~80 格。
+     */
+    public static float computeEffectiveRangeTiles(float eff, float localJam) {
+        if (localJam <= 0.01f) return DETECT_RANGE_TILES;
+        if (eff <= 0f) return 0f;
+        if (eff >= SignalChannel.NOISE_FLOOR) return DETECT_RANGE_TILES;
+        float ratio = Math.max(0f, Math.min(1f, eff / SignalChannel.NOISE_FLOOR));
+        return DEGRADED_RANGE_MIN_TILES + (DETECT_RANGE_TILES - DEGRADED_RANGE_MIN_TILES) * ratio;
+    }
 
     /**
      * 图鉴条目：探测半径与运行功耗。
@@ -133,14 +147,17 @@ public class SatelliteLocator extends Block {
         private int lastCount = 0;
         /** 最近一次发现新目标的时间（Time.time，单位 tick；绘制扫描脉冲用） */
         public float pingAt = Float.NEGATIVE_INFINITY;
+        /** 当前实际探测半径（格；受本地绑定信道干扰影响，正常 80 / 降距 40~80 / 致盲 0） */
+        public float effectiveRangeTiles = DETECT_RANGE_TILES;
+        /** 是否因本地干扰压制至有效信号为 0 而致盲 */
+        public boolean jammedBlind = false;
+        private final float[] jamProbe = new float[1];
 
         @Override
         public void updateTile() {
             boolean bound = selectedSignal != null && !selectedSignal.isEmpty();
-            // 信号源被拆/失效 → 撤稿并由权威端解除绑定（与卫星控制台同一判据）：
-            // 没有存活信号源，编码就不再是有效频道，继续发布等于对着空频道广播。
-            // 仅在权威端调用 configure("")，避免多人客机重复发 tileConfig 包。
-            if (bound && !SignalChannel.hasLiveSource(team, selectedSignal)) {
+            // 上行门控（含 18s 通信星应急维持期）：地面源全灭且无应急维持时撤稿并解绑
+            if (bound && !SignalChannel.hasUplink(team, selectedSignal)) {
                 SatelliteIntel.clearPublisher(team, selectedSignal, id);
                 if (!Vars.net.active() || SatelliteManager.isAuthority()) {
                     selectedSignal = null;
@@ -152,17 +169,29 @@ public class SatelliteLocator extends Block {
             if (!on) {
                 if (detected.size > 0) detected.clear();
                 lastCount = 0;
+                effectiveRangeTiles = DETECT_RANGE_TILES;
+                jammedBlind = false;
                 // 断电/被关闭/停止上报/未绑定信号 → 撤稿（只撤自己那份，同编码的其它定位器不受影响）
                 if (bound) SatelliteIntel.clearPublisher(team, selectedSignal, id);
                 return;
             }
             if (++refreshTimer < refreshInterval) return;
             refreshTimer = 0;
-            // 范围探测：只上报 DETECT_RANGE_TILES 内的在轨卫星（原先是不限距离的全图探测）。
-            // 队伍过滤：默认只报敌方；沙盒里额外放行**靶标卫星**（satellite-target，玩家手动放的测试靶），
-            // 且**只放行它**——不能把本队真正的在轨卫星也报出去，否则沙盒玩家一放定位器就会被自己的塔误伤。
+
+            // 本地电子干扰判定：查绑定编码所属信道在定位器坐标的可用强度与干扰强度
+            float eff = SignalChannel.codeUsableAt(team, selectedSignal, x, y, jamProbe);
+            effectiveRangeTiles = computeEffectiveRangeTiles(eff, jamProbe[0]);
+            jammedBlind = jamProbe[0] > 0.01f && effectiveRangeTiles <= 0f;
+            if (jammedBlind) {
+                if (detected.size > 0) detected.clear();
+                lastCount = 0;
+                SatelliteIntel.clearPublisher(team, selectedSignal, id);
+                return;
+            }
+
+            // 范围探测：只上报 effectiveRangeTiles 内的在轨卫星
             detected.clear();
-            float range = DETECT_RANGE_TILES * 8f;
+            float range = effectiveRangeTiles * 8f;
             for (Unit u : Groups.unit) {
                 if (!SatelliteUnits.isSatellite(u)) continue;
                 if (u.team == Team.derelict) continue;
@@ -170,9 +199,6 @@ public class SatelliteLocator extends Block {
                 if (!u.within(x, y, range)) continue;
                 detected.add(u);
             }
-            // **两端都发布**：客机侧的情报只服务**本地视觉**（塔的转向、锁定环、取得目标的特效），
-            // 伤害与扣电仍被 isAuthority 挡在权威端。若只在权威端发布，联机时己方炮塔在客机屏幕上
-            // 会是一副"不转向、不锁定、没有特效"的样子。
             SatelliteIntel.publish(team, selectedSignal, id, detected, Time.time);
             // 敌方 LOIC 入侵节流告警（仅权威端触发，同队/单星 30 秒冷却）
             if (detected.size > 0) {
@@ -194,12 +220,51 @@ public class SatelliteLocator extends Block {
             return selectedSignal == null || selectedSignal.isEmpty() ? null : selectedSignal;
         }
 
-        /** 选中时画出探测半径，与放置预览同口径（否则选中后反而看不到自己的覆盖） */
+        /** 选中时画出探测半径，并高亮绑定同一信号编码的己方反卫星拦截塔连线 */
         @Override
         public void drawSelect() {
             super.drawSelect();
-            Drawf.dashCircle(x, y, DETECT_RANGE_TILES * 8f, PING_COLOR);
+            boolean degraded = jammedBlind || effectiveRangeTiles < DETECT_RANGE_TILES - 0.5f;
+            Color ringCol = jammedBlind ? SignalJammer.JAM_COLOR : (degraded ? mindustry.graphics.Pal.accent : PING_COLOR);
+            float r = jammedBlind ? 20f : effectiveRangeTiles * 8f;
+            Drawf.dashCircle(x, y, r, ringCol);
+            if ((Vars.player == null || Vars.player.team() == team)
+                    && selectedSignal != null && !selectedSignal.isEmpty()) {
+                for (Building b : Groups.build) {
+                    if (b instanceof silicon.world.blocks.defense.AsatInterceptor.AsatInterceptorBuild ab
+                            && ab.team == team && selectedSignal.equals(ab.selectedSignal)) {
+                        Drawf.dashLine(ringCol, x, y, ab.x, ab.y);
+                        Drawf.select(ab.x, ab.y, ab.block.size * 4f + 2f, ringCol);
+                    }
+                }
+            }
             Draw.reset();
+        }
+
+        /** 悬停信息面板：同队显示绑定信号编码、已定位数量、上报开关与受干扰状态 */
+        @Override
+        public void display(Table table) {
+            super.display(table);
+            if (Vars.player != null && Vars.player.team() != team) return;
+            table.row();
+            table.label(() -> {
+                String sig = selectedSignal == null || selectedSignal.isEmpty()
+                        ? Core.bundle.get("block.silicon-signal-bind.nobind")
+                        : selectedSignal;
+                String base = Core.bundle.format("block.silicon-satellite-locator.hover",
+                        sig, detected.size,
+                        Core.bundle.get(reporting
+                                ? "block.silicon-satellite-locator.on"
+                                : "block.silicon-satellite-locator.off"));
+                if (jammedBlind) {
+                    return base + " · [#ff5a4a]" + Core.bundle.get("block.silicon-satellite-locator.jammed") + "[]";
+                }
+                if (effectiveRangeTiles < DETECT_RANGE_TILES - 0.5f) {
+                    return base + " · [#ffb35c]" + Core.bundle.format(
+                            "block.silicon-satellite-locator.degraded", (int) effectiveRangeTiles) + "[]";
+                }
+                return base;
+            }).color(Color.lightGray).pad(2f);
         }
 
         @Override
@@ -235,10 +300,12 @@ public class SatelliteLocator extends Block {
                                         ? Core.bundle.get("block.silicon-signal-bind.nobind")
                                         : selectedSignal))
                         .color(Color.lightGray).pad(3f).row();
-                t.button(Core.bundle.get(reporting
-                                ? "block.silicon-satellite-locator.report.off"
-                                : "block.silicon-satellite-locator.report.on"),
-                        mindustry.ui.Styles.defaultt, () -> configure(!reporting)).size(220f, 40f).pad(4f).row();
+                arc.scene.ui.TextButton reportBtn = t.button("",
+                        mindustry.ui.Styles.defaultt, () -> configure(!reporting)).size(220f, 40f).pad(4f).get();
+                reportBtn.update(() -> reportBtn.setText(Core.bundle.get(reporting
+                        ? "block.silicon-satellite-locator.report.off"
+                        : "block.silicon-satellite-locator.report.on")));
+                t.row();
                 // 信号绑定：发布到该编码，只有绑定同一编码的拦截塔能读到
                 SignalBindUI.build(t, team, () -> selectedSignal, code -> {
                     selectedSignal = code;
@@ -250,16 +317,16 @@ public class SatelliteLocator extends Block {
         @Override
         public void draw() {
             super.draw();
-            if (!hasPower() || !reporting) return;
+            if (!enabled || !hasPower() || !reporting || jammedBlind) return;
             float prevZ = Draw.z();
             Draw.z(Layer.block + 1f);
 
-            // 发现新目标时的扫描脉冲：从方块扩散到**探测半径**后淡出
-            // （脉冲范围 = 实际探测范围，玩家据此判断这座定位器管多大一片）。
+            // 发现新目标时的扫描脉冲：从方块扩散到**实际探测半径**后淡出
+            // （脉冲范围 = 受干扰降级后的实际探测范围，玩家据此判断这座定位器当前管多大一片）。
             float el = Time.time - pingAt;
             if (el >= 0f && el < pingTicks) {
                 float f = el / pingTicks;               // 0 → 1
-                float pingR = DETECT_RANGE_TILES * 8f;
+                float pingR = effectiveRangeTiles * 8f;
                 Draw.color(PING_COLOR, 0.85f * (1f - f));
                 Lines.stroke(2.4f * (1f - f));
                 Lines.circle(x, y, f * pingR);

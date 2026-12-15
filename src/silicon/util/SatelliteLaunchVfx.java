@@ -758,20 +758,100 @@ public final class SatelliteLaunchVfx {
         Draw.reset();
     }
 
+    /**
+     * 定时发射前 5 秒井口暖红预热与泄压蒸汽特效（progress ∈ [0, 1]，0=T-5s，1=T-0s）。
+     */
+    public static void drawSiloPreheat(float x, float y, float progress) {
+        if (progress <= 0.001f) return;
+        float p = Mathf.clamp(progress);
+        float prevZ = Draw.z();
+        Draw.z(Layer.blockOver + 0.5f);
+        float pulse = 0.65f + 0.35f * Mathf.absin(Time.time, Mathf.lerp(12f, 4f, p), 1f);
+        Draw.blend(Blending.additive);
+        TMP.set(COL_ION_GOLD).lerp(COL_ION, p * 0.65f);
+        Draw.color(TMP, (0.25f + 0.45f * p) * pulse);
+        Lines.stroke(0.8f + 0.9f * p);
+        Lines.circle(x, y, 5.4f + 1.2f * p);
+        Draw.color(COL_PLUME_DEEP, (0.20f + 0.35f * p) * pulse);
+        Fill.circle(x, y, 2.2f + 1.4f * p);
+        Draw.blend(Blending.normal);
+
+        // 四向导流槽微弱泄压蒸汽
+        for (int d = 0; d < 4; d++) {
+            float ang = d * 90f;
+            float phase = (Time.time * 0.025f + d * 0.25f) % 1f;
+            float dist = 6.2f + phase * (5f + 4f * p);
+            float vx = x + Angles.trnsx(ang, dist);
+            float vy = y + Angles.trnsy(ang, dist) + phase * 3.5f;
+            float a = (phase < 0.25f ? phase / 0.25f : 1f - (phase - 0.25f) / 0.75f) * (0.22f + 0.20f * p);
+            Draw.color(COL_CRYO_MIST, a);
+            Fill.circle(vx, vy, 1.1f + phase * 2.0f);
+        }
+        Drawf.light(x, y, 24f + 18f * p, TMP, 0.35f + 0.30f * p);
+        Lines.stroke(1f);
+        Draw.reset();
+        Draw.z(prevZ);
+    }
+
+    /** 高价值卫星（MEO / GEO / LOIC）被动 ECM 电子诱饵爆闪特效 */
+    public static final mindustry.entities.Effect ecmBurstEffect = new mindustry.entities.Effect(42f, 160f, e -> {
+        float fin = e.fin();
+        float fout = e.fout();
+        Draw.z(Layer.flyingUnit + 6f);
+        Draw.blend(Blending.additive);
+        Draw.color(Color.white, 0.90f * fout * fout);
+        Fill.circle(e.x, e.y, 4f + fin * 14f);
+        Draw.color(COL_GEO, 0.85f * fout);
+        Lines.stroke(0.8f + 2.4f * fout);
+        Lines.circle(e.x, e.y, 6f + Interp.pow3Out.apply(fin) * 54f);
+        Draw.color(COL_CYAN_HOT, 0.70f * fout);
+        Lines.stroke(0.6f + 1.4f * fout);
+        Lines.circle(e.x, e.y, 10f + Interp.pow2Out.apply(fin) * 76f);
+        // 8 枚放射状诱饵箔条光点
+        for (int i = 0; i < 8; i++) {
+            float ang = i * 45f + 18f * fin;
+            float dist = 8f + Interp.pow2Out.apply(fin) * 44f;
+            float dx = e.x + Angles.trnsx(ang, dist);
+            float dy = e.y + Angles.trnsy(ang, dist);
+            Draw.color(i % 2 == 0 ? Color.white : COL_GEO, 0.88f * fout);
+            Fill.circle(dx, dy, 1.2f + 1.4f * fout);
+        }
+        Draw.blend(Blending.normal);
+        Draw.reset();
+    });
+
+    /** 在客户端播放高价值卫星 ECM 诱饵爆闪特效与提示音 */
+    public static void triggerEcmFx(float x, float y) {
+        if (mindustry.Vars.headless) return;
+        ecmBurstEffect.at(x, y);
+        silicon.util.SiliconSounds.playOrFallback("ecm-decoy", mindustry.gen.Sounds.chargeLancer, x, y, 0.7f, 1.45f);
+    }
+
     // =========================================================================
     // 4) 卫星控制台实时屏幕雷达 & 发射上行脉冲叠加
     // =========================================================================
 
     /**
-     * 在卫星控制台方块贴图上方叠加实时微动画（不影响无供电时的静态像素美感）：
-     * - 屏幕中央实时旋转青色雷达扫描扇面与闪烁星标
-     * - 绑定中枢就绪时右下发射键泛起柔和金色呼吸光
-     * - 发射瞬间从顶部发射天线向外扩散青色轨道上行波纹
+     * 在卫星控制台方块贴图上方叠加实时微动画（兼容旧 7 参调用）。
      */
     public static void drawConsoleOverlay(float x, float y,
                                           boolean powered, boolean enabled,
                                           boolean boundReady, boolean boundProducing,
                                           float uplinkPulseTicks) {
+        drawConsoleOverlay(x, y, powered, enabled, boundReady, boundProducing, uplinkPulseTicks, false, false);
+    }
+
+    /**
+     * 在卫星控制台方块贴图上方叠加实时微动画（不影响无供电时的静态像素美感）：
+     * - 屏幕中央实时旋转青色雷达扫描扇面与闪烁星标
+     * - 绑定中枢就绪时右下发射键泛起柔和金色呼吸光；定时待发/最后 5 秒预热时切换琥珀/赤红脉冲
+     * - 发射瞬间从顶部发射天线向外扩散青色轨道上行波纹
+     */
+    public static void drawConsoleOverlay(float x, float y,
+                                          boolean powered, boolean enabled,
+                                          boolean boundReady, boolean boundProducing,
+                                          float uplinkPulseTicks,
+                                          boolean scheduled, boolean preheating) {
         float prevZ = Draw.z();
         // 屏幕中心与发射键中心（与 96×96 贴图像素严格对齐：1 tile = 8 world px = 32 sprite px → 1 sprite px = 0.25 world px）
         // 贴图中心 (48,48) → 世界 (x, y)；注意贴图 Y 向下、世界 Y 向上！
@@ -793,25 +873,31 @@ public final class SatelliteLaunchVfx {
             float sweepAng = -(Time.time * 2.1f) % 360f;
             float rx = scrX + Angles.trnsx(sweepAng, 3.3f);
             float ry = scrY + Angles.trnsy(sweepAng, 3.3f);
-            Draw.color(COL_CYAN, 0.52f);
+            Draw.color(scheduled ? (preheating ? COL_ION : COL_GEO) : COL_CYAN, 0.52f);
             Lines.stroke(0.65f);
             Lines.line(scrX, scrY, rx, ry);
             // 轻微扫描余晖线
             for (int k = 1; k <= 3; k++) {
                 float tailAng = sweepAng + k * 9f;
-                Draw.color(COL_CYAN, 0.28f - k * 0.07f);
+                Draw.color(scheduled ? (preheating ? COL_ION : COL_GEO) : COL_CYAN, 0.28f - k * 0.07f);
                 Lines.line(scrX, scrY, scrX + Angles.trnsx(tailAng, 3.1f), scrY + Angles.trnsy(tailAng, 3.1f));
             }
 
             // 2. 中心核心 & 顶部发射口呼吸微光
-            float pulse = Mathf.absin(Time.time, 16f, 1f);
-            Draw.color(COL_CYAN_HOT, 0.35f + 0.35f * pulse);
+            float pulse = Mathf.absin(Time.time, preheating ? 5f : 16f, 1f);
+            Draw.color(preheating ? COL_ION_GOLD : COL_CYAN_HOT, 0.35f + 0.35f * pulse);
             Fill.circle(scrX, scrY, 0.9f + 0.25f * pulse);
-            Draw.color(COL_CYAN, 0.32f + 0.30f * pulse);
+            Draw.color(scheduled ? (preheating ? COL_ION : COL_GEO) : COL_CYAN, 0.32f + 0.30f * pulse);
             Fill.rect(antX, antY, 2.8f, 0.9f);
 
-            // 3. 绑定发射中枢已就绪 / 生产中 → 发射键柔和状态光
-            if (boundReady) {
+            // 3. 绑定发射中枢已就绪 / 定时排程中 / 生产中 → 发射键状态光
+            if (scheduled) {
+                float sp = Mathf.absin(Time.time, preheating ? 4.5f : 10f, 1f);
+                Draw.color(preheating ? COL_ION : COL_GEO, 0.35f + 0.45f * sp);
+                Fill.rect(btnX, btnY, 5.4f, 2.2f);
+                Draw.color(preheating ? COL_ION : COL_GEO, 0.70f + 0.30f * sp);
+                Fill.circle(x - 0.1f, y - 6.1f, 0.75f);
+            } else if (boundReady) {
                 float rp = Mathf.absin(Time.time, 10f, 1f);
                 Draw.color(COL_GEO, 0.26f + 0.34f * rp);
                 Fill.rect(btnX, btnY, 5.4f, 2.2f);
@@ -825,7 +911,7 @@ public final class SatelliteLaunchVfx {
 
             Draw.blend(Blending.normal);
             // 温和的控制台屏幕环境照亮
-            Drawf.light(scrX, scrY, 22f, COL_CYAN, 0.38f);
+            Drawf.light(scrX, scrY, 22f, scheduled ? (preheating ? COL_ION : COL_GEO) : COL_CYAN, 0.38f);
         }
 
         // 4. 发射瞬间：顶部发射口向外辐射三道青色轨道指令上行波纹

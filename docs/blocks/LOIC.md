@@ -37,8 +37,8 @@
 | Ctrl 接管手操开火 | 玩家接管 LOIC 后由玩家光标控制落点、按住左键直接开火（`scaleLife = true`、`collides = false` 轨道天降，不受 `autoFire` 停火约束，仅受弹药约束） |
 | 「对星」开关的索敌 | **重写 `findTarget`**（而不是在 `super` 之后过滤）——后者只返回最近的一个目标，若最近的恰是卫星而开关关着，会连更远的建筑一起漏掉 |
 
-状态（弹药、开关与手动优先打击标定）运行期按 unitId 缓存在内存里，并在存档与网络广播前通过 `SatelliteManager.syncLoicIntoRecords()` 同步回名册：
-由 `SatelliteConsole` v5 存档块持久化（向下兼容 v3/v4；读档保留真实弹药、开关与未完成的手动标定，杜绝存读档刷满弹夹），并经 `sat-state` / `sat-loic-target` 广播到各客机保持 UI 一致。
+状态（弹药、开关、3 档打击教范与手动优先打击标定）运行期按 unitId 缓存在内存里，并在存档与网络广播前通过 `SatelliteManager.syncLoicIntoRecords()` 同步回名册：
+由 `SatelliteConsole` v6 存档块持久化（向下兼容 v3~v5；读档保留真实弹药、开关、教范与未完成的手动标定，杜绝存读档刷满弹夹），并经 `sat-state` / `sat-loic-target` / `sat-loic-prio` 广播到各客机保持 UI 一致。
 
 ## 3. 武器参数
 
@@ -76,17 +76,25 @@ UnitComp.canShoot()                      → !disarmed && !(type.canBoost && isF
 "施加状态效果"的方式给卫星停火**——两者都会让 `can=false`，表现为"弹药永不恢复、也不再开火"。
 要停火请用控制台的「自动」开关（它只影响 `LoicWeapon.shoot`，不碰引擎这一层）。
 
-## 4. 两个开关（在卫星控制台里）
+## 4. 开关、打击教范与电子战反制（Phase 2B）
 
-在轨列表的 LOIC 行会多出三样东西：**弹药**（`弹 3/5`）与两个 toggle——**自动**（自动发射）与**对星**
-（是否攻击低轨卫星）。
+在轨列表的 LOIC 行显示：**弹药**（`弹 3/5`）、**自动**与**对星**开关、**3 档打击教范**以及当前状态徽章（`应急维持` / `失联停火` / `ECM 冷却`）。
 
-| 开关 | 关闭后的行为 |
+| 开关 / 教范 | 行为 |
 |---|---|
 | 自动 | 无人接管时完全停火（弹药照常恢复）；玩家亲自 Ctrl 接管手操开火时不受此开关限制 |
 | 对星 | 自动索敌时把低轨卫星从候选集里排除——普通建筑照打 |
+| **常规（NORMAL）** | 默认优先最近敌方建筑与低轨敌星（受「对星」开关控制） |
+| **反防空（SEAD）** | 自动优先打击敌方反星/电战节点：**定位器（0）> 工作中干扰器（1）> 反卫星拦截塔（2）> 信号源（3）> 普通建筑（4）**；0 微操撕开敌方防空网 |
+| **优先反星（ANTI_SAT）** | 优先锁定射程内的敌方低轨卫星（LEO/SSO），无敌星时回退常规建筑打击 |
 
-此外，在轨管理页顶部还提供**全域一键火控栏**（全停火 / 全开火 / 全开对星 / 全关对星 / 清除全部标定），单机与多人（`sat-loic-all` / `sat-loic-clear`）均由主机权威同步。
+此外，在轨管理页顶部提供**全域一键火控栏**（全停火 / 全开火 / 全开对星 / 全关对星 / 清除全部标定 + 编队教范一键切换），单机与多人（`sat-loic-all` / `sat-loic-clear` / `sat-loic-prio`）均由主机权威同步。
+
+### 4.1 电子战反制与自保闭环
+
+1. **上行失联停火（遵守 18s 应急维持）**：若 LOIC 绑定编码的地面信号源全毁且超出 18 秒通信星应急维持期（`SignalChannel.hasUplink == false`），LOIC 立即**停火并暂停回弹**，直至重放同编码信号源或在控制台重绑至存活编码；斩首敌方信号源可瞬间沉默其轨道炮编队。
+2. **敌方地面干扰穹顶屏蔽**：若敌方地面坐标所在点对该 LOIC 信道的干扰强度 `jammerAt >= 22`（`LOIC_JAM_THRESHOLD`），该区域形成**干扰保护穹顶**——LOIC 的自动索敌、手动雷达标定与 Ctrl 手操瞄准均无法锁定穹顶内的地面建筑（但反制方法也清晰：用 **SEAD 教范**从穹顶边缘打掉外围或用窄带干扰器外的地面部队破盾）。
+3. **高价值星被动 ECM 电子诱饵**：LOIC 属于高价值资产，当敌方反卫星拦截塔对其锁定达 90% 且冷却就绪时，自动触发被动诱饵清空锁定并致盲所有锁定塔 **3.5 秒**（自身冷却 **45 秒**），提升单星过顶生存率。
 
 权威语义在**主机**：纯客机点击时通过 `sat-loic` 把**期望的新状态**发给主机，本地先乐观更新，
 再被 `sat-loic-result` 回执覆盖（因此两台客机同时操作时以主机为准）。服务端校验与 `sat-launch` 同级
@@ -143,8 +151,10 @@ LOIC 威胁地面  →  地面建定位器 + 拦截塔  →  拦截塔威胁卫�
 | `SatelliteUnits.ION_MAGAZINE` | 5（弹夹） |
 | `SatelliteUnits.ION_RECHARGE_TICKS` | 1800（= 30 秒 / 发） |
 | `SatelliteUnits.ION_RANGE_TILES` | 80（索敌射程，与反卫星拦截塔一致） |
+| `LoicWeapon.LOIC_JAM_THRESHOLD` | 22（敌方地面干扰穹顶屏蔽阈值） |
+| `LoicWeapon.PRIO_NORMAL / PRIO_SEAD / PRIO_ANTI_SAT` | 0 / 1 / 2（3 档打击教范） |
 | 机型 | `SatelliteUnits.ionLeo`（内容名 `silicon-satellite-loic`，LEO 专用） |
-| 状态类 | `silicon.util.LoicWeapon.State`（ammo / autoFire / attackSats / manualTargetX,Y / manualTargetUnitId） |
+| 状态类 | `silicon.util.LoicWeapon.State`（ammo / autoFire / attackSats / priority / uplinkLost / manualTargetX,Y / manualTargetUnitId） |
 
 ## 8. 验证手段
 

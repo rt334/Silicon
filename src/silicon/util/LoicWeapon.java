@@ -47,6 +47,29 @@ public class LoicWeapon extends Weapon {
     public static final int MANUAL_GROUND = 1;
     public static final int MANUAL_UNIT = 2;
 
+    // —— LOIC 目标优先教范（Phase 2B） ——
+    /** 常规：最近地面建筑或低轨敌星 */
+    public static final int PRIO_NORMAL = 0;
+    /** 反防空（SEAD）：优先打击定位器 > 干扰器 > 反卫星拦截塔 > 信号源 > 其它建筑 */
+    public static final int PRIO_SEAD = 1;
+    /** 反星优先：优先打击射程内敌方低轨卫星，无敌星再转打地面 */
+    public static final int PRIO_ANTI_SAT = 2;
+    public static final int PRIO_COUNT = 3;
+    /** 地面干扰穹顶反制阈值：目标点在 LOIC 信道受干扰强度 ≥ 22 时拒绝自动与手操对地开火（不影响反星） */
+    public static final float LOIC_JAM_THRESHOLD = 22f;
+
+    public static int clampPriority(int p) {
+        return Math.max(PRIO_NORMAL, Math.min(PRIO_ANTI_SAT, p));
+    }
+
+    public static String priorityShortKey(int p) {
+        switch (clampPriority(p)) {
+            case PRIO_SEAD: return "block.silicon-satellite-console.ui.loic.prio.sead";
+            case PRIO_ANTI_SAT: return "block.silicon-satellite-console.ui.loic.prio.antisat";
+            default: return "block.silicon-satellite-console.ui.loic.prio.normal";
+        }
+    }
+
     public LoicWeapon(String name) {
         super(name);
         // 构造期不再无条件写盘：mod 每次加载都会构造武器，无条件 diagLine 等于给每个玩家平白
@@ -62,6 +85,12 @@ public class LoicWeapon extends Weapon {
         public boolean autoFire = true;
         /** 是否攻击低轨卫星（关掉则只打地面建筑） */
         public boolean attackSats = true;
+        /** 目标优先教范（0=常规 / 1=反防空 SEAD / 2=反星优先） */
+        public int priority = PRIO_NORMAL;
+        /** 运行期状态：是否因上行链路中断而停火（不落存档） */
+        public boolean uplinkLost = false;
+        /** 运行期状态：当前目标区是否受地面强干扰穹顶屏蔽（不落存档） */
+        public boolean jammedBlocked = false;
         /** 手动优先打击地面坐标（世界像素；NaN 表示未标定地面目标） */
         public float manualTargetX = Float.NaN;
         public float manualTargetY = Float.NaN;
@@ -120,6 +149,7 @@ public class LoicWeapon extends Weapon {
                 s.ammo = r.loicAmmo;
                 s.autoFire = r.loicAutoFire;
                 s.attackSats = r.loicAttackSats;
+                s.priority = clampPriority(r.loicPriority);
                 if (r.loicManualMode == MANUAL_GROUND
                         && !Float.isNaN(r.loicManualX) && !Float.isNaN(r.loicManualY)) {
                     s.setManualGround(r.loicManualX, r.loicManualY);
@@ -219,13 +249,61 @@ public class LoicWeapon extends Weapon {
         return best;
     }
 
+    /** 检查该 LOIC 当前上行链路是否畅通（未绑定编码默认畅通；绑定编码则要求活源或 18s 通信星应急维持期） */
+    public static boolean hasLoicUplink(Unit unit) {
+        if (unit == null) return false;
+        SatelliteManager.SatelliteRecord rec = SatelliteManager.recordOf(unit.id);
+        if (rec == null || rec.code == null || rec.code.isEmpty()) return true;
+        return silicon.world.blocks.signal.SignalChannel.hasUplink(unit.team, rec.code);
+    }
+
+    /** 检查地面坐标 (tx, ty) 是否处于该 LOIC 对应信道的强干扰保护穹顶内（≥ LOIC_JAM_THRESHOLD） */
+    public static boolean isGroundJammedFor(SatelliteManager.SatelliteRecord rec, float tx, float ty) {
+        if (rec != null && rec.channel >= 1 && rec.channel <= silicon.world.blocks.signal.SignalJammer.CHANNEL_MAX) {
+            return silicon.world.blocks.signal.SignalChannel.jammerAt(rec.channel, tx, ty) >= LOIC_JAM_THRESHOLD;
+        }
+        float maxJam = 0f;
+        for (int ch = 1; ch <= silicon.world.blocks.signal.SignalJammer.CHANNEL_MAX; ch++) {
+            float j = silicon.world.blocks.signal.SignalChannel.jammerAt(ch, tx, ty);
+            if (j > maxJam) maxJam = j;
+        }
+        return maxJam >= LOIC_JAM_THRESHOLD;
+    }
+
+    /** SEAD 反防空优先等级（值越小优先级越高：定位器 0 > 干扰器 1 > 反星塔 2 > 信号源 3 > 其它 4） */
+    public static int seadBuildingRank(Building b) {
+        if (b instanceof silicon.world.blocks.signal.SatelliteLocator.SatelliteLocatorBuild lb && lb.reporting && lb.enabled) {
+            return 0;
+        }
+        if (b instanceof silicon.world.blocks.signal.SignalJammer.SignalJammerBuild jb && jb.jamming()) {
+            return 1;
+        }
+        if (b instanceof silicon.world.blocks.defense.AsatInterceptor.AsatInterceptorBuild) {
+            return 2;
+        }
+        if (b instanceof silicon.world.blocks.signal.SignalSource.SignalSourceBuild) {
+            return 3;
+        }
+        return 4;
+    }
+
     @Override
     public void update(Unit unit, WeaponMount mount) {
         State s = state(unit.id);
+        boolean uplinkOk = hasLoicUplink(unit);
+        s.uplinkLost = !uplinkOk;
+        if (!uplinkOk) {
+            // 失联停火：上行完全中断（含 18s 应急维持期结束）后停止索敌、开火并暂停回弹
+            mount.target = null;
+            mount.rotate = false;
+            mount.shoot = false;
+            super.update(unit, mount);
+            return;
+        }
+
         if (unit.isPlayer()) {
             // 玩家接管模式（原版单位控制体验）：彻底交出瞄准与开火扳机，清除旧 AI 锁定，
-            // 同步 unit.aimX/aimY/isShooting 到 mount（原版 DesktopInput / MobileInput / NetServer.clientSnapshot
-            // 均已写入 unit，这里再显式对齐一次以兼容所有客户端与测试路径）。
+            // 同步 unit.aimX/aimY/isShooting 到 mount
             mount.target = null;
             mount.aimX = unit.aimX();
             mount.aimY = unit.aimY();
@@ -260,7 +338,7 @@ public class LoicWeapon extends Weapon {
         }
 
         super.update(unit, mount);
-        // 弹药恢复：连续累积，30 秒恰好回满 1 发（Time.delta 的单位是 tick）
+        // 弹药恢复：连续累积，30 秒恰好回满 1 发（上行失联时已在上方提前返回暂停回弹）
         if (s.ammo < maxAmmo) {
             s.ammo = Math.min(maxAmmo, s.ammo + Time.delta * unit.reloadMultiplier / rechargeTicks);
         }
@@ -268,6 +346,7 @@ public class LoicWeapon extends Weapon {
         if (debug && debugDue(unit.id)) {
             dbg(unit.id, "update", "player=" + unit.isPlayer()
                     + " ammo=" + f2(s.ammo) + " auto=" + s.autoFire + " sats=" + s.attackSats
+                    + " prio=" + s.priority + " jammed=" + s.jammedBlocked
                     + " manualMode=" + s.manualMode()
                     + " canShoot=" + unit.canShoot() + " mountTarget=" + desc(mount.target)
                     + " reload=" + f2(mount.reload) + " mountShoot=" + mount.shoot
@@ -294,9 +373,11 @@ public class LoicWeapon extends Weapon {
     @Override
     protected Teamc findTarget(Unit unit, float x, float y, float range, boolean air, boolean ground) {
         State s = state(unit.id);
+        s.jammedBlocked = false;
+        SatelliteManager.SatelliteRecord rec = SatelliteManager.recordOf(unit.id);
         float limit = range + Math.abs(shootY);
 
-        // —— 手动点名模式 1：指定敌方低轨卫星 ——
+        // —— 手动点名模式 1：指定敌方低轨卫星（不受地面干扰穹顶影响） ——
         if (s.hasManualUnit()) {
             Unit tu = Groups.unit.getByID(s.manualTargetUnitId);
             boolean validManualSat = tu != null && tu.isValid() && tu != unit
@@ -309,12 +390,11 @@ public class LoicWeapon extends Weapon {
                 if (s.attackSats && tu.checkTarget(air, ground) && tu.within(x, y, limit + tu.hitSize() / 2f)) {
                     return tu;
                 }
-                // 目标尚在射程外或对星暂关：保留弹药待机，不乱打其它目标
                 return null;
             }
         }
 
-        // —— 手动点名模式 2：指定地面优先打击区（14 格半径） ——
+        // —— 手动点名模式 2：指定地面优先打击区（14 格半径，受干扰穹顶屏蔽的建筑不可被锁定） ——
         if (s.hasManualGround()) {
             float tx = s.manualTargetX;
             float ty = s.manualTargetY;
@@ -329,6 +409,10 @@ public class LoicWeapon extends Weapon {
                     if (distToMark > MANUAL_ZONE_RADIUS + b.hitSize() / 2f) continue;
                     anyInZone = true;
                     if (!b.within(x, y, limit + b.hitSize() / 2f)) continue;
+                    if (isGroundJammedFor(rec, b.x, b.y)) {
+                        s.jammedBlocked = true;
+                        continue;
+                    }
                     if (distToMark < bestToMark) {
                         bestToMark = distToMark;
                         bestInZone = b;
@@ -339,54 +423,85 @@ public class LoicWeapon extends Weapon {
                 return bestInZone;
             }
             if (!anyInZone && Mathf.dst(x, y, tx, ty) <= limit) {
-                // 卫星已覆盖标定区且区域内已无敌方建筑：自动结单并恢复自由索敌
                 s.clearManualTarget();
                 silicon.world.blocks.satellite.SatelliteConsole.broadcastLoicTarget(unit.team, unit.id, s);
             } else {
-                // 尚未飞抵标定区（或标定区内仍有建筑但恰在射程外）：保持停火留弹
                 return null;
             }
         }
 
         boolean sats = s.attackSats;
-        float bestDst = Float.MAX_VALUE;
-        Teamc best = null;
+        int prio = clampPriority(s.priority);
 
-        // 地面建筑：**永远只打敌方**。
-        // 这里刻意不使用沙盒放宽（selfOk）——放宽的本意是"沙盒里没有第二个队，允许打己方卫星以便自测"，
-        // 但它一旦作用到建筑分支，就会让 LOIC 去轰炸自己的基地（实测到的"乱开火"）。
-        // 卫星分支保留放宽，因为靶标卫星可以直接刷成敌方队伍，建筑不需要这种便利。
+        // 先搜低轨敌星（用于 PRIO_ANTI_SAT 优先，或 NORMAL/SEAD 候选比较）
+        Unit bestSat = null;
+        float bestSatDst = Float.MAX_VALUE;
+        if (sats) {
+            for (Unit u : Groups.unit) {
+                if (u == unit || u.team == Team.derelict) continue;
+                if (!isLowOrbitSatellite(u) || !u.checkTarget(air, ground)) continue;
+                if (u.team == unit.team && !isSandboxTarget(u)) continue;
+                float d = Mathf.dst(x, y, u.x, u.y);
+                if (d > limit || d >= bestSatDst) continue;
+                bestSatDst = d;
+                bestSat = u;
+            }
+        }
+        if (prio == PRIO_ANTI_SAT && bestSat != null) {
+            return bestSat;
+        }
+
+        // 地面建筑：跳过处于强干扰保护穹顶（≥ 22）下的敌方建筑；按教范择优
+        Building bestGround = null;
+        float bestGroundDst = Float.MAX_VALUE;
+        int bestGroundRank = Integer.MAX_VALUE;
         if (ground) {
             for (Building b : Groups.build) {
                 if (b.team == Team.derelict || b.team == unit.team) continue;
                 if (!unit.type.targetUnderBlocks && b.block.underBullets) continue;
                 float d = Mathf.dst(x, y, b.x, b.y);
-                if (d > limit || d >= bestDst) continue;
-                bestDst = d;
-                best = b;
+                if (d > limit) continue;
+                if (isGroundJammedFor(rec, b.x, b.y)) {
+                    s.jammedBlocked = true;
+                    continue;
+                }
+                if (prio == PRIO_SEAD) {
+                    int rank = seadBuildingRank(b);
+                    if (rank < bestGroundRank || (rank == bestGroundRank && d < bestGroundDst)) {
+                        bestGroundRank = rank;
+                        bestGroundDst = d;
+                        bestGround = b;
+                    }
+                } else {
+                    if (d < bestGroundDst) {
+                        bestGroundDst = d;
+                        bestGround = b;
+                    }
+                }
             }
         }
 
-        // 单位：只有低轨卫星可能入选（且"对星"开关必须打开），也永远只打敌方。
-        // 沙盒自测可以把靶标卫星刷成敌方队伍，不需要允许同队 LOIC 互相锁定。
-        if (sats) {
-            for (Unit u : Groups.unit) {
-                if (u == unit || u.team == Team.derelict) continue;
-                if (!isLowOrbitSatellite(u) || !u.checkTarget(air, ground)) continue;
-                // 沙盒唯一例外：允许 LOIC 攻击己方靶标卫星；己方 LOIC/普通卫星仍排除。
-                if (u.team == unit.team && !isSandboxTarget(u)) continue;
-                float d = Mathf.dst(x, y, u.x, u.y);
-                if (d > limit || d >= bestDst) continue;
-                bestDst = d;
-                best = u;
+        Teamc best;
+        if (prio == PRIO_SEAD) {
+            if (bestGround != null && bestGroundRank < 4) {
+                best = bestGround;
+            } else if (bestSat != null && (bestGround == null || bestSatDst < bestGroundDst)) {
+                best = bestSat;
+            } else {
+                best = bestGround != null ? bestGround : bestSat;
+            }
+        } else {
+            if (bestGround != null && bestSat != null) {
+                best = bestSatDst < bestGroundDst ? bestSat : bestGround;
+            } else {
+                best = bestGround != null ? bestGround : bestSat;
             }
         }
-        // 诊断：索敌结果（target=null 说明候选集为空，需要看上面两个分支各自的过滤原因）
+
         if (debug) {
             int buildings = 0, satellites = 0;
             for (Building b : Groups.build) {
-                if (b.team == Team.derelict) continue;
-                if (b.team == unit.team) continue;
+                if (b.team == Team.derelict || b.team == unit.team) continue;
                 if (Mathf.dst(x, y, b.x, b.y) <= limit) buildings++;
             }
             for (Unit u : Groups.unit) {
@@ -396,11 +511,9 @@ public class LoicWeapon extends Weapon {
             boolean had = best != null;
             debugHadTarget.put(unit.id, had);
             dbg(unit.id, "findTarget", "picked=" + desc(best)
+                    + " prio=" + prio + " jammed=" + s.jammedBlocked
                     + " limit=" + f2(limit) + " range=" + f2(range)
-                    + " air=" + air + " ground=" + ground
-                    + " collidesAir=" + bullet.collidesAir + " collidesGround=" + bullet.collidesGround
-                    + " inRangeBuildings=" + buildings + " inRangeSats=" + satellites
-                    + " siblingsBuild=" + Groups.build.size() + " siblingsUnit=" + Groups.unit.size());
+                    + " inRangeBuildings=" + buildings + " inRangeSats=" + satellites);
         }
         return best;
     }
@@ -451,9 +564,13 @@ public class LoicWeapon extends Weapon {
 
         if (target instanceof Building b) {
             if (!b.isValid() || b.team == Team.derelict) return true;
-            // 与 findTarget 对称：建筑永远只打敌方（不使用沙盒放宽，见那里的说明）
+            // 与 findTarget 对称：建筑永远只打敌方（不使用沙盒放宽）
             if (b.team == unit.team) return true;
             if (!unit.type.targetUnderBlocks && b.block.underBullets) return true;
+            if (isGroundJammedFor(SatelliteManager.recordOf(unit.id), b.x, b.y)) {
+                s.jammedBlocked = true;
+                return true;
+            }
             return !b.within(x, y, limit + b.hitSize() / 2f);
         }
         if (target instanceof Unit u) {
@@ -491,30 +608,42 @@ public class LoicWeapon extends Weapon {
     @Override
     protected void shoot(Unit unit, WeaponMount mount, float shootX, float shootY, float rotation) {
         State s = state(unit.id);
+        if (!hasLoicUplink(unit)) {
+            s.uplinkLost = true;
+            return;
+        }
         boolean manualPlayer = unit.isPlayer();
         boolean blocked = (!manualPlayer && !s.autoFire) || s.ammo < 1f;
-        // 诊断：进入 shoot 说明前面的门都过了；若这里被阻止，就是弹药/开关的问题
         dbg(unit.id, "shoot", "entered player=" + manualPlayer
                 + " pos=(" + f0(shootX) + "," + f0(shootY) + ") aim=(" + f0(mount.aimX) + "," + f0(mount.aimY) + ")"
                 + " rot=" + f0(rotation)
                 + " ammo=" + f2(s.ammo) + " auto=" + s.autoFire
                 + " blocked=" + blocked + " target=" + desc(mount.target));
         if (blocked) return;
-        s.ammo -= 1f;
 
-        // 定制 LOIC 离子束发射音效（对地与对星共用；缺失时回退原版 shootForeshadow）
-        SiliconSounds.playOrFallback("loic-beam", mindustry.gen.Sounds.shootForeshadow,
-                shootX, shootY, Mathf.random(0.95f, 1.05f), 0.9f);
-
-        // 卫星继承 targetable=false/hittable=false，普通子弹会穿透它；
-        // 对低轨卫星目标走 scripted 伤害，和 ASAT 拦截塔使用同一条可靠路径。
-        // 玩家接管手操时，若准星正好指在射程内的敌方低轨卫星上，也自动触发对星轨道离子束。
+        // 先判定目标是否为低轨卫星（反星打击不受地面干扰穹顶阻断）
         Unit target = null;
         if (manualPlayer) {
             target = findAimedSatellite(unit, shootX, shootY, mount.aimX, mount.aimY, bullet.range + Math.abs(shootY));
         } else if (mount.target instanceof Unit u && isLowOrbitSatellite(u)) {
             target = u;
         }
+        // 对地开火前检查地面强干扰保护穹顶（被干扰区拒止，不扣弹药、不开火）
+        if (target == null) {
+            SatelliteManager.SatelliteRecord rec = SatelliteManager.recordOf(unit.id);
+            float checkX = mount.target instanceof Building b ? b.x : mount.aimX;
+            float checkY = mount.target instanceof Building b ? b.y : mount.aimY;
+            if (isGroundJammedFor(rec, checkX, checkY)) {
+                s.jammedBlocked = true;
+                return;
+            }
+        }
+        s.ammo -= 1f;
+
+        // 定制 LOIC 离子束发射音效（对地与对星共用；缺失时回退原版 shootForeshadow）
+        SiliconSounds.playOrFallback("loic-beam", mindustry.gen.Sounds.shootForeshadow,
+                shootX, shootY, Mathf.random(0.95f, 1.05f), 0.9f);
+
         if (target != null) {
             float hitX = target.x, hitY = target.y;
             float beamRot = Angles.angle(shootX, shootY, hitX, hitY);
@@ -525,8 +654,6 @@ public class LoicWeapon extends Weapon {
             Fx.shockwave.at(hitX, hitY);
             if (!SatelliteManager.isAuthority()) return;
             float beforeHealth = target.health;
-            // 直接写入 HealthComp 的公开血量字段，绕过 hittable/targetable 相关路径，
-            // 确保靶标卫星确实掉血；普通 Unit.damage() 在该类隔离实体上表现不稳定。
             target.health -= bullet.damage;
             target.hitTime = 1f;
             if (debug) {

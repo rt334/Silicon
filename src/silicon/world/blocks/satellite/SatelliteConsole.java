@@ -1,6 +1,9 @@
 package silicon.world.blocks.satellite;
 
 import arc.Core;
+import arc.graphics.Color;
+import arc.graphics.g2d.Draw;
+import arc.math.Mathf;
 import arc.scene.ui.layout.Table;
 import arc.struct.Seq;
 import arc.util.Time;
@@ -10,9 +13,13 @@ import mindustry.Vars;
 import mindustry.gen.Building;
 import mindustry.gen.Call;
 import mindustry.gen.Groups;
+import mindustry.graphics.Drawf;
 import mindustry.world.Block;
+import mindustry.world.meta.Stat;
+import mindustry.world.meta.StatCat;
 import silicon.content.SatelliteUnits;
 import silicon.ui.SatelliteConsoleDialog;
+import silicon.ui.SatelliteUiTheme;
 import silicon.util.LoicWeapon;
 import silicon.util.SatelliteLaunchVfx;
 import silicon.util.SatelliteManager;
@@ -39,6 +46,30 @@ public class SatelliteConsole extends Block {
     public static final int[] ORBIT_FUEL = {1000, 2500, 5000, 8000};
     /** 最大轨道需求（中枢储油上限按此设计） */
     public static final int ORBIT_MAX_FUEL = 8000;
+
+    // —— 发射时机模式（Phase 2A） ——
+    /** 立即发射 */
+    public static final int TIMING_IMMEDIATE = 0;
+    /** 延时倒计时发射（T-N 秒后点火） */
+    public static final int TIMING_DELAY = 1;
+    /** 准点抵顶（TOT：指定 N 秒后精确过顶目标点，自动反推点火倒计时） */
+    public static final int TIMING_TOT = 2;
+    /** 定时/TOT 设定下限与上限（秒） */
+    public static final float MIN_DELAY_SEC = 5f;
+    public static final float MAX_DELAY_SEC = 600f;
+    /** 定时发射前井口预热窗口（tick；5 秒） */
+    public static final float PREHEAT_TICKS = 5f * 60f;
+    /** 定时排程期间断电容忍上限（tick；3 秒，超时自动中止排程） */
+    public static final float SCHEDULE_POWER_GRACE_TICKS = 3f * 60f;
+
+    // —— 排程同步中止原因码（sat-schedule-sync） ——
+    public static final int ABORT_NONE = 0;
+    public static final int ABORT_MANUAL = 1;
+    public static final int ABORT_DISABLED = 2;
+    public static final int ABORT_POWER = 3;
+    public static final int ABORT_SIGNAL_LOST = 4;
+    public static final int ABORT_LAUNCH_FAIL = 5;
+    public static final int ABORT_FIRED = 6;
 
     /**
      * 单台控制台在存档里代存的名册条数上限（写侧截断、读侧解析后丢弃超限项）。
@@ -120,6 +151,50 @@ public class SatelliteConsole extends Block {
         }
     }
 
+    /** 客机收到主机下发的定时排程同步包时更新对应控制台的排程状态并给出中止提示 */
+    public static void applyScheduleSync(String payload) {
+        if (payload == null || Vars.world == null) return;
+        try {
+            String[] p = payload.split("\\|", -1);
+            if (p.length < 12) return;
+            String[] xy = p[0].split(",");
+            if (xy.length != 2) return;
+            mindustry.world.Tile tile = Vars.world.tile(
+                    Integer.parseInt(xy[0].trim()), Integer.parseInt(xy[1].trim()));
+            if (tile == null || !(tile.build instanceof SatelliteConsoleBuild cb)) return;
+            if (Vars.player != null && cb.team != Vars.player.team()) return;
+            cb.scheduleActive = Integer.parseInt(p[1].trim()) != 0;
+            cb.scheduleRemainingTicks = Math.max(0f, Float.parseFloat(p[2].trim()));
+            cb.scheduleLeadSec = Math.max(0f, Float.parseFloat(p[3].trim()));
+            cb.scheduleOrbit = Mathf.clamp(Integer.parseInt(p[4].trim()), ORBIT_LEO, ORBIT_SSO);
+            cb.planHasTarget = Integer.parseInt(p[5].trim()) != 0;
+            cb.planTargetX = Float.parseFloat(p[6].trim());
+            cb.planTargetY = Float.parseFloat(p[7].trim());
+            cb.planCorridor = SatelliteManager.clampCorridor(Integer.parseInt(p[8].trim()));
+            cb.planTimingMode = Mathf.clamp(Integer.parseInt(p[9].trim()), TIMING_IMMEDIATE, TIMING_TOT);
+            cb.planDelaySec = Mathf.clamp(Float.parseFloat(p[10].trim()), MIN_DELAY_SEC, MAX_DELAY_SEC);
+            int abortCode = Integer.parseInt(p[11].trim());
+            showAbortToastIfLocal(cb.team, abortCode);
+        } catch (NumberFormatException ignored) {
+        }
+    }
+
+    /** 本地同队玩家弹窗提示排程中止原因 */
+    public static void showAbortToastIfLocal(mindustry.game.Team team, int abortCode) {
+        if (Vars.headless || Vars.ui == null || abortCode == ABORT_NONE || abortCode == ABORT_FIRED) return;
+        if (Vars.player != null && Vars.player.team() != team) return;
+        String key;
+        switch (abortCode) {
+            case ABORT_MANUAL: key = "block.silicon-satellite-console.schedule.abort.manual"; break;
+            case ABORT_DISABLED: key = "block.silicon-satellite-console.schedule.abort.disabled"; break;
+            case ABORT_POWER: key = "block.silicon-satellite-console.schedule.abort.power"; break;
+            case ABORT_SIGNAL_LOST: key = "block.silicon-satellite-console.schedule.abort.signal"; break;
+            case ABORT_LAUNCH_FAIL: key = "block.silicon-satellite-console.schedule.abort.launchfail"; break;
+            default: return;
+        }
+        Vars.ui.showInfoToast(Core.bundle.get(key), 3f);
+    }
+
     /** 耗电（/秒，Mindustry 按 /60 tick 计）：100 电力/秒 */
     public static final float POWER_CONSUMPTION = 100f / 60f;
 
@@ -158,6 +233,18 @@ public class SatelliteConsole extends Block {
                 b.selectedOrbit = Math.max(ORBIT_LEO, Math.min(ORBIT_SSO, v == null ? ORBIT_LEO : v)));
     }
 
+    /** 图鉴自定义条目：各轨道所需发射燃油与配对规则 */
+    public static final Stat statOrbitFuel = new Stat("silicon-orbit-fuel", StatCat.function);
+    public static final Stat statPairing = new Stat("silicon-console-pairing", StatCat.function);
+
+    @Override
+    public void setStats() {
+        super.setStats();
+        stats.add(statOrbitFuel, Core.bundle.format("stat.silicon-orbit-fuel.value",
+                ORBIT_FUEL[ORBIT_LEO], ORBIT_FUEL[ORBIT_MEO], ORBIT_FUEL[ORBIT_GEO], ORBIT_FUEL[ORBIT_SSO]));
+        stats.add(statPairing, Core.bundle.get("stat.silicon-console-pairing.value"));
+    }
+
     @Override
     public void placeEnded(mindustry.world.Tile tile, mindustry.gen.Unit builder, int rotation, Object config) {
         super.placeEnded(tile, builder, rotation, config);
@@ -182,10 +269,149 @@ public class SatelliteConsole extends Block {
         public float lastRetireRequest = Float.NEGATIVE_INFINITY;
         /** 发射瞬间控制台顶部天线发出的轨道上行脉冲计时（纯视觉，不落存档） */
         public float uplinkPulse = -1f;
+        /** 悬停/选中时节流刷新绑定中枢的时间戳（tick） */
+        private float lastSelectRefresh = Float.NEGATIVE_INFINITY;
+
+        // —— 自定义目标点、4 走廊与定时/TOT 发射排程（Phase 2A，随 v6 存档持久化） ——
+        /** 是否已指定目标点/定点悬停坐标 */
+        public boolean planHasTarget = false;
+        /** 目标点世界坐标（px） */
+        public float planTargetX = 0f, planTargetY = 0f;
+        /** 过顶走廊（0=NE / 1=SE / 2=NW / 3=SW） */
+        public int planCorridor = SatelliteManager.CORRIDOR_NE;
+        /** 发射时机模式（0=立即 / 1=延时倒计时 / 2=准点抵顶 TOT） */
+        public int planTimingMode = TIMING_IMMEDIATE;
+        /** 延时或 TOT 设定秒数（5..600） */
+        public float planDelaySec = 30f;
+        /** 定时发射排程是否处于武装倒计时状态 */
+        public boolean scheduleActive = false;
+        /** 距离实际点火发射剩余 tick */
+        public float scheduleRemainingTicks = 0f;
+        /** 点火后预计经过多少秒首次过顶目标点（用于 UI 显示 ETA 与同步齐射） */
+        public float scheduleLeadSec = 0f;
+        /** 排程锁定的发射轨道 */
+        public int scheduleOrbit = ORBIT_LEO;
+        /** 排程期间连续断电计时（不落存档，超时 3s 自动中止） */
+        private float schedulePowerLostTicks = 0f;
 
         /** 触发控制台发射上行指令脉冲动画 */
         public void triggerUplinkPulse() {
             this.uplinkPulse = 0f;
+        }
+
+        /** 距离点火剩余秒数（未排程为 0） */
+        public float scheduleRemainingSec() {
+            return scheduleActive ? Math.max(0f, scheduleRemainingTicks / 60f) : 0f;
+        }
+
+        /** 距离首次过顶目标点的剩余秒数（用于多台控制台 TOT 同步齐射与 UI 展示） */
+        public float scheduleArrivalRemainingSec() {
+            return scheduleActive ? Math.max(0f, scheduleRemainingTicks / 60f + scheduleLeadSec) : 0f;
+        }
+
+        /** 是否处于最后 5 秒井口预热窗口 */
+        public boolean isPreheating() {
+            return scheduleActive && scheduleRemainingTicks > 0f && scheduleRemainingTicks <= PREHEAT_TICKS;
+        }
+
+        /** 设定发射目标点（自动夹取到当前地图边界） */
+        public void setTargetPoint(float wx, float wy) {
+            if (Float.isNaN(wx) || Float.isNaN(wy) || Float.isInfinite(wx) || Float.isInfinite(wy)) return;
+            float w = Vars.world == null ? Math.max(8f, wx) : Math.max(8f, Vars.world.unitWidth());
+            float h = Vars.world == null ? Math.max(8f, wy) : Math.max(8f, Vars.world.unitHeight());
+            planHasTarget = true;
+            planTargetX = Mathf.clamp(wx, 0f, w);
+            planTargetY = Mathf.clamp(wy, 0f, h);
+        }
+
+        /** 清除自定义目标点（恢复标准默认轨） */
+        public void clearTargetPoint() {
+            planHasTarget = false;
+        }
+
+        /** 批量更新控制台发射规划参数 */
+        public void setLaunchPlan(boolean hasTarget, float tx, float ty, int corridor, int timingMode, float delaySec) {
+            if (hasTarget) {
+                setTargetPoint(tx, ty);
+            } else {
+                planHasTarget = false;
+            }
+            planCorridor = SatelliteManager.clampCorridor(corridor);
+            planTimingMode = Mathf.clamp(timingMode, TIMING_IMMEDIATE, TIMING_TOT);
+            planDelaySec = Mathf.clamp(Float.isNaN(delaySec) ? 30f : delaySec, MIN_DELAY_SEC, MAX_DELAY_SEC);
+        }
+
+        /** 查找本队另一台已武装且带目标点的定时排程控制台（用于「对齐齐射」） */
+        public SatelliteConsoleBuild findActiveSalvoPartner() {
+            if (Groups.build == null) return null;
+            SatelliteConsoleBuild best = null;
+            float bestEta = Float.NEGATIVE_INFINITY;
+            for (Building b : Groups.build) {
+                if (!(b instanceof SatelliteConsoleBuild other) || other == this || other.team != team) continue;
+                if (!other.scheduleActive || !other.planHasTarget) continue;
+                float eta = other.scheduleArrivalRemainingSec();
+                if (eta > 1f && eta > bestEta) {
+                    bestEta = eta;
+                    best = other;
+                }
+            }
+            return best;
+        }
+
+        /**
+         * 一键对齐本队另一台正在倒计时的 TOT 控制台：
+         * 复制目标点、自动挑选尚未被同目标排程占用的走廊、将 TOT 秒数对齐到同一过顶时刻。
+         */
+        public boolean syncToSalvo(SatelliteConsoleBuild partner) {
+            if (partner == null || !partner.scheduleActive || !partner.planHasTarget) return false;
+            boolean[] used = new boolean[SatelliteManager.CORRIDOR_COUNT];
+            if (Groups.build != null) {
+                for (Building b : Groups.build) {
+                    if (!(b instanceof SatelliteConsoleBuild other) || other == this || other.team != team) continue;
+                    if (!other.scheduleActive || !other.planHasTarget) continue;
+                    if (Mathf.dst2(other.planTargetX, other.planTargetY, partner.planTargetX, partner.planTargetY) <= 64f * 64f) {
+                        used[SatelliteManager.clampCorridor(other.planCorridor)] = true;
+                    }
+                }
+            }
+            int chosenCorridor = (SatelliteManager.clampCorridor(partner.planCorridor) + 1) % SatelliteManager.CORRIDOR_COUNT;
+            for (int c = 0; c < SatelliteManager.CORRIDOR_COUNT; c++) {
+                if (!used[c]) {
+                    chosenCorridor = c;
+                    break;
+                }
+            }
+            setTargetPoint(partner.planTargetX, partner.planTargetY);
+            planCorridor = chosenCorridor;
+            planTimingMode = TIMING_TOT;
+            planDelaySec = Mathf.clamp(partner.scheduleArrivalRemainingSec(), MIN_DELAY_SEC, MAX_DELAY_SEC);
+            return true;
+        }
+
+        /** 构造排程同步包并向同队在线客机广播（不泄漏给敌队） */
+        public String encodeScheduleSync(int abortCode) {
+            return tileX() + "," + tileY() + "|"
+                    + (scheduleActive ? 1 : 0) + "|"
+                    + Math.round(scheduleRemainingTicks) + "|"
+                    + Math.round(scheduleLeadSec * 10f) / 10f + "|"
+                    + scheduleOrbit + "|"
+                    + (planHasTarget ? 1 : 0) + "|"
+                    + Math.round(planTargetX) + "|"
+                    + Math.round(planTargetY) + "|"
+                    + planCorridor + "|"
+                    + planTimingMode + "|"
+                    + Math.round(planDelaySec * 10f) / 10f + "|"
+                    + abortCode;
+        }
+
+        public void broadcastScheduleSync(int abortCode) {
+            if (Vars.net == null || !Vars.net.server() || Groups.player == null) return;
+            String payload = encodeScheduleSync(abortCode);
+            for (mindustry.gen.Player p : Groups.player) {
+                if (p.con != null && p.team() == team) {
+                    Call.clientPacketReliable(p.con, "sat-schedule-sync", payload);
+                }
+            }
         }
 
         @Override
@@ -200,33 +426,94 @@ public class SatelliteConsole extends Block {
                     uplinkPulse = -1f;
                 }
             }
-            SatelliteLaunchVfx.drawConsoleOverlay(x, y, hasPow, enabled, ready, producing, uplinkPulse);
+            SatelliteLaunchVfx.drawConsoleOverlay(x, y, hasPow, enabled, ready, producing, uplinkPulse,
+                    scheduleActive, isPreheating());
         }
 
         /**
-         * 绑定信号自动失效：绑定的编码在本队已无任何存活信号源（源被拆掉/被打掉）时自动清除绑定，
-         * 免得控制台一直挂着已经不存在的信号。判定用「编码是否还存在」而不是「是否在范围内」——
-         * 源仍在但断电/超距/被干扰时保留绑定，交由绑定状态行红字提示。
-         * 只在权威端判定，客机跟随 tileConfig 下发（避免网络延迟造成的误清）。
+         * 绑定信号自动失效 + 定时/TOT 发射排程权威计时。
          */
         @Override
         public void updateTile() {
-            if (selectedSignal == null || selectedSignal.isEmpty()) return;
-            if (Vars.net.active() && !SatelliteManager.isAuthority()) return;
-            if (!SignalChannel.hasLiveSource(team, selectedSignal)) {
+            if (Vars.net != null && Vars.net.active() && !SatelliteManager.isAuthority()) {
+                // 客机平滑递减展示倒计时，真正点火由主机权威执行并通过 sat-schedule-sync 对齐
+                if (scheduleActive) {
+                    scheduleRemainingTicks = Math.max(0f, scheduleRemainingTicks - Time.delta);
+                }
+                return;
+            }
+            if (selectedSignal != null && !selectedSignal.isEmpty() && !SignalChannel.hasUplink(team, selectedSignal)) {
                 selectedSignal = null;
                 configure("");
+                if (scheduleActive) {
+                    cancelScheduleAuthority(ABORT_SIGNAL_LOST);
+                }
+            }
+            if (!scheduleActive) return;
+
+            if (!enabled) {
+                cancelScheduleAuthority(ABORT_DISABLED);
+                return;
+            }
+            if (power != null && power.status <= 0.001f) {
+                schedulePowerLostTicks += Time.delta;
+                if (schedulePowerLostTicks >= SCHEDULE_POWER_GRACE_TICKS) {
+                    cancelScheduleAuthority(ABORT_POWER);
+                }
+                return;
+            }
+            schedulePowerLostTicks = 0f;
+            scheduleRemainingTicks -= Time.delta;
+            if (scheduleRemainingTicks <= 0f) {
+                SatelliteManager.LaunchPlan plan = planHasTarget
+                        ? SatelliteManager.LaunchPlan.custom(planTargetX, planTargetY, planCorridor, scheduleLeadSec)
+                        : null;
+                int launchOrbit = scheduleOrbit;
+                scheduleActive = false;
+                scheduleRemainingTicks = 0f;
+                scheduleLeadSec = 0f;
+                schedulePowerLostTicks = 0f;
+
+                int result = SatelliteManager.launch(team, selectedSignal, launchOrbit, x, y, plan);
+                if (result == SatelliteManager.LAUNCH_OK) {
+                    broadcastScheduleSync(ABORT_FIRED);
+                    if (!Vars.headless && Vars.ui != null && (Vars.player == null || Vars.player.team() == team)) {
+                        Vars.ui.showInfoToast(Core.bundle.format("block.silicon-satellite-console.success",
+                                SatelliteManager.launchedCount(team)), 3f);
+                    }
+                } else {
+                    broadcastScheduleSync(ABORT_LAUNCH_FAIL);
+                    if (!Vars.headless && Vars.ui != null && (Vars.player == null || Vars.player.team() == team)) {
+                        Vars.ui.showInfoToast(Core.bundle.get(launchResultKey(result)), 3f);
+                    }
+                }
             }
         }
 
         @Override
+        public void onRemoved() {
+            if (scheduleActive && SatelliteManager.isAuthority()) {
+                cancelScheduleAuthority(ABORT_DISABLED);
+            }
+            super.onRemoved();
+        }
+
+        @Override
         public void changeTeam(mindustry.game.Team next) {
+            if (scheduleActive && SatelliteManager.isAuthority()) {
+                cancelScheduleAuthority(ABORT_DISABLED);
+            }
             // 夺取/换队时清空旧队信号绑定与中枢配对缓存，防止跨队沿用旧绑定
             selectedSignal = null;
             boundHub = null;
             hubCount = 0;
             consoleCount = 0;
             consoleInRange = false;
+            planHasTarget = false;
+            scheduleActive = false;
+            scheduleRemainingTicks = 0f;
+            scheduleLeadSec = 0f;
+            schedulePowerLostTicks = 0f;
             super.changeTeam(next);
         }
 
@@ -253,40 +540,199 @@ public class SatelliteConsole extends Block {
             return null;
         }
 
-        /** 发射卫星：本队可点发射。权威端（主机/单机）直接执行；纯客机发请求由主机执行并广播/反馈结果 */
-        public void launch() {
-            if (!enabled) {
-                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
-                return;
+        /** 发射结果码 → 语言键 */
+        public String launchResultKey(int result) {
+            switch (result) {
+                case SatelliteManager.LAUNCH_OK: return "block.silicon-satellite-console.success";
+                case SatelliteManager.LAUNCH_NO_READY: return "block.silicon-satellite-console.noready";
+                case SatelliteManager.LAUNCH_NO_FUEL: return "block.silicon-satellite-console.nofuel";
+                case SatelliteManager.LAUNCH_NO_POWER: return "block.silicon-satellite-console.nopower";
+                case SatelliteManager.LAUNCH_ORBIT_FORBIDDEN: return "block.silicon-satellite-console.orbitForbidden";
+                case SatelliteManager.LAUNCH_NO_HUB: return "block.silicon-satellite-console.nohub";
+                case SatelliteManager.LAUNCH_MULTI_HUB: return "block.silicon-satellite-console.multihub";
+                case SatelliteManager.LAUNCH_MULTI_CONSOLE: return "block.silicon-satellite-console.multiconsole";
+                default: return "block.silicon-satellite-console.fail";
             }
-            if (Vars.net.active() && !SatelliteManager.isAuthority()) {
-                Call.serverPacketReliable("sat-launch", tileX() + "," + tileY() + "|"
-                        + (selectedSignal == null ? "" : selectedSignal) + "|" + selectedOrbit);
-                return;
-            }
-            doLaunch(selectedSignal, selectedOrbit);
         }
 
-        /** 权威端发射执行 + 结果提示 */
-        public void doLaunch(String signalName, int orbit) {
-            int result = SatelliteManager.launch(team, signalName, orbit, x, y);
-            String key;
-            switch (result) {
-                case SatelliteManager.LAUNCH_OK: key = "block.silicon-satellite-console.success"; break;
-                case SatelliteManager.LAUNCH_NO_READY: key = "block.silicon-satellite-console.noready"; break;
-                case SatelliteManager.LAUNCH_NO_FUEL: key = "block.silicon-satellite-console.nofuel"; break;
-                case SatelliteManager.LAUNCH_NO_POWER: key = "block.silicon-satellite-console.nopower"; break;
-                case SatelliteManager.LAUNCH_ORBIT_FORBIDDEN: key = "block.silicon-satellite-console.orbitForbidden"; break;
-                case SatelliteManager.LAUNCH_NO_HUB: key = "block.silicon-satellite-console.nohub"; break;
-                case SatelliteManager.LAUNCH_MULTI_HUB: key = "block.silicon-satellite-console.multihub"; break;
-                case SatelliteManager.LAUNCH_MULTI_CONSOLE: key = "block.silicon-satellite-console.multiconsole"; break;
-                default: key = "block.silicon-satellite-console.fail"; break;
-            }
-            if (result == SatelliteManager.LAUNCH_OK) {
-                Vars.ui.showInfoToast(Core.bundle.format(key, SatelliteManager.launchedCount(team)), 3f);
+        /** 根据当前发射时机模式决定立即发射还是武装定时/TOT 排程 */
+        public void armOrLaunch() {
+            if (planTimingMode == TIMING_IMMEDIATE) {
+                launch();
             } else {
-                Vars.ui.showInfoToast(Core.bundle.get(key), 3f);
+                armSchedule(planHasTarget, planTargetX, planTargetY, planCorridor, planTimingMode, planDelaySec, selectedOrbit);
             }
+        }
+
+        /** 武装定时/TOT 发射排程（客机发 sat-schedule 请求，主机权威落盘并同队广播） */
+        public boolean armSchedule(boolean hasTarget, float tx, float ty, int corridor,
+                                   int timingMode, float delaySec, int orbit) {
+            if (!enabled) {
+                if (!Vars.headless && Vars.ui != null) {
+                    Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
+                }
+                return false;
+            }
+            int effOrbit = Mathf.clamp(orbit, ORBIT_LEO, ORBIT_SSO);
+            int effCorridor = SatelliteManager.clampCorridor(corridor);
+            int effMode = timingMode == TIMING_TOT ? TIMING_TOT : TIMING_DELAY;
+            float effDelay = Mathf.clamp(Float.isNaN(delaySec) ? 30f : delaySec, MIN_DELAY_SEC, MAX_DELAY_SEC);
+
+            float launchWaitSec;
+            float leadSec;
+            if (effMode == TIMING_TOT && hasTarget) {
+                float w = Vars.world == null ? 2400f : Vars.world.unitWidth();
+                float h = Vars.world == null ? 2400f : Vars.world.unitHeight();
+                SatelliteManager.TotSchedule tot = SatelliteManager.solveTotSchedule(effOrbit, effDelay, w, h);
+                if (!tot.feasible) {
+                    if (!Vars.headless && Vars.ui != null) {
+                        Vars.ui.showInfoToast(Core.bundle.format("block.silicon-satellite-console.schedule.tooShort",
+                                (int) Math.ceil(tot.minFeasibleTotSec)), 3f);
+                    }
+                    return false;
+                }
+                launchWaitSec = tot.launchWaitSec;
+                leadSec = tot.leadSec;
+            } else {
+                launchWaitSec = effDelay;
+                leadSec = hasTarget ? (effOrbit == ORBIT_GEO ? 0f : SatelliteManager.standardLeadSec(effOrbit)) : 0f;
+            }
+
+            if (Vars.net != null && Vars.net.active() && !SatelliteManager.isAuthority()) {
+                Call.serverPacketReliable("sat-schedule", tileX() + "," + tileY() + "|1|" + effOrbit + "|"
+                        + (hasTarget ? 1 : 0) + "|" + Math.round(tx) + "|" + Math.round(ty) + "|"
+                        + effCorridor + "|" + effMode + "|" + Math.round(effDelay * 10f) / 10f);
+                return true;
+            }
+
+            refreshBinding();
+            String err = bindingKey();
+            if (err != null) {
+                if (!Vars.headless && Vars.ui != null && (Vars.player == null || Vars.player.team() == team)) {
+                    Vars.ui.showInfoToast(Core.bundle.get(err), 3f);
+                }
+                return false;
+            }
+            if (!orbitAllowed(boundType(), effOrbit)) {
+                if (!Vars.headless && Vars.ui != null && (Vars.player == null || Vars.player.team() == team)) {
+                    Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.orbitForbidden"), 3f);
+                }
+                return false;
+            }
+
+            setLaunchPlan(hasTarget, tx, ty, effCorridor, effMode, effDelay);
+            scheduleActive = true;
+            scheduleRemainingTicks = Math.max(1f, launchWaitSec * 60f);
+            scheduleLeadSec = leadSec;
+            scheduleOrbit = effOrbit;
+            schedulePowerLostTicks = 0f;
+            broadcastScheduleSync(ABORT_NONE);
+            if (!Vars.headless && Vars.ui != null && (Vars.player == null || Vars.player.team() == team)) {
+                Vars.ui.showInfoToast(Core.bundle.format("block.silicon-satellite-console.schedule.armed",
+                        (int) Math.ceil(launchWaitSec)), 2.5f);
+            }
+            return true;
+        }
+
+        /** 取消当前定时发射排程（UI 按钮入口） */
+        public void cancelSchedule() {
+            if (Vars.net != null && Vars.net.active() && !SatelliteManager.isAuthority()) {
+                Call.serverPacketReliable("sat-schedule", tileX() + "," + tileY() + "|0|0|0|0|0|0|0|0");
+                return;
+            }
+            cancelScheduleAuthority(ABORT_MANUAL);
+        }
+
+        /** 权威端中止排程并向同队广播 */
+        public void cancelScheduleAuthority(int abortCode) {
+            if (!scheduleActive) return;
+            scheduleActive = false;
+            scheduleRemainingTicks = 0f;
+            scheduleLeadSec = 0f;
+            schedulePowerLostTicks = 0f;
+            broadcastScheduleSync(abortCode);
+            showAbortToastIfLocal(team, abortCode);
+        }
+
+        /** 发射卫星：本队可点发射。若设置了目标点则按自定义走廊/悬停点入轨；权威端直接执行，纯客机发包请求 */
+        public void launch() {
+            if (!enabled) {
+                if (!Vars.headless && Vars.ui != null) {
+                    Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
+                }
+                return;
+            }
+            if (Vars.net != null && Vars.net.active() && !SatelliteManager.isAuthority()) {
+                String sig = selectedSignal == null ? "" : selectedSignal;
+                if (planHasTarget) {
+                    Call.serverPacketReliable("sat-launch", tileX() + "," + tileY() + "|"
+                            + sig + "|" + selectedOrbit + "|1|"
+                            + Math.round(planTargetX) + "|" + Math.round(planTargetY) + "|" + planCorridor);
+                } else {
+                    Call.serverPacketReliable("sat-launch", tileX() + "," + tileY() + "|"
+                            + sig + "|" + selectedOrbit);
+                }
+                return;
+            }
+            SatelliteManager.LaunchPlan plan = planHasTarget
+                    ? SatelliteManager.LaunchPlan.immediate(planTargetX, planTargetY, planCorridor)
+                    : null;
+            doLaunch(selectedSignal, selectedOrbit, plan);
+        }
+
+        /** 权威端发射执行 + 结果提示（旧 2 参签名保兼容） */
+        public void doLaunch(String signalName, int orbit) {
+            doLaunch(signalName, orbit, null);
+        }
+
+        /** 权威端发射执行（支持自定义走廊/GEO 定点规划） */
+        public void doLaunch(String signalName, int orbit, SatelliteManager.LaunchPlan plan) {
+            int result = SatelliteManager.launch(team, signalName, orbit, x, y, plan);
+            String key = launchResultKey(result);
+            if (!Vars.headless && Vars.ui != null) {
+                if (result == SatelliteManager.LAUNCH_OK) {
+                    Vars.ui.showInfoToast(Core.bundle.format(key, SatelliteManager.launchedCount(team)), 3f);
+                } else {
+                    Vars.ui.showInfoToast(Core.bundle.get(key), 3f);
+                }
+            }
+        }
+
+        /** 切换单颗 LOIC 的目标优先教范（0=常规 / 1=反防空 SEAD / 2=反星） */
+        public void setLoicPriority(int unitId, int priority) {
+            if (!enabled) {
+                if (!Vars.headless && Vars.ui != null) {
+                    Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
+                }
+                return;
+            }
+            int prio = LoicWeapon.clampPriority(priority);
+            if (Vars.net != null && Vars.net.active() && !SatelliteManager.isAuthority()) {
+                Call.serverPacketReliable("sat-loic-prio", tileX() + "," + tileY() + "|" + unitId + "|" + prio);
+                LoicWeapon.state(unitId).priority = prio;
+                return;
+            }
+            SatelliteManager.setLoicPriority(team, unitId, prio);
+        }
+
+        /** 批量切换本队全部 LOIC 的目标优先教范 */
+        public void setAllLoicPriority(int priority) {
+            if (!enabled) {
+                if (!Vars.headless && Vars.ui != null) {
+                    Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
+                }
+                return;
+            }
+            int prio = LoicWeapon.clampPriority(priority);
+            if (Vars.net != null && Vars.net.active() && !SatelliteManager.isAuthority()) {
+                Call.serverPacketReliable("sat-loic-prio", tileX() + "," + tileY() + "|-1|" + prio);
+                for (SatelliteManager.SatelliteRecord r : SatelliteManager.satellites(team)) {
+                    if (r.type != SatelliteLauncher.TYPE_ION) continue;
+                    LoicWeapon.state(r.unitId).priority = prio;
+                }
+                return;
+            }
+            SatelliteManager.setAllLoicPriority(team, prio);
         }
 
         /**
@@ -633,6 +1079,61 @@ public class SatelliteConsole extends Block {
             new SatelliteConsoleDialog(this).show();
         }
 
+        /** 悬停/选中时节流刷新绑定关系，并在世界画面高亮 1:1 配对的发射中枢连线（仅同队可见） */
+        @Override
+        public void drawSelect() {
+            super.drawSelect();
+            if (Vars.player != null && Vars.player.team() != team) return;
+            if (Time.time - lastSelectRefresh >= 15f || Time.time < lastSelectRefresh) {
+                lastSelectRefresh = Time.time;
+                refreshBinding();
+            }
+            if (boundHub != null && boundHub.isValid()) {
+                Drawf.dashLine(SatelliteUiTheme.COL_CYAN, x, y, boundHub.x, boundHub.y);
+                Drawf.select(boundHub.x, boundHub.y, boundHub.block.size * 4f + 2f, SatelliteUiTheme.COL_CYAN);
+                Draw.reset();
+            }
+            if (scheduleActive && planHasTarget) {
+                Drawf.dashLine(SatelliteUiTheme.COL_OK, x, y, planTargetX, planTargetY);
+                Drawf.dashCircle(planTargetX, planTargetY, 18f, SatelliteUiTheme.COL_OK);
+                Draw.reset();
+            }
+        }
+
+        /** 悬停信息面板：同队显示当前信号编码、轨道、1:1 中枢绑定状态、定时倒计时与全队在轨/待发计数 */
+        @Override
+        public void display(Table table) {
+            super.display(table);
+            if (Vars.player != null && Vars.player.team() != team) return;
+            refreshBinding();
+            table.row();
+            table.label(() -> {
+                if (Time.time - lastSelectRefresh >= 20f || Time.time < lastSelectRefresh) {
+                    lastSelectRefresh = Time.time;
+                    refreshBinding();
+                }
+                String sig = (selectedSignal == null || selectedSignal.isEmpty())
+                        ? Core.bundle.get("block.silicon-satellite-console.nobind")
+                        : selectedSignal;
+                String link = bindingKey() == null
+                        ? "[#66e38f]" + Core.bundle.get("block.silicon-satellite-console.ui.link.ok") + "[]"
+                        : "[#ff5a4a]" + Core.bundle.get("block.silicon-satellite-console.ui.link.err") + "[]";
+                return Core.bundle.format("block.silicon-satellite-console.hover.link",
+                        sig, orbitKeyShort(selectedOrbit), link);
+            }).color(Color.lightGray).pad(2f).row();
+            table.label(() -> {
+                if (!scheduleActive) return "";
+                int rem = (int) Math.ceil(scheduleRemainingSec());
+                int eta = (int) Math.ceil(scheduleArrivalRemainingSec());
+                return scheduleLeadSec > 0.5f
+                        ? "[#ffb35c]" + Core.bundle.format("block.silicon-satellite-console.hover.scheduleTot", rem, eta) + "[]"
+                        : "[#ffb35c]" + Core.bundle.format("block.silicon-satellite-console.hover.schedule", rem) + "[]";
+            }).color(Color.lightGray).pad(2f).row();
+            table.label(() -> Core.bundle.format("block.silicon-satellite-console.roster.summary",
+                    SatelliteManager.launchedCount(team), SatelliteManager.readyCount(team)))
+                    .color(Color.lightGray).pad(2f);
+        }
+
         /** 供蓝图/复制粘贴带走绑定的信号编码（轨道属于发射时的一次性选择，不进配置） */
         @Override
         public Object config() {
@@ -676,6 +1177,32 @@ public class SatelliteConsole extends Block {
                 } else if (mMode == LoicWeapon.MANUAL_UNIT) {
                     write.i(r.loicManualUnitId);
                 }
+                // v6：自定义波相/方向、GEO 定点悬停坐标、被动 ECM 冷却、LOIC 目标优先级
+                write.i(Float.floatToIntBits(r.waveOffset));
+                write.b((byte) (r.orbitDir < 0 ? -1 : 1));
+                boolean hasGeo = !Float.isNaN(r.geoX) && !Float.isNaN(r.geoY);
+                write.bool(hasGeo);
+                if (hasGeo) {
+                    write.i(Float.floatToIntBits(r.geoX));
+                    write.i(Float.floatToIntBits(r.geoY));
+                }
+                write.i(Float.floatToIntBits(r.ecmCooldown));
+                write.b((byte) r.loicPriority);
+            }
+            // v6：控制台自身的发射规划与定时/TOT 排程状态
+            byte planFlags = (byte) ((planHasTarget ? 1 : 0) | (scheduleActive ? 2 : 0));
+            write.b(planFlags);
+            write.b((byte) planCorridor);
+            write.b((byte) planTimingMode);
+            write.i(Float.floatToIntBits(planDelaySec));
+            if (planHasTarget) {
+                write.i(Float.floatToIntBits(planTargetX));
+                write.i(Float.floatToIntBits(planTargetY));
+            }
+            if (scheduleActive) {
+                write.i(Float.floatToIntBits(scheduleRemainingTicks));
+                write.i(Float.floatToIntBits(scheduleLeadSec));
+                write.b((byte) scheduleOrbit);
             }
         }
 
@@ -689,24 +1216,15 @@ public class SatelliteConsole extends Block {
             }
             if (revision >= 2) {
                 int n = Math.max(read.i(), 0);
-                // 读侧必须把写入的 n 条**全部消费**，哪怕超过 ROSTER_MAX：
-                // 引擎的 SaveFileReader.readChunk 是 `int len = readInt(); runner.accept(input, len); return len;`
-                // ——读完 runner 直接返回，不做任何「按声明长度补齐」的对齐；每个 tile 的 chunk 长度前缀
-                // 靠写读两侧字节数严格相等才能对齐。若这里只读 64 条就把剩余条目留在流里，后续所有 tile
-                // 的 chunk 前缀都会被当数据读，整档解析错位（读档失败/存档损坏）。
-                // 因此超限的条目**解析但不恢复**：流位置与写侧一致，名册最多恢复 ROSTER_MAX 条。
+                // 读侧必须把写入的 n 条**全部消费**，哪怕超过 ROSTER_MAX（保证 chunk 流对齐）。
                 int restored = 0;
                 for (int i = 0; i < n; i++) {
                     int unitId = read.i();
                     int channel = read.i();
                     int orbit = read.i();
                     String code = read.str();
-                    // v3 起在该位置追加 type；旧档（revision < 3）没有这个字段，按信号卫星处理。
-                    // 顺序必须与 write 严格一致：unitId → channel → orbit → code → **type** → phase
                     int type = (revision >= 3) ? read.i() : TYPE_SIGNAL;
                     float phase = Float.intBitsToFloat(read.i());
-                    // v4 起在该位置追加 LOIC 三态；旧档没有，用默认值（满弹夹、两个开关都开）。
-                    // 超限条目同样必须消费这些字节，见上面的 chunk 对齐说明。
                     float loicAmmo = 5f;
                     boolean loicAuto = true, loicAtk = true;
                     if (revision >= 4) {
@@ -714,7 +1232,6 @@ public class SatelliteConsole extends Block {
                         loicAuto = read.b() != 0;
                         loicAtk = read.b() != 0;
                     }
-                    // v5 起在该位置追加 LOIC 手动优先打击标定；超限条目同样必须消费全部字节保持 chunk 对齐。
                     int mMode = LoicWeapon.MANUAL_NONE;
                     float mX = Float.NaN, mY = Float.NaN;
                     int mUnitId = -1;
@@ -729,17 +1246,57 @@ public class SatelliteConsole extends Block {
                             mMode = LoicWeapon.MANUAL_NONE;
                         }
                     }
+                    float waveOffset = 0f;
+                    int orbitDir = 1;
+                    float geoX = Float.NaN, geoY = Float.NaN;
+                    float ecmCd = 0f;
+                    int loicPrio = LoicWeapon.PRIO_NORMAL;
+                    if (revision >= 6) {
+                        waveOffset = Float.intBitsToFloat(read.i());
+                        orbitDir = read.b() < 0 ? -1 : 1;
+                        if (read.bool()) {
+                            geoX = Float.intBitsToFloat(read.i());
+                            geoY = Float.intBitsToFloat(read.i());
+                        }
+                        ecmCd = Float.intBitsToFloat(read.i());
+                        loicPrio = LoicWeapon.clampPriority(read.b());
+                    }
                     if (restored >= ROSTER_MAX) continue;
                     restored++;
                     SatelliteManager.restoreRecord(team, unitId, channel, orbit, code, phase, type,
-                            loicAmmo, loicAuto, loicAtk, mMode, mX, mY, mUnitId);
+                            loicAmmo, loicAuto, loicAtk, mMode, mX, mY, mUnitId,
+                            waveOffset, (byte) orbitDir, geoX, geoY, ecmCd, loicPrio);
+                }
+            }
+            if (revision >= 6) {
+                byte planFlags = read.b();
+                planHasTarget = (planFlags & 1) != 0;
+                scheduleActive = (planFlags & 2) != 0;
+                planCorridor = SatelliteManager.clampCorridor(read.b());
+                planTimingMode = Mathf.clamp(read.b(), TIMING_IMMEDIATE, TIMING_TOT);
+                planDelaySec = Mathf.clamp(Float.intBitsToFloat(read.i()), MIN_DELAY_SEC, MAX_DELAY_SEC);
+                if (planHasTarget) {
+                    planTargetX = Float.intBitsToFloat(read.i());
+                    planTargetY = Float.intBitsToFloat(read.i());
+                } else {
+                    planTargetX = 0f;
+                    planTargetY = 0f;
+                }
+                if (scheduleActive) {
+                    scheduleRemainingTicks = Math.max(0f, Float.intBitsToFloat(read.i()));
+                    scheduleLeadSec = Math.max(0f, Float.intBitsToFloat(read.i()));
+                    scheduleOrbit = Mathf.clamp(read.b(), ORBIT_LEO, ORBIT_SSO);
+                } else {
+                    scheduleRemainingTicks = 0f;
+                    scheduleLeadSec = 0f;
+                    scheduleOrbit = selectedOrbit;
                 }
             }
         }
 
         @Override
         public byte version() {
-            return 5;
+            return 6;
         }
     }
 }

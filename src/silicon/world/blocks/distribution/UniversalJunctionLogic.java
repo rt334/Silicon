@@ -488,6 +488,9 @@ public final class UniversalJunctionLogic {
         public final Object[] lastInItem = new Object[4];
         public final float[] lastInTime = new float[4];
 
+        /** 各出料方向最近真实送出物品的时间 */
+        public final float[] lastOutTime = new float[4];
+
         /** 每条 (in, out) 传送带最近经手的物品及时间 */
         public final Object[][] lastLaneItem = new Object[4][4];
         public final float[][] lastLaneTime = new float[4][4];
@@ -501,6 +504,7 @@ public final class UniversalJunctionLogic {
             Arrays.fill(ringTime, -9999f);
             Arrays.fill(lastInItem, null);
             Arrays.fill(lastInTime, -9999f);
+            Arrays.fill(lastOutTime, -9999f);
             for (int i = 0; i < 4; i++) {
                 Arrays.fill(lastLaneItem[i], null);
                 Arrays.fill(lastLaneTime[i], -9999f);
@@ -528,8 +532,24 @@ public final class UniversalJunctionLogic {
 
             lastInItem[inDir] = item;
             lastInTime[inDir] = now;
+            lastOutTime[outDir] = now;
             lastLaneItem[inDir][outDir] = item;
             lastLaneTime[inDir][outDir] = now;
+        }
+
+        /** 查询某来料方向当前是否处于活跃入料窗口内（0.75 秒内有真实物品进入） */
+        public boolean hasActiveInbound(int inDir, float now) {
+            if (inDir < 0 || inDir >= 4) return false;
+            if (lastInItem[inDir] == null) return false;
+            float elapsed = now - lastInTime[inDir];
+            return elapsed >= 0f && elapsed <= LIVE_FLOW_ACTIVE_TICKS;
+        }
+
+        /** 查询某出料方向当前是否处于活跃出料窗口内（0.75 秒内有真实物品送出） */
+        public boolean hasActiveOutbound(int outDir, float now) {
+            if (outDir < 0 || outDir >= 4) return false;
+            float elapsed = now - lastOutTime[outDir];
+            return elapsed >= 0f && elapsed <= LIVE_FLOW_ACTIVE_TICKS;
         }
 
         /** 查询某来料方向在记忆窗口内的最近真实物品（超时返回 null） */

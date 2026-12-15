@@ -509,10 +509,15 @@ public class AsatInterceptor extends Turret {
         /** 缓存的信号可用度（0~1，节流更新） */
         private float quality = 0f;
         private int qualityTimer = 0;
+        /** 是否因绑定信道被本地干扰压制至 0 而失锁 */
+        public boolean jammed = false;
+        /** 被高价值卫星被动 ECM 诱饵干扰后的失锁盲区计时（tick） */
+        public float ecmBlindTimer = 0f;
 
         private final float[] effBuf = new float[6];
         private final Building[] srcBuf = new Building[6];
         private final String[] codeBuf = new String[6];
+        private final float[] jamProbe = new float[1];
 
         /** 供电是否充足（power.status：0=无电，1=满电）——与信号源/中继器同一判据 */
         private boolean hasPower() {
@@ -520,12 +525,21 @@ public class AsatInterceptor extends Turret {
         }
 
         /**
-         * 本塔位置的信号可用度（0~1）：取该点 5 信道的**最高**可用度，不绑定任何编码——
-         * 信号编码是信号源的事，这里只问"这地方信号好不好"。
+         * 本塔位置的信号可用度（0~1）：优先评估绑定信号编码所属信道的有效可用度（不再跨信道白嫖）；
+         * 若该信道被本地干扰器压制到 0，则置 {@link #jammed} = true，锁定进度衰减且无法完成锁定。
          */
         public float signalQuality() {
             qualityTimer = 0;
-            if (!hasPower()) return 0f;
+            if (!hasPower()) {
+                jammed = false;
+                return 0f;
+            }
+            if (selectedSignal != null && !selectedSignal.isEmpty()) {
+                float eff = SignalChannel.codeUsableAt(team, selectedSignal, x, y, jamProbe);
+                jammed = jamProbe[0] > 0.01f && eff <= 0f;
+                return Mathf.clamp(eff / qualityRef);
+            }
+            jammed = false;
             SignalChannel.usableAll(team, x, y, effBuf, srcBuf, null, codeBuf, null);
             float best = 0f;
             for (int ch = 1; ch <= 5; ch++) {
@@ -607,9 +621,9 @@ public class AsatInterceptor extends Turret {
          */
         @Override
         protected void findTarget() {
-            // 信号源消失 → 视为无情报（不清绑定：信号源恢复后自动续接，与卫星控制台同一判据）
+            // 上行链路失效（含 18s 通信星应急维持期）→ 视为无情报（不清绑定，恢复后自动续接）
             if (selectedSignal != null && !selectedSignal.isEmpty()
-                    && !SignalChannel.hasLiveSource(team, selectedSignal)) {
+                    && !SignalChannel.hasUplink(team, selectedSignal)) {
                 inRange = 0;
                 if (target != null) {
                     lockTimer = 0f;
@@ -659,7 +673,7 @@ public class AsatInterceptor extends Turret {
             if (u.team == team && !SatelliteManager.isSandboxTarget(u)) return false;
             if (!u.within(x, y, range())) return false;
             if (selectedSignal == null || selectedSignal.isEmpty()
-                    || !SignalChannel.hasLiveSource(team, selectedSignal)) return false;
+                    || !SignalChannel.hasUplink(team, selectedSignal)) return false;
             return SatelliteIntel.get(team, selectedSignal, Time.time).contains(u);
         }
 
@@ -667,14 +681,18 @@ public class AsatInterceptor extends Turret {
         public void changeTeam(Team next) {
             target = null;
             lockTimer = 0f;
+            ecmBlindTimer = 0f;
+            jammed = false;
             inRange = 0;
             selectedSignal = null;
             super.changeTeam(next);
         }
 
         /**
-         * 覆写装填推进：两道门——① 必须在锁定（时长由信号可用度决定）；② 电量够一发。
-         * 任一不满足就整塔待机：不攒装填、不空放。
+         * 覆写装填推进：
+         * - 被高价值卫星被动 ECM 致盲时锁定清零等待；
+         * - 绑定信道被本地干扰压制至 0 时锁定倒退且无法发射；
+         * - 锁定达 90% 时若目标高价值星（MEO/GEO/LOIC）被动 ECM 就绪，自动释放诱饵打断全部锁定塔并致盲 3.5 秒。
          */
         @Override
         protected void updateShooting() {
@@ -686,6 +704,16 @@ public class AsatInterceptor extends Turret {
                 chargeCuePlayed = false;
                 return;
             }
+            if (ecmBlindTimer > 0f) {
+                lockTimer = 0f;
+                chargeCuePlayed = false;
+                return;
+            }
+            if (jammed) {
+                lockTimer = Math.max(0f, lockTimer - 0.5f * delta());
+                chargeCuePlayed = false;
+                return;
+            }
             lockTimer += delta();
             float needLock = lockTime();
             // 锁定即将完成且电量充足时，播放定制锁定确认提示音（缺失时回退原版蓄能音）
@@ -693,6 +721,28 @@ public class AsatInterceptor extends Turret {
                 chargeCuePlayed = true;
                 silicon.util.SiliconSounds.playOrFallback("asat-lock", Sounds.chargeLancer,
                         x, y, Mathf.random(0.97f, 1.04f), 0.55f);
+            }
+            // 高价值卫星自动被动 ECM 电子诱饵（锁定 >= 90% 且冷却就绪时触发）
+            if (lockTimer >= needLock * 0.90f && target instanceof Unit u && u.isValid() && SatelliteManager.isAuthority()) {
+                SatelliteManager.SatelliteRecord rec = SatelliteManager.recordOf(u.id);
+                if (SatelliteManager.hasPassiveEcm(rec) && rec.ecmCooldown <= 0f) {
+                    rec.ecmCooldown = SatelliteManager.ECM_COOLDOWN_TICKS;
+                    // 打断所有正在锁定该颗卫星的拦截塔，并施加 3.5 秒诱饵失锁
+                    for (Building b : mindustry.gen.Groups.build) {
+                        if (b instanceof AsatInterceptorBuild ab && ab.target == u) {
+                            ab.lockTimer = 0f;
+                            ab.chargeCuePlayed = false;
+                            ab.ecmBlindTimer = SatelliteManager.ECM_BLIND_TICKS;
+                        }
+                    }
+                    silicon.util.SatelliteLaunchVfx.triggerEcmFx(u.x, u.y);
+                    if (Vars.net != null && Vars.net.server()) {
+                        mindustry.gen.Call.clientPacketReliable("sat-ecm-fx",
+                                Math.round(u.x) + "|" + Math.round(u.y) + "|" + u.id);
+                    }
+                    SatelliteManager.broadcastState(u.team);
+                    return;
+                }
             }
             if (lockTimer < needLock) return;
             if (!canAffordShot()) return;
@@ -706,14 +756,13 @@ public class AsatInterceptor extends Turret {
         public float charge = 0f;
 
         /**
-         * 每帧充能。放在 {@code super.updateTile()} 之前，保证本帧的 {@link #canAffordShot()}
-         * 看到的是已充入的电量。
-         * <p>
-         * 注意不能塞进 {@code updateShooting()}：那条路径只在**有目标时**才被基类调用，
-         * 无目标待机时塔就永远不充电，等于纯发电网永远打不出第一发。
+         * 每帧充能与 ECM 致盲计时递减。
          */
         @Override
         public void updateTile() {
+            if (ecmBlindTimer > 0f) {
+                ecmBlindTimer = Math.max(0f, ecmBlindTimer - delta());
+            }
             if (power != null && power.graph != null && charge < powerPerShot) {
                 charge = Math.min(powerPerShot, charge + power.status * chargeRate / 60f * delta());
             }
@@ -929,6 +978,24 @@ public class AsatInterceptor extends Turret {
             Draw.z(prevZ);
         }
 
+        /** 选中/悬停时除了射程圈外，高亮绑定同一信号编码的己方卫星定位器连线（仅同队可见） */
+        @Override
+        public void drawSelect() {
+            super.drawSelect();
+            if ((Vars.player == null || Vars.player.team() == team)
+                    && selectedSignal != null && !selectedSignal.isEmpty()) {
+                for (Building b : mindustry.gen.Groups.build) {
+                    if (b instanceof silicon.world.blocks.signal.SatelliteLocator.SatelliteLocatorBuild lb
+                            && lb.team == team && selectedSignal.equals(lb.selectedSignal)) {
+                        Drawf.dashLine(silicon.world.blocks.signal.SatelliteLocator.PING_COLOR, x, y, lb.x, lb.y);
+                        Drawf.select(lb.x, lb.y, lb.block.size * 4f + 2f,
+                                silicon.world.blocks.signal.SatelliteLocator.PING_COLOR);
+                    }
+                }
+                Draw.reset();
+            }
+        }
+
         /**
          * 配置面板：只给**状态数值**，不写解释（与官方面板风格一致）。
          * 这三行覆盖了塔唯二会卡住的地方：有没有目标、电量够不够一发。
@@ -958,11 +1025,19 @@ public class AsatInterceptor extends Turret {
                             ? Core.bundle.format("block.silicon-asat-interceptor.ui.power", stored, need)
                             : Core.bundle.format("block.silicon-asat-interceptor.ui.powerLow", stored, need);
                 }).color(Color.lightGray).pad(3f).row();
-                t.label(() -> target instanceof Unit u && u.isValid()
-                                ? Core.bundle.format("block.silicon-asat-interceptor.ui.locking",
-                                        (int) (lockProgress() * 100f))
-                                : Core.bundle.get("block.silicon-asat-interceptor.ui.none"))
-                        .color(Color.lightGray).pad(3f).row();
+                t.label(() -> {
+                    if (ecmBlindTimer > 0f) {
+                        return "[#ffd37f]" + Core.bundle.format("block.silicon-asat-interceptor.ui.ecmBlind",
+                                arc.util.Strings.fixed(ecmBlindTimer / 60f, 1)) + "[]";
+                    }
+                    if (jammed) {
+                        return "[#ff5a4a]" + Core.bundle.get("block.silicon-asat-interceptor.ui.jammed") + "[]";
+                    }
+                    return target instanceof Unit u && u.isValid()
+                            ? Core.bundle.format("block.silicon-asat-interceptor.ui.locking",
+                                    (int) (lockProgress() * 100f))
+                            : Core.bundle.get("block.silicon-asat-interceptor.ui.none");
+                }).color(Color.lightGray).pad(3f).row();
                 // 目标优先策略切换行（优先LOIC / 残血 / 最近 / 低轨）
                 t.table(prioRow -> {
                     prioRow.add(Core.bundle.get("block.silicon-asat-interceptor.ui.priority"))

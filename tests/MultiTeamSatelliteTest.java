@@ -1006,6 +1006,237 @@ public class MultiTeamSatelliteTest {
                 "allBound=" + allBound + " prioChanged=" + prioChanged);
 
         // ---------------------------------------------------------------------
+        // 场景 11：信号系统四项修复（干扰器耗电/断电停用、零迷雾泄露盲区标记、定位器/拦截塔 H 键编码、中继 RSS 自动绑定）
+        // ---------------------------------------------------------------------
+        System.out.println("\n[11] 干扰器耗电、零迷雾盲区标记、防空设施 H 键单码视图与中继 RSS 自动绑定");
+
+        // 11a) SignalJammer 耗电 200/s 且断电即停止干扰
+        SignalSource.SignalSourceBuild srcJamTest = placeSource(Team.sharded, 15, 90, "J001", 5);
+        SignalJammer.SignalJammerBuild jamPowerTest = placePowered(blkJammer, Team.crux, 25, 90);
+        jamPowerTest.jamChannel = 5;
+        SignalJammer.markDirty();
+        float[] uEff = new float[SignalJammer.CHANNEL_MAX + 1];
+        Building[] uSrc = new Building[SignalJammer.CHANNEL_MAX + 1];
+        String[] uCode = new String[SignalJammer.CHANNEL_MAX + 1];
+
+        // 有电：压制 (25, 90) 处的 J001（距离 10 格，raw≈18 被中心 99 干扰压死）并标记 lastUsableJammed=true
+        SignalChannel.usableAll(Team.sharded, 25 * 8f, 90 * 8f, uEff, uSrc, null, uCode, "J001");
+        boolean jammedWithPower = jamPowerTest.jamming() && uEff[5] <= 0f && SignalChannel.lastUsableJammed();
+
+        // 在源自身位置 (15, 90)：强信号压过远端干扰，eff > 0 且 lastUsableJammed=false
+        SignalChannel.usableAll(Team.sharded, 15 * 8f, 90 * 8f, uEff, uSrc, null, uCode, "J001");
+        boolean strongNotJammed = uEff[5] > 0f && !SignalChannel.lastUsableJammed();
+
+        // 零迷雾泄露：在敌方干扰器范围内 (32, 90)，但超出己方 J001 覆盖（距源 17 格 > 15 格）→ 不得标红
+        SignalChannel.usableAll(Team.sharded, 32 * 8f, 90 * 8f, uEff, uSrc, null, uCode, "J001");
+        boolean noFogLeak = uEff[5] <= 0f && !SignalChannel.lastUsableJammed();
+
+        // 断电（power.status=0）：干扰器停止压制，(25, 90) 信号立即恢复且不再标红
+        jamPowerTest.power.status = 0f;
+        SignalChannel.usableAll(Team.sharded, 25 * 8f, 90 * 8f, uEff, uSrc, null, uCode, "J001");
+        boolean unpoweredStopsJam = !jamPowerTest.jamming()
+                && SignalChannel.jammerAt(5, 25 * 8f, 90 * 8f) == 0f
+                && uEff[5] > 0f && !SignalChannel.lastUsableJammed();
+        check("干扰器需供电(200/s)：有电时压制并标盲区、强区不标红、己方无信号处零迷雾泄露、断电立即停用恢复",
+                Math.abs(SignalJammer.POWER_CONSUMPTION * 60f - 200f) < 1e-3f
+                        && jammedWithPower && strongNotJammed && noFogLeak && unpoweredStopsJam,
+                "jamPow=" + jammedWithPower + " strong=" + strongNotJammed
+                        + " noFog=" + noFogLeak + " unpow=" + unpoweredStopsJam);
+        jamPowerTest.kill();
+
+        // 11b) SignalOverlay.codeOf 支持定位器与反卫星拦截塔
+        autoLoc.selectedSignal = "J001";
+        autoAsat.selectedSignal = "J001";
+        AsatInterceptor.AsatInterceptorBuild unboundAsat = placePowered(blkAsat, Team.sharded, 30, 96);
+        unboundAsat.selectedSignal = "";
+        check("SignalOverlay.codeOf 识别定位器与反卫星拦截塔绑定编码，未绑定返回 null",
+                "J001".equals(silicon.util.SignalOverlay.codeOf(autoLoc))
+                        && "J001".equals(silicon.util.SignalOverlay.codeOf(autoAsat))
+                        && silicon.util.SignalOverlay.codeOf(unboundAsat) == null,
+                "loc=" + silicon.util.SignalOverlay.codeOf(autoLoc)
+                        + " asat=" + silicon.util.SignalOverlay.codeOf(autoAsat)
+                        + " unbound=" + silicon.util.SignalOverlay.codeOf(unboundAsat));
+
+        // 11c) SignalAutoBind.pickForRelay 使用 RSS √(g² + s²) 判定，与中继激活阈值同口径
+        // 地面源 R001 在 (15, 110) 信道 1，探测点 (28, 110) 距源 13 格 → gEff ≈ 2.52 < 3.3
+        // 己方 GEO 卫星 R001 在信道 4（与信道 1 差 3 零邻道泄漏），配 14.8 格处 4 信道微干扰使 sEff ≈ 2.46 < 3.3
+        // 两者单独均不足 3.3，但 RSS √(g² + s²) ≈ 3.52 > 3.3 → 必须自动选中 R001
+        SignalSource.SignalSourceBuild srcRss = placeSource(Team.sharded, 15, 110, "R001", 1);
+        Unit satRssGeo = SatelliteUnits.signalGeo.create(Team.sharded);
+        satRssGeo.set(28 * 8f, 110 * 8f);
+        satRssGeo.add();
+        SatelliteManager.restoreRecord(Team.sharded, satRssGeo.id, 4, SatelliteConsole.ORBIT_GEO, "R001", 0.5f,
+                SatelliteLauncher.TYPE_SIGNAL, 0f, false, false);
+        SignalJammer.SignalJammerBuild jamRss = placePowered(blkJammer, Team.crux, 43, 110);
+        jamRss.x = 28 * 8f + 14.8f * 8f;
+        jamRss.y = 110 * 8f;
+        jamRss.jamChannel = 4;
+        SignalJammer.markDirty();
+        float gRss = SignalChannel.groundEffAt(Team.sharded, "R001", 28 * 8f, 110 * 8f);
+        float sRss = SatelliteManager.satelliteStrengthAt(Team.sharded, "R001", 28 * 8f, 110 * 8f);
+        float combRss = (float) Math.sqrt((double) gRss * gRss + (double) sRss * sRss);
+        String pickedRss = silicon.util.SignalAutoBind.pickForRelay(Team.sharded, 28 * 8f, 110 * 8f);
+        check("SignalAutoBind.pickForRelay 使用 RSS 合成：单路均低于 3.3、合成 > 3.3 时正确选中 R001",
+                gRss > 0f && gRss < SignalRelay.FORWARD_THRESHOLD
+                        && sRss > 0f && sRss < SignalRelay.FORWARD_THRESHOLD
+                        && combRss > SignalRelay.FORWARD_THRESHOLD
+                        && "R001".equals(pickedRss),
+                "g=" + gRss + " s=" + sRss + " rss=" + combRss + " picked=" + pickedRss);
+        jamRss.kill();
+        satRssGeo.kill();
+
+        // ---------------------------------------------------------------------
+        // 场景 12：H 键信号视角六项优化（滞回缩放、锁定/信道筛选、光标探针、3.3 中继阈值区分、视口预裁剪等价）
+        // ---------------------------------------------------------------------
+        System.out.println("\n[12] H 键信号视角：滞回缩放、锁定/信道筛选、光标探针与视口预裁剪");
+
+        // 12a) 缩放滞回（560 / 640）避免 600px 阈值闪屏
+        check("缩放滞回：数字模式下 639 保持数字、640 切范围；范围模式下 561 保持范围、560 退数字",
+                !silicon.util.SignalOverlay.nextRangeMode(false, 600f)
+                        && !silicon.util.SignalOverlay.nextRangeMode(false, 639f)
+                        && silicon.util.SignalOverlay.nextRangeMode(false, 640f)
+                        && silicon.util.SignalOverlay.nextRangeMode(true, 600f)
+                        && silicon.util.SignalOverlay.nextRangeMode(true, 561f)
+                        && !silicon.util.SignalOverlay.nextRangeMode(true, 560f),
+                "hysteresis ok");
+
+        // 12b) 编码解析优先级（锁定 > 配置面板 > 悬停 > 自动）与锁定/信道开关切换
+        silicon.util.SignalOverlay.setLockedCode(null);
+        silicon.util.SignalOverlay.setFilterChannel(0);
+        silicon.util.SignalOverlay.toggleLockedCode("J001");
+        boolean lockOn = "J001".equals(silicon.util.SignalOverlay.lockedCode());
+        silicon.util.SignalOverlay.toggleLockedCode("J001");
+        boolean lockOff = silicon.util.SignalOverlay.lockedCode() == null;
+        silicon.util.SignalOverlay.toggleFilterChannel(5);
+        boolean chOn = silicon.util.SignalOverlay.filterChannel() == 5;
+        silicon.util.SignalOverlay.toggleFilterChannel(5);
+        boolean chOff = silicon.util.SignalOverlay.filterChannel() == 0;
+        check("编码优先级（锁定>配置>悬停>自动）与底部图例锁定/信道筛选开关正确",
+                "LOCK".equals(silicon.util.SignalOverlay.resolveViewCode("LOCK", "CFG1", "HOV1"))
+                        && "CFG1".equals(silicon.util.SignalOverlay.resolveViewCode(null, "CFG1", "HOV1"))
+                        && "HOV1".equals(silicon.util.SignalOverlay.resolveViewCode(null, null, "HOV1"))
+                        && silicon.util.SignalOverlay.resolveViewCode(null, null, null) == null
+                        && lockOn && lockOff && chOn && chOff,
+                "lock=" + lockOn + "/" + lockOff + " ch=" + chOn + "/" + chOff);
+
+        // 12c) 光标探针：强区可中继、13 格弱边缘不可中继、单信道过滤隔离、干扰盲区识别
+        silicon.util.SignalOverlay.ProbeResult pStrong = silicon.util.SignalOverlay.probeTile(
+                Team.sharded, 15 * 8f, 90 * 8f, "J001", 0);
+        boolean probeStrongOk = pStrong.totalEff > 90f && pStrong.channel == 5
+                && "J001".equals(pStrong.code) && pStrong.relayCapable && !pStrong.jammed && pStrong.groundEff > 90f;
+
+        silicon.util.SignalOverlay.ProbeResult pFilteredOut = silicon.util.SignalOverlay.probeTile(
+                Team.sharded, 15 * 8f, 90 * 8f, "J001", 2);
+        boolean probeFilterOk = pFilteredOut.totalEff == 0f && !pFilteredOut.jammed;
+
+        silicon.util.SignalOverlay.ProbeResult pWeakEdge = silicon.util.SignalOverlay.probeTile(
+                Team.sharded, 28 * 8f, 90 * 8f, "J001", 5);
+        boolean probeWeakOk = pWeakEdge.totalEff > 0f && pWeakEdge.totalEff <= SignalRelay.FORWARD_THRESHOLD
+                && !pWeakEdge.relayCapable && !pWeakEdge.jammed;
+
+        SignalJammer.SignalJammerBuild jamProbe = placePowered(blkJammer, Team.crux, 25, 90);
+        jamProbe.jamChannel = 5;
+        SignalJammer.markDirty();
+        silicon.util.SignalOverlay.ProbeResult pJammed = silicon.util.SignalOverlay.probeTile(
+                Team.sharded, 25 * 8f, 90 * 8f, "J001", 5);
+        boolean probeJamOk = pJammed.totalEff == 0f && pJammed.jammed && pJammed.interference > 50f;
+        jamProbe.kill();
+
+        check("光标探针：强区可中继、弱边缘(≤3.3)标弱信号、单信道筛选精准隔离、干扰盲区准确报干扰强度",
+                probeStrongOk && probeFilterOk && probeWeakOk && probeJamOk,
+                "strong=" + probeStrongOk + " filter=" + probeFilterOk
+                        + " weak=" + probeWeakOk + " jam=" + probeJamOk);
+
+        // 12d) 视口预裁剪与全量计算结果严格等价，且拓扑版本号在变更时递增
+        int revBefore = SignalChannel.topologyRevision();
+        SignalSource.markDirty();
+        int revAfter = SignalChannel.topologyRevision();
+        float[] fullEff = new float[SignalJammer.CHANNEL_MAX + 1];
+        float[] cullEff = new float[SignalJammer.CHANNEL_MAX + 1];
+        Building[] tmpSrc = new Building[SignalJammer.CHANNEL_MAX + 1];
+        String[] tmpCode = new String[SignalJammer.CHANNEL_MAX + 1];
+        SignalChannel.usableAll(Team.sharded, 15 * 8f, 90 * 8f, fullEff, tmpSrc, null, tmpCode, null);
+        SignalChannel.setOverlayBounds(Team.sharded, 10 * 8f, 85 * 8f, 20 * 8f, 95 * 8f);
+        try {
+            SignalChannel.usableAll(Team.sharded, 15 * 8f, 90 * 8f, cullEff, tmpSrc, null, tmpCode, null);
+        } finally {
+            SignalChannel.clearOverlayBounds();
+        }
+        check("视口预裁剪与全量 SINR 计算结果严格一致且拓扑版本号随变动自增",
+                revAfter > revBefore && Math.abs(fullEff[5] - cullEff[5]) < 1e-4f && cullEff[5] > 90f,
+                "rev=" + revBefore + "->" + revAfter + " full=" + fullEff[5] + " cull=" + cullEff[5]);
+
+        // ---------------------------------------------------------------------
+        // 场景 13：信号方块蓝图往返、自定义编码恢复、最干净信道选取与中继上游/可达判定
+        // ---------------------------------------------------------------------
+        System.out.println("\n[13] 信号方块蓝图 config 往返、自定义编码、最干净信道与中继上游连线");
+
+        // 13a) 蓝图/复制粘贴 config() 往返：SignalSource(channel) / SignalRelay(selectedSource) / SignalJammer(jamChannel)
+        SignalSource.SignalSourceBuild srcBp = placeSource(Team.sharded, 5, 5, "SRC1", 4);
+        SignalSource.SignalSourceBuild srcBpClone = placeSource(Team.sharded, 7, 5, "SRC2", 1);
+        srcBpClone.configured(null, srcBp.config());
+
+        SignalRelay.SignalRelayBuild relayBp = placePowered(blkRelay, Team.sharded, 9, 5);
+        relayBp.configured(null, "SRC1");
+        SignalRelay.SignalRelayBuild relayBpClone = placePowered(blkRelay, Team.sharded, 11, 5);
+        relayBpClone.configured(null, relayBp.config());
+        SignalRelay.SignalRelayBuild relayUnbound = placePowered(blkRelay, Team.sharded, 13, 5);
+        relayUnbound.selectedSource = null;
+
+        SignalJammer.SignalJammerBuild jamBp = placePowered(blkJammer, Team.sharded, 15, 5);
+        jamBp.configured(null, Integer.valueOf(3));
+        SignalJammer.SignalJammerBuild jamBpClone = placePowered(blkJammer, Team.sharded, 17, 5);
+        jamBpClone.configured(null, jamBp.config());
+
+        check("信号源/中继器/干扰器 config() 蓝图往返完整保留信道与绑定编码（未绑定中继返回 null）",
+                Integer.valueOf(4).equals(srcBp.config()) && srcBpClone.channel == 4
+                        && "SRC1".equals(relayBp.config()) && "SRC1".equals(relayBpClone.selectedSource)
+                        && relayUnbound.config() == null
+                        && Integer.valueOf(3).equals(jamBp.config()) && jamBpClone.jamChannel == 3,
+                "srcCh=" + srcBpClone.channel + " relay=" + relayBpClone.selectedSource
+                        + " unbound=" + relayUnbound.config() + " jamCh=" + jamBpClone.jamChannel);
+
+        // 13b) 信号源自定义 4 位编码（合法生效并立即触发上行门控恢复，非法串被拒绝）
+        srcBpClone.configured(null, "MAIN");
+        boolean validApplied = srcBpClone.signal != null && "MAIN".equals(srcBpClone.signal.name)
+                && SignalChannel.hasLiveSource(Team.sharded, "MAIN");
+        srcBpClone.configured(null, "bad!"); // 非法编码不得覆盖
+        boolean invalidRejected = srcBpClone.signal != null && "MAIN".equals(srcBpClone.signal.name);
+        check("信号源支持自定义 4 位合法编码（如 MAIN）并拒绝非法输入",
+                validApplied && invalidRejected,
+                "applied=" + validApplied + " rejected=" + invalidRejected);
+
+        // 13c) 最干净信道选取：干扰器压制信道 1、2 时，信道 5 零干扰（且排除自身）
+        SignalSource.SignalSourceBuild srcClean = placeSource(Team.sharded, 60, 15, "CLN1", 1);
+        SignalJammer.SignalJammerBuild jamC1 = placePowered(blkJammer, Team.crux, 62, 15);
+        jamC1.jamChannel = 1;
+        SignalJammer.SignalJammerBuild jamC2 = placePowered(blkJammer, Team.crux, 62, 17);
+        jamC2.jamChannel = 2;
+        SignalJammer.markDirty();
+        int cleanest = SignalChannel.cleanestChannel(Team.sharded, srcClean.x, srcClean.y, srcClean);
+        check("SignalChannel.cleanestChannel 避开 1/2 信道直接干扰与 3/4 邻道泄漏，精准推荐信道 5",
+                cleanest == 5, "cleanest=" + cleanest);
+        jamC1.kill();
+        jamC2.kill();
+
+        // 13d) 中继器可达性判定与上游发射机查找（先移除同信道干扰测试建筑，隔离校验 SRC1 可达性）
+        srcBpClone.kill();
+        jamBp.kill();
+        jamBpClone.kill();
+        float reachNear = SignalRelay.SignalRelayBuild.inboundCombinedAt(Team.sharded, "SRC1", 9 * 8f, 5 * 8f);
+        float reachFar = SignalRelay.SignalRelayBuild.inboundCombinedAt(Team.sharded, "SRC1", 50 * 8f, 5 * 8f);
+        Building upFound = silicon.util.SignalOverlay.findRelayUpstream(Team.sharded, relayBp);
+        check("中继器入站合成可达判定准确且 findRelayUpstream 精准定位上游信号源",
+                reachNear > SignalRelay.FORWARD_THRESHOLD && reachFar == 0f && upFound == srcBp,
+                "near=" + reachNear + " far=" + reachFar + " up=" + upFound);
+
+        srcBp.kill();
+        srcClean.kill();
+        relayBp.kill();
+        relayBpClone.kill();
+        relayUnbound.kill();
+
+        // ---------------------------------------------------------------------
         // 汇总
         // ---------------------------------------------------------------------
         System.out.println("\n=== 多队伍实测结果: 通过 " + passed + " / 失败 " + failed + " ===");

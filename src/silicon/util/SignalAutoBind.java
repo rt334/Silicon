@@ -175,7 +175,7 @@ public final class SignalAutoBind {
             String code = sb.signal.name;
             float gEff = SignalChannel.groundEffAt(team, code, x, y);
             float sEff = SatelliteManager.satelliteStrengthAt(team, code, x, y);
-            float eff = Math.max(gEff, sEff);
+            float eff = (float) Math.sqrt((double) gEff * gEff + (double) sEff * sEff);
             if (eff > bestEff) {
                 bestEff = eff;
                 bestCode = code;

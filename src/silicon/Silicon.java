@@ -113,6 +113,8 @@ public class Silicon extends Mod {
         Events.on(EventType.WorldLoadEvent.class, e -> {
             SignalSource.markDirty();
             SignalRelay.markDirty();
+            silicon.world.blocks.signal.SignalJammer.markDirty();
+            silicon.world.blocks.signal.SignalDetector.markDirty();
             // 诊断：世界加载探针（不依赖是否已发射卫星）——用来区分"世界没加载"与"加载了但没有卫星"
             silicon.util.LoicWeapon.diagWorldLoaded();
             // 名册↔卫星实体对账：存档读入时 WorldLoadEvent 早于单位读入（readMap→endMapLoad→readEntities），
@@ -133,6 +135,16 @@ public class Silicon extends Mod {
                 // 中继器不会再有变化事件，必须全量发一次，否则客机 H 键覆盖缺中继器级联段）
                 for (SignalRelay.SignalRelayBuild rb : SignalRelay.allRelays(e.player.team())) {
                     Call.tileConfig(e.player, rb, rb.active);
+                }
+                // 补发该队当前处于定时发射倒计时状态的控制台排程（同队隔离，不泄漏给敌队）
+                if (e.player.con != null) {
+                    for (mindustry.gen.Building b : mindustry.gen.Groups.build) {
+                        if (b instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb
+                                && cb.team == e.player.team() && cb.scheduleActive) {
+                            Call.clientPacketReliable(e.player.con, "sat-schedule-sync",
+                                    cb.encodeScheduleSync(silicon.world.blocks.satellite.SatelliteConsole.ABORT_NONE));
+                        }
+                    }
                 }
             }
             // PowerProtector 无全局静态状态，数据随存档保存，无需重置
@@ -155,7 +167,7 @@ public class Silicon extends Mod {
                 // 理由：它们在限流之前（限流需要 cb，而 cb 要先解析出 tile），改造客户端可用
                 // 畸形包或"有效坐标但不指向控制台"的包高频刷屏，把每包一条日志变成绕过 0.5s
                 // 窗口的日志放大。合法客户端根本不会走到这里，所以不给线索也不影响排查。
-                if (parts.length != 3) {
+                if (parts.length != 3 && parts.length != 7) {
                     // 所有失败路径都必须回包,否则请求方 UI 一直等待
                     Call.clientPacketReliable(p.con, "sat-result", "fail");
                     return;
@@ -219,8 +231,22 @@ public class Silicon extends Mod {
                 // （launch 首行即返回 LAUNCH_NO_HUB）——把同步时序问题伪装成"没绑中枢/无信号"。
                 // cb 就在手里，直接用它的真值。见 SatelliteConsole.launch 的注释（同一个约定）。
                 String effSig = (sig == null || sig.isEmpty()) ? cb.selectedSignal : sig;
+                SatelliteManager.LaunchPlan plan = null;
+                if (parts.length == 7 && Integer.parseInt(parts[3].trim()) != 0) {
+                    float tx = Float.parseFloat(parts[4].trim());
+                    float ty = Float.parseFloat(parts[5].trim());
+                    int corridor = SatelliteManager.clampCorridor(Integer.parseInt(parts[6].trim()));
+                    if (!Float.isNaN(tx) && !Float.isNaN(ty) && !Float.isInfinite(tx) && !Float.isInfinite(ty)) {
+                        float worldW = world == null ? tx : Math.max(8f, world.unitWidth());
+                        float worldH = world == null ? ty : Math.max(8f, world.unitHeight());
+                        plan = SatelliteManager.LaunchPlan.immediate(
+                                arc.math.Mathf.clamp(tx, 0f, worldW),
+                                arc.math.Mathf.clamp(ty, 0f, worldH),
+                                corridor);
+                    }
+                }
                 int result = SatelliteManager.launch(p.team(),
-                        (effSig == null || effSig.isEmpty()) ? null : effSig, orbit, cb.x, cb.y);
+                        (effSig == null || effSig.isEmpty()) ? null : effSig, orbit, cb.x, cb.y, plan);
                 if (result != SatelliteManager.LAUNCH_OK) {
                     Call.clientPacketReliable(p.con, "sat-result", String.valueOf(result));
                 }
@@ -463,6 +489,62 @@ public class Silicon extends Mod {
             }
         });
 
+        // 定时/TOT 发射排程请求（客机 → 服务器）：格式 "tx,ty|arm(1/0)|orbit|hasTarget|targetX|targetY|corridor|timingMode|delaySec"
+        netServer.addPacketHandler("sat-schedule", (p, data) -> {
+            try {
+                String[] parts = data.split("\\|", -1);
+                if (parts.length != 9) return;
+                String[] xy = parts[0].split(",");
+                if (xy.length != 2) return;
+                mindustry.world.Tile tile = world.tile(
+                        Integer.parseInt(xy[0].trim()), Integer.parseInt(xy[1].trim()));
+                if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb)) {
+                    return;
+                }
+                if (cb.team != p.team() || !cb.enabled) return;
+                boolean arm = Integer.parseInt(parts[1].trim()) != 0;
+                if (!arm) {
+                    cb.cancelScheduleAuthority(silicon.world.blocks.satellite.SatelliteConsole.ABORT_MANUAL);
+                    return;
+                }
+                int orbit = Integer.parseInt(parts[2].trim());
+                boolean hasTarget = Integer.parseInt(parts[3].trim()) != 0;
+                float tx = Float.parseFloat(parts[4].trim());
+                float ty = Float.parseFloat(parts[5].trim());
+                int corridor = Integer.parseInt(parts[6].trim());
+                int timingMode = Integer.parseInt(parts[7].trim());
+                float delaySec = Float.parseFloat(parts[8].trim());
+                cb.armSchedule(hasTarget, tx, ty, corridor, timingMode, delaySec, orbit);
+            } catch (Exception ex) {
+                SiliconLog.err("sat-schedule: handler error", ex);
+            }
+        });
+
+        // LOIC 目标优先教范切换请求（客机 → 服务器）：格式 "tx,ty|unitId(-1=全队)|priority(0..2)"
+        netServer.addPacketHandler("sat-loic-prio", (p, data) -> {
+            try {
+                String[] parts = data.split("\\|", -1);
+                if (parts.length != 3) return;
+                String[] xy = parts[0].split(",");
+                if (xy.length != 2) return;
+                mindustry.world.Tile tile = world.tile(
+                        Integer.parseInt(xy[0].trim()), Integer.parseInt(xy[1].trim()));
+                if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb)) {
+                    return;
+                }
+                if (cb.team != p.team() || !cb.enabled) return;
+                int unitId = Integer.parseInt(parts[1].trim());
+                int prio = silicon.util.LoicWeapon.clampPriority(Integer.parseInt(parts[2].trim()));
+                if (unitId < 0) {
+                    SatelliteManager.setAllLoicPriority(p.team(), prio);
+                } else {
+                    SatelliteManager.setLoicPriority(p.team(), unitId, prio);
+                }
+            } catch (Exception ex) {
+                SiliconLog.err("sat-loic-prio: handler error", ex);
+            }
+        });
+
         // 多人暂停的服务端包处理器：必须注册在 init()——dedicated 服务器只触发 ServerLoadEvent、
         // 不触发 ClientLoadEvent，原先注册在 ClientLoadEvent 里时这四个处理器在专属服务器上
         // 永远不会生效（与 sat-launch 同因，故移到同一位置）
@@ -660,6 +742,33 @@ public class Silicon extends Mod {
                 } catch (NumberFormatException ignoredBadTarget) {
                 }
             }));
+            // 定时/TOT 排程同步（服务器 → 同队客机）
+            netClient.addPacketHandler("sat-schedule-sync", s -> Core.app.post(() ->
+                    silicon.world.blocks.satellite.SatelliteConsole.applyScheduleSync(s)));
+            // 高价值卫星被动 ECM 诱饵爆闪特效与客机拦截塔失锁镜像（服务器 → 全员客机）：格式 "x|y[|unitId]"
+            netClient.addPacketHandler("sat-ecm-fx", s -> Core.app.post(() -> {
+                try {
+                    String[] f = s.split("\\|", -1);
+                    if (f.length < 2) return;
+                    silicon.util.SatelliteLaunchVfx.triggerEcmFx(
+                            Float.parseFloat(f[0].trim()),
+                            Float.parseFloat(f[1].trim()));
+                    if (f.length >= 3) {
+                        int uid = Integer.parseInt(f[2].trim());
+                        mindustry.gen.Unit u = mindustry.gen.Groups.unit.getByID(uid);
+                        if (u != null) {
+                            for (mindustry.gen.Building b : mindustry.gen.Groups.build) {
+                                if (b instanceof silicon.world.blocks.defense.AsatInterceptor.AsatInterceptorBuild ab
+                                        && ab.target == u) {
+                                    ab.lockTimer = 0f;
+                                    ab.ecmBlindTimer = SatelliteManager.ECM_BLIND_TICKS;
+                                }
+                            }
+                        }
+                    }
+                } catch (NumberFormatException ignoredBadEcm) {
+                }
+            }));
             // 发射失败反馈（服务器 → 请求者）
             netClient.addPacketHandler("sat-result", s -> Core.app.post(() -> {
                 if (s.equals("disabled")) {
@@ -713,10 +822,13 @@ public class Silicon extends Mod {
                     String time = String.valueOf((long) Time.time);
                     Call.serverPacketReliable("pause", time);
                     Vars.pause = new Vars.Pause(time);
-                } else if (!Vars.pause.complete && Time.time - Float.parseFloat(Vars.pause.time) > 60f) {
-                    String time = String.valueOf((long) Time.time);
-                    Call.serverPacketReliable("pause", time);
-                    Vars.pause = new Vars.Pause(time);
+                } else if (!Vars.pause.complete && Vars.pause.time != null && !Vars.pause.time.isEmpty()) {
+                    float sentAt = Float.parseFloat(Vars.pause.time);
+                    if (Time.time - sentAt > 60f * 60f || Time.time < sentAt) {
+                        String time = String.valueOf((long) Time.time);
+                        Call.serverPacketReliable("pause", time);
+                        Vars.pause = new Vars.Pause(time);
+                    }
                 }
             }
         });

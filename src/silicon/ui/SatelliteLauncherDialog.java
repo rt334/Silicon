@@ -416,7 +416,7 @@ public class SatelliteLauncherDialog extends BaseDialog {
         btn.margin(8f);
         btn.left();
 
-        UnitType unitType = SatelliteUnits.typeFor(type, SatelliteConsole.ORBIT_LEO);
+        UnitType unitType = SatelliteUnits.typeFor(SatelliteConsole.ORBIT_LEO, type);
         if (unitType != null && unitType.uiIcon != null && unitType.uiIcon.found()) {
             btn.add(new Image(unitType.uiIcon)).size(34f).padRight(8f);
         }
@@ -735,7 +735,7 @@ public class SatelliteLauncherDialog extends BaseDialog {
             // 卫星中心预览（贴图优先，缺失时程序化兜底）
             float pulse = launcher.produced ? (0.85f + 0.15f * Mathf.sin(Time.time * 0.08f)) : 1f;
             float iconSize = baseR * 1.15f;
-            UnitType ut = SatelliteUnits.typeFor(shownType, SatelliteConsole.ORBIT_LEO);
+            UnitType ut = SatelliteUnits.typeFor(SatelliteConsole.ORBIT_LEO, shownType);
             TextureRegion reg = ut == null ? null : (ut.fullIcon != null && ut.fullIcon.found() ? ut.fullIcon : ut.uiIcon);
             if (reg != null && reg.found()) {
                 float rwTex = Math.max(1f, reg.width);

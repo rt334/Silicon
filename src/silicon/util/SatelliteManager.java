@@ -93,6 +93,128 @@ public class SatelliteManager {
         }
     }
 
+    /** 自定义切入走廊（目标点过境航向：东北/东南/西北/西南） */
+    public static final int CORRIDOR_NE = 0;
+    public static final int CORRIDOR_SE = 1;
+    public static final int CORRIDOR_NW = 2;
+    public static final int CORRIDOR_SW = 3;
+    public static final int CORRIDOR_COUNT = 4;
+    /** 非 GEO 定制发射最小入轨飞临前置（秒）：禁止骑脸空降，保证敌方定位器/拦截塔有合理反应窗口 */
+    public static final float MIN_LEAD_SEC = 8f;
+    /** 高价值卫星被动自动电子诱饵（ECM 箔条）冷却时间（tick；45 秒） */
+    public static final float ECM_COOLDOWN_TICKS = 45f * 60f;
+    /** 被动电子诱饵触发后使锁定中的 ASAT 拦截塔失锁致盲时长（tick；3.5 秒） */
+    public static final float ECM_BLIND_TICKS = 3.5f * 60f;
+
+    /** 各轨道 TOT 标准入轨飞临前置时长（秒）：既不提前太久暴露，也留足合理飞临切入段 */
+    public static float standardLeadSec(int orbit) {
+        switch (orbit) {
+            case SatelliteConsole.ORBIT_MEO: return 30f;
+            case SatelliteConsole.ORBIT_SSO: return 16f;
+            case SatelliteConsole.ORBIT_GEO: return 0f;
+            default: return 20f; // LEO
+        }
+    }
+
+    /** 立即发射+已选目标点时的默认上游入轨前置（秒），强制不小于 MIN_LEAD_SEC */
+    public static float immediateLeadSec(int orbit) {
+        if (orbit == SatelliteConsole.ORBIT_GEO) return 0f;
+        return Math.max(MIN_LEAD_SEC, standardLeadSec(orbit) * 0.6f);
+    }
+
+    /** 某颗在轨卫星是否具备被动自动电子诱饵（MEO / GEO / LOIC 具备，低成本 LEO 信号星不具备） */
+    public static boolean hasPassiveEcm(SatelliteRecord r) {
+        if (r == null) return false;
+        return r.type == SatelliteLauncher.TYPE_ION
+                || r.orbit == SatelliteConsole.ORBIT_MEO
+                || r.orbit == SatelliteConsole.ORBIT_GEO;
+    }
+
+    /** 发射轨道定制计划（可选：为 null 或 !hasTarget 时走现版发射中枢就近入轨） */
+    public static class LaunchPlan {
+        public boolean hasTarget = false;
+        public float targetX = Float.NaN;
+        public float targetY = Float.NaN;
+        public int corridor = CORRIDOR_NE;
+        /** 入轨飞临前置（秒；<=0 时按 immediateLeadSec 自动选取） */
+        public float leadSec = 0f;
+
+        public LaunchPlan() {
+        }
+
+        public LaunchPlan(float targetX, float targetY, int corridor, float leadSec) {
+            this.hasTarget = Float.isFinite(targetX) && Float.isFinite(targetY);
+            this.targetX = targetX;
+            this.targetY = targetY;
+            this.corridor = clampCorridor(corridor);
+            this.leadSec = leadSec;
+        }
+
+        /** 立即自定义发射规划（自动使用该轨道立即发射前置时长） */
+        public static LaunchPlan immediate(float targetX, float targetY, int corridor) {
+            return new LaunchPlan(targetX, targetY, corridor, 0f);
+        }
+
+        /** 指定过顶前置时长的自定义发射规划（定时/TOT 发射使用） */
+        public static LaunchPlan custom(float targetX, float targetY, int corridor, float leadSec) {
+            return new LaunchPlan(targetX, targetY, corridor, leadSec);
+        }
+    }
+
+    /** 夹取过顶走廊编号到 [CORRIDOR_NE, CORRIDOR_SW] */
+    public static int clampCorridor(int corridor) {
+        return Math.max(CORRIDOR_NE, Math.min(CORRIDOR_SW, corridor));
+    }
+
+    /** TOT 准点抵顶可行性与倒计时解算结果 */
+    public static class TotSchedule {
+        public boolean feasible;
+        public float launchWaitSec;
+        public float leadSec;
+        public float minFeasibleTotSec;
+    }
+
+    /** 按轨道与期望过顶秒数求 TOT 排程（不依赖具体目标点，供控制台校验最小前置约束） */
+    public static TotSchedule solveTotSchedule(int orbit, float totSec, float worldW, float worldH) {
+        TotSchedule out = new TotSchedule();
+        if (orbit == SatelliteConsole.ORBIT_GEO) {
+            out.minFeasibleTotSec = SatelliteConsole.MIN_DELAY_SEC;
+            out.feasible = totSec >= out.minFeasibleTotSec - 1e-3f;
+            out.launchWaitSec = Math.max(0f, totSec);
+            out.leadSec = 0f;
+            return out;
+        }
+        out.minFeasibleTotSec = MIN_LEAD_SEC;
+        if (totSec < MIN_LEAD_SEC - 1e-3f) {
+            out.feasible = false;
+            out.launchWaitSec = 0f;
+            out.leadSec = MIN_LEAD_SEC;
+            return out;
+        }
+        out.feasible = true;
+        float stdLead = standardLeadSec(orbit);
+        if (totSec > stdLead) {
+            out.launchWaitSec = totSec - stdLead;
+            out.leadSec = stdLead;
+        } else {
+            out.launchWaitSec = 0f;
+            out.leadSec = totSec;
+        }
+        return out;
+    }
+
+    /** 目标点过境走廊与 TOT 准点抵顶的解析解（零分配复用输出） */
+    public static class OrbitSolution {
+        public float uHit;
+        public float uLaunch;
+        public float waveOffset;
+        public byte orbitDir = 1;
+        public float geoX = Float.NaN;
+        public float geoY = Float.NaN;
+        public float waitSec;
+        public float leadSec;
+    }
+
     /** 在轨卫星记录：卫星语义的自定义数据载体 */
     public static class SatelliteRecord {
         /** 卫星实体 id（名册与实体按此关联；实体 id 随存档持久化） */
@@ -106,8 +228,17 @@ public class SatelliteManager {
         /** 卫星类型（SatelliteLauncher.TYPE_SIGNAL / TYPE_ION）：发射时由中枢的所选种类固化。
          *  与轨道**正交**，所以必须单独存——此前只能用"轨道==SSO"近似判断种类，会算错。 */
         public int type = SatelliteLauncher.TYPE_SIGNAL;
-        /** 轨道相位（rad，世界时间 0 时刻的轨道角）——保存时推进到当前时刻，读档续接不跳位 */
+        /** 轨道相位（扫描进度 u；GEO 未自定义坐标时为定点方位角）——自累加存档字段，读档续接不跳位 */
         public float phase;
+        /** v6: 正弦轴相位偏移（弧度 rad；0 = 现版默认波形） */
+        public float waveOffset = 0f;
+        /** v6: 主轴巡航方向（+1 顺行，-1 逆行；旧档默认 +1） */
+        public byte orbitDir = 1;
+        /** v6: GEO 自定义定点世界坐标（NaN = 回退现版图心小环） */
+        public float geoX = Float.NaN;
+        public float geoY = Float.NaN;
+        /** v6: 被动自动电子诱饵剩余冷却（tick；0 = 就绪） */
+        public float ecmCooldown = 0f;
         /**
          * LOIC 弹药（浮点，连续恢复）。只有 {@link SatelliteLauncher#TYPE_ION} 卫星有意义。
          * <p>
@@ -119,6 +250,8 @@ public class SatelliteManager {
         public boolean loicAutoFire = true;
         /** LOIC 是否攻击低轨卫星（关掉则只打地面建筑）。默认开。 */
         public boolean loicAttackSats = true;
+        /** v6: LOIC 自动索敌优先策略（0=常规 / 1=反防空与电子战 SEAD / 2=优先反星） */
+        public int loicPriority = LoicWeapon.PRIO_NORMAL;
         /** v5: LOIC 手动点名模式（0=无，1=地面坐标，2=敌星 unitId） */
         public int loicManualMode = LoicWeapon.MANUAL_NONE;
         /** v5: LOIC 手动标定地面坐标（世界像素） */
@@ -198,6 +331,7 @@ public class SatelliteManager {
         LoicWeapon.clear();     // 清空旧局内存状态表（读档时后续由 SatelliteConsole v5 存档块恢复名册再懒加载）
         SatelliteAlerts.clear(); // 清空旧局告警节流冷却与计数
         SatelliteTrajectory.clearPins(); // 清空旧局钉选轨迹，避免跨图残留 unitId
+        SignalChannel.clearGrace(); // 清空旧局 18s 上行应急维持窗口
     }
 
     /** 世界加载完成后对账（WorldLoadEvent + app.post 延迟一拍 + 控制器节流兜底）。
@@ -372,25 +506,46 @@ public class SatelliteManager {
     public static void restoreRecord(Team team, int unitId, int channel, int orbit, String code, float phase, int type,
                                      float loicAmmo, boolean loicAutoFire, boolean loicAttackSats,
                                      int loicManualMode, float loicManualX, float loicManualY, int loicManualUnitId) {
+        restoreRecord(team, unitId, channel, orbit, code, phase, type,
+                loicAmmo, loicAutoFire, loicAttackSats,
+                loicManualMode, loicManualX, loicManualY, loicManualUnitId,
+                0f, (byte) 1, Float.NaN, Float.NaN, 0f, LoicWeapon.PRIO_NORMAL);
+    }
+
+    /**
+     * 恢复一条名册记录（SatelliteConsole 存档块 v6 读入时调用；含自定义轨道参数、ECM 冷却与 LOIC 优先策略）。
+     */
+    public static void restoreRecord(Team team, int unitId, int channel, int orbit, String code, float phase, int type,
+                                     float loicAmmo, boolean loicAutoFire, boolean loicAttackSats,
+                                     int loicManualMode, float loicManualX, float loicManualY, int loicManualUnitId,
+                                     float waveOffset, byte orbitDir, float geoX, float geoY,
+                                     float ecmCooldown, int loicPriority) {
         if (recordOf(unitId) != null) return;
         SatelliteRecord r = new SatelliteRecord();
         r.unitId = unitId;
-        // 读档入口同样是"不可信数据"：SatelliteConsole.read 的注释承诺过"损坏/被篡改的存档不能让读档
-        // 陷入长循环"，字段同样要夹取，否则畸形值会经 scanX/scanY → unit.set() 传播（phase = NaN/Inf
-        // 会让该卫星覆盖永久为 0 且绘制异常），或让 code 里的分隔符打断 sat-state 广播串、把客机名册打空。
         String c = (code == null || code.isEmpty()) ? null : code;
         if (c != null && !silicon.world.meta.Signal.isValidCode(c)) c = null;
         r.code = c;
         r.channel = (channel == -1) ? -1 : Mathf.clamp(channel, 1, SignalJammer.CHANNEL_MAX);
         r.orbit = (orbit >= 0 && orbit < SatelliteConsole.ORBIT_COUNT) ? orbit : SatelliteConsole.ORBIT_LEO;
-        // 类型**按有效性夹取**：只有信号卫星与离子炮是合法类型。旧存档里可能残留编号 1
-        //（已删除的测试卫星）或越界值，一律归为信号卫星，避免在轨列表/武器判定/轨道允许性跟着错。
         r.type = SatelliteLauncher.isValidType(type) ? type : SatelliteLauncher.TYPE_SIGNAL;
-        r.phase = (Float.isFinite(phase)) ? phase - (float) Math.floor(phase) : 0f;
-        // LOIC 状态同样是不可信数据：夹取到合法区间，避免畸形存档把弹药搞成 NaN/负数（UI 与开火判定会跟着坏）
+        // 保留整数圈信息（不强制截断到 [0,1)）：避免波相位 (1+δ)*u 在读档瞬间因丢失整数圈导致正弦位置跳变！
+        // 若超过极端大值再做安全归零。
+        r.phase = (Float.isFinite(phase) && Math.abs(phase) < 1e6f) ? phase : 0f;
+        r.waveOffset = Float.isFinite(waveOffset) ? normalizeRad(waveOffset) : 0f;
+        r.orbitDir = (orbitDir < 0) ? (byte) -1 : (byte) 1;
+        if (Float.isFinite(geoX) && Float.isFinite(geoY)) {
+            r.geoX = geoX;
+            r.geoY = geoY;
+        } else {
+            r.geoX = Float.NaN;
+            r.geoY = Float.NaN;
+        }
+        r.ecmCooldown = Float.isFinite(ecmCooldown) ? Mathf.clamp(ecmCooldown, 0f, ECM_COOLDOWN_TICKS) : 0f;
         r.loicAmmo = Float.isFinite(loicAmmo) ? Mathf.clamp(loicAmmo, 0f, 999f) : 5f;
         r.loicAutoFire = loicAutoFire;
         r.loicAttackSats = loicAttackSats;
+        r.loicPriority = LoicWeapon.clampPriority(loicPriority);
         if (loicManualMode == LoicWeapon.MANUAL_GROUND
                 && Float.isFinite(loicManualX) && Float.isFinite(loicManualY)) {
             r.loicManualMode = LoicWeapon.MANUAL_GROUND;
@@ -494,34 +649,174 @@ public class SatelliteManager {
         return r.phase;
     }
 
-    /** 纯函数重载：指定图宽与正弦轴内缩的星下点 X（供轨迹采样、入轨计算与单测共用） */
+    /** 将弧度归一化至 [-π, π] */
+    public static float normalizeRad(float rad) {
+        if (!Float.isFinite(rad)) return 0f;
+        float r = rad % Mathf.PI2;
+        if (r > Mathf.PI) r -= Mathf.PI2;
+        if (r < -Mathf.PI) r += Mathf.PI2;
+        return r;
+    }
+
+    /** 按记录计算覆盖半径：自定义定点 GEO 按距最远角点距离保证全图无盲区 */
+    public static float coverageRadius(SatelliteRecord r) {
+        if (r == null) return coverageRadius(SatelliteConsole.ORBIT_LEO);
+        if (r.orbit == SatelliteConsole.ORBIT_GEO && Float.isFinite(r.geoX) && Float.isFinite(r.geoY)
+                && Vars.world != null && Vars.world.unitWidth() > 0 && Vars.world.unitHeight() > 0) {
+            float w = Vars.world.unitWidth(), h = Vars.world.unitHeight();
+            float gx = geoX(r, w, h), gy = geoY(r, w, h);
+            float dx = Math.max(gx, w - gx);
+            float dy = Math.max(gy, h - gy);
+            return (float) Math.sqrt(dx * dx + dy * dy) + 16f;
+        }
+        return coverageRadius(r.orbit);
+    }
+
+    /** 纯函数重载（默认波偏 0）：指定图宽与正弦轴内缩的星下点 X */
     public static float scanXAt(int orbit, float u, float worldW, float inset) {
+        return scanXAt(orbit, u, 0f, worldW, inset);
+    }
+
+    /** 广义星下点 X（含正弦相位偏移 waveOffset）：LEO/MEO 主轴回绕，SSO 东西摆动 */
+    public static float scanXAt(int orbit, float u, float waveOffset, float worldW, float inset) {
         if (orbit == SatelliteConsole.ORBIT_SSO) {
             float amp = Math.max(worldW / 2f - inset, SCAN_MARGIN);
-            return worldW / 2f + amp * Mathf.sin((1f + SCAN_DRIFT) * u * Mathf.PI2);
+            return worldW / 2f + amp * Mathf.sin((1f + SCAN_DRIFT) * u * Mathf.PI2 + waveOffset);
         }
         return (u - (float) Math.floor(u)) * worldW;
     }
 
-    /** 纯函数重载：指定图高与正弦轴内缩的星下点 Y（供轨迹采样、入轨计算与单测共用） */
+    /** 纯函数重载（默认波偏 0）：指定图高与正弦轴内缩的星下点 Y */
     public static float scanYAt(int orbit, float u, float worldH, float inset) {
+        return scanYAt(orbit, u, 0f, worldH, inset);
+    }
+
+    /** 广义星下点 Y（含正弦相位偏移 waveOffset）：SSO 主轴回绕，LEO/MEO 南北摆动 */
+    public static float scanYAt(int orbit, float u, float waveOffset, float worldH, float inset) {
         if (orbit == SatelliteConsole.ORBIT_SSO) {
             return (u - (float) Math.floor(u)) * worldH;
         }
         float amp = Math.max(worldH / 2f - inset, SCAN_MARGIN);
-        return worldH / 2f + amp * Mathf.sin((1f + SCAN_DRIFT) * u * Mathf.PI2);
+        return worldH / 2f + amp * Mathf.sin((1f + SCAN_DRIFT) * u * Mathf.PI2 + waveOffset);
     }
 
-    /** GEO 定点悬停 X（纯函数：方位角 phase 对应的距图心 0.05 短半轴悬停点） */
+    /** GEO 定点悬停 X（旧图心环纯函数） */
     public static float geoX(float phase, float worldW, float worldH) {
         float az = phase * Mathf.PI2, r0 = Math.min(worldW, worldH) * 0.5f * 0.05f;
         return worldW * 0.5f + Mathf.cos(az) * r0;
     }
 
-    /** GEO 定点悬停 Y（纯函数：方位角 phase 对应的距图心 0.05 短半轴悬停点） */
+    /** GEO 定点悬停 Y（旧图心环纯函数） */
     public static float geoY(float phase, float worldW, float worldH) {
         float az = phase * Mathf.PI2, r0 = Math.min(worldW, worldH) * 0.5f * 0.05f;
         return worldH * 0.5f + Mathf.sin(az) * r0;
+    }
+
+    /** GEO 记录悬停 X：优先采用自定义定点坐标，否则回退图心小环 */
+    public static float geoX(SatelliteRecord r, float worldW, float worldH) {
+        if (r != null && Float.isFinite(r.geoX) && Float.isFinite(r.geoY)) {
+            float margin = Math.min(24f, Math.min(worldW, worldH) * 0.05f);
+            return Mathf.clamp(r.geoX, margin, Math.max(margin, worldW - margin));
+        }
+        return geoX(r == null ? 0f : r.phase, worldW, worldH);
+    }
+
+    /** GEO 记录悬停 Y：优先采用自定义定点坐标，否则回退图心小环 */
+    public static float geoY(SatelliteRecord r, float worldW, float worldH) {
+        if (r != null && Float.isFinite(r.geoX) && Float.isFinite(r.geoY)) {
+            float margin = Math.min(24f, Math.min(worldW, worldH) * 0.05f);
+            return Mathf.clamp(r.geoY, margin, Math.max(margin, worldH - margin));
+        }
+        return geoY(r == null ? 0f : r.phase, worldW, worldH);
+    }
+
+    /**
+     * 解析求解目标点过境走廊（纯函数 O(1)，零迭代）：
+     * 给定目标坐标 (targetX, targetY)、切入走廊 (NE/SE/NW/SW) 与入轨飞临前置时长 requestedLeadSec，
+     * 精确求出波偏 waveOffset、巡航方向 orbitDir、过境相位 uHit 与入轨起始相位 uLaunch。
+     */
+    public static void solveCorridor(int orbit, float targetX, float targetY, int corridor,
+                                     float worldW, float worldH, float inset, float requestedLeadSec,
+                                     OrbitSolution out) {
+        if (out == null) return;
+        float w = Math.max(16f, worldW), h = Math.max(16f, worldH);
+        if (orbit == SatelliteConsole.ORBIT_GEO) {
+            float margin = Math.min(24f, Math.min(w, h) * 0.05f);
+            out.geoX = Mathf.clamp(targetX, margin, Math.max(margin, w - margin));
+            out.geoY = Mathf.clamp(targetY, margin, Math.max(margin, h - margin));
+            out.uHit = Mathf.atan2(out.geoX - w * 0.5f, out.geoY - h * 0.5f) / Mathf.PI2;
+            out.uLaunch = out.uHit;
+            out.waveOffset = 0f;
+            out.orbitDir = 1;
+            out.leadSec = 0f;
+            out.waitSec = 0f;
+            return;
+        }
+        int c = Mathf.clamp(corridor, CORRIDOR_NE, CORRIDOR_SW);
+        float k = Mathf.PI2 * (1f + SCAN_DRIFT);
+        byte dir;
+        boolean ascendingTheta;
+        float uHit;
+        float s;
+        if (orbit == SatelliteConsole.ORBIT_SSO) {
+            // SSO: y 为主轴 (dir=+1 向北, -1 向南), x 为正弦摆动
+            dir = (c == CORRIDOR_NE || c == CORRIDOR_NW) ? (byte) 1 : (byte) -1;
+            ascendingTheta = (c == CORRIDOR_NE || c == CORRIDOR_SW);
+            uHit = Mathf.clamp(targetY / h, WRAP_FADE, 1f - WRAP_FADE);
+            float amp = Math.max(w * 0.5f - inset, SCAN_MARGIN);
+            s = Mathf.clamp((targetX - w * 0.5f) / amp, -1f, 1f);
+        } else {
+            // LEO / MEO: x 为主轴 (dir=+1 向东, -1 向西), y 为正弦摆动
+            dir = (c == CORRIDOR_NE || c == CORRIDOR_SE) ? (byte) 1 : (byte) -1;
+            ascendingTheta = (c == CORRIDOR_NE || c == CORRIDOR_SW);
+            uHit = Mathf.clamp(targetX / w, WRAP_FADE, 1f - WRAP_FADE);
+            float amp = Math.max(h * 0.5f - inset, SCAN_MARGIN);
+            s = Mathf.clamp((targetY - h * 0.5f) / amp, -1f, 1f);
+        }
+        float asinS = (float) Math.asin(s);
+        float theta = ascendingTheta ? asinS : (Mathf.PI - asinS);
+        float waveOffset = normalizeRad(theta - k * uHit);
+        float duPerSec = 60f / orbitPeriod(orbit);
+        float lead = Math.max(MIN_LEAD_SEC, requestedLeadSec > 0f ? requestedLeadSec : immediateLeadSec(orbit));
+
+        out.uHit = uHit;
+        out.uLaunch = uHit - dir * lead * duPerSec;
+        out.waveOffset = waveOffset;
+        out.orbitDir = dir;
+        out.geoX = Float.NaN;
+        out.geoY = Float.NaN;
+        out.leadSec = lead;
+        out.waitSec = 0f;
+    }
+
+    /**
+     * 解析求解 TOT（准点抵顶）发射计划：
+     * 保证卫星在 totSec 秒整精准飞抵 (targetX, targetY)，同时避免过早入轨暴露。
+     */
+    public static void solveTotSchedule(int orbit, float targetX, float targetY, int corridor,
+                                        float totSec, float worldW, float worldH, float inset,
+                                        OrbitSolution out) {
+        if (out == null) return;
+        if (orbit == SatelliteConsole.ORBIT_GEO) {
+            solveCorridor(orbit, targetX, targetY, corridor, worldW, worldH, inset, 0f, out);
+            out.waitSec = Math.max(0f, totSec);
+            out.leadSec = 0f;
+            return;
+        }
+        float stdLead = standardLeadSec(orbit);
+        float clampedTot = Math.max(MIN_LEAD_SEC, totSec);
+        float waitSec;
+        float actualLead;
+        if (clampedTot > stdLead) {
+            waitSec = clampedTot - stdLead;
+            actualLead = stdLead;
+        } else {
+            waitSec = 0f;
+            actualLead = clampedTot;
+        }
+        solveCorridor(orbit, targetX, targetY, corridor, worldW, worldH, inset, actualLead, out);
+        out.waitSec = waitSec;
+        out.leadSec = actualLead;
     }
 
     /**
@@ -553,46 +848,51 @@ public class SatelliteManager {
         return best;
     }
 
-    /** 指定轨道与进度 u 的星下点 X：LEO/MEO = 经度回绕（东西向匀速），SSO = 正弦摆动（极轨，按覆盖半径内缩） */
+    /** 指定轨道与进度 u 的星下点 X（默认波偏 0） */
     public static float scanXAt(int orbit, float u) {
-        return scanXAt(orbit, u, Vars.world.unitWidth(), scanInset(orbit));
+        return scanXAt(orbit, u, 0f, Vars.world.unitWidth(), scanInset(orbit));
     }
 
-    /** 指定轨道与进度 u 的星下点 Y：LEO/MEO = 正弦摆动（按覆盖半径内缩），SSO = 纬度回绕（南北向） */
+    /** 指定轨道、进度 u 与波偏的星下点 X */
+    public static float scanXAt(int orbit, float u, float waveOffset) {
+        return scanXAt(orbit, u, waveOffset, Vars.world.unitWidth(), scanInset(orbit));
+    }
+
+    /** 指定轨道与进度 u 的星下点 Y（默认波偏 0） */
     public static float scanYAt(int orbit, float u) {
-        return scanYAt(orbit, u, Vars.world.unitHeight(), scanInset(orbit));
+        return scanYAt(orbit, u, 0f, Vars.world.unitHeight(), scanInset(orbit));
     }
 
-    /** 卫星当前星下点 X（纯函数）：GEO = 定点悬停（发射方位角，距图心 0.05 短半轴），其余 = 扫描轨迹 */
+    /** 指定轨道、进度 u 与波偏的星下点 Y */
+    public static float scanYAt(int orbit, float u, float waveOffset) {
+        return scanYAt(orbit, u, waveOffset, Vars.world.unitHeight(), scanInset(orbit));
+    }
+
+    /** 卫星当前星下点 X（纯函数）：GEO = 定点悬停（支持自定义坐标），其余 = 广义扫描轨迹 */
     public static float scanX(SatelliteRecord r) {
         if (r.orbit == SatelliteConsole.ORBIT_GEO) {
-            return geoX(r.phase, Vars.world.unitWidth(), Vars.world.unitHeight());
+            return geoX(r, Vars.world.unitWidth(), Vars.world.unitHeight());
         }
-        return scanXAt(r.orbit, scanU(r));
+        return scanXAt(r.orbit, scanU(r), r.waveOffset);
     }
 
-    /** 卫星当前星下点 Y（纯函数）：GEO = 定点悬停，其余 = 扫描轨迹 */
+    /** 卫星当前星下点 Y（纯函数）：GEO = 定点悬停（支持自定义坐标），其余 = 广义扫描轨迹 */
     public static float scanY(SatelliteRecord r) {
         if (r.orbit == SatelliteConsole.ORBIT_GEO) {
-            return geoY(r.phase, Vars.world.unitWidth(), Vars.world.unitHeight());
+            return geoY(r, Vars.world.unitWidth(), Vars.world.unitHeight());
         }
-        return scanYAt(r.orbit, scanU(r));
+        return scanYAt(r.orbit, scanU(r), r.waveOffset);
     }
 
     /** 保存用相位：GEO = 定点方位角，其余 = 当前扫描进度 u。两者都直接取 phase——
-     *  相位本身就是累加器，「存档值 = 当前位置」，读档不需要任何时间换算。
-     *  （旧档里存的是线性叠加了 Time.time 的旧语义 u，读入后会按新语义当作进度继续推进，
-     *  位置依旧连续，只是与旧档保存瞬间的位置不同——一次性差异，之后完全确定。） */
+     *  相位本身就是累加器，「存档值 = 当前位置」，读档不需要任何时间换算。 */
     public static float phaseForSave(SatelliteRecord r) {
         return r.phase;
     }
 
     // —— 卫星信号语义（覆盖/强度/干扰）——
 
-    /** 单条记录在 (wx,wy) 处的有效强度（SINR 比值制）：星下点覆盖圆内原始强度（LEO 9.9 / MEO 8.58 / GEO 7.26 / SSO 9.9）
-     *  × 质量因子——SINR = raw / (底噪 + 其固化信道干扰)，SINR ≤ 1（功率压不过噪声+干扰）即无信号；
-     *  信道未固化（-1，发射时编码无地面源）则不受信道干扰——"在轨广播"的物理化。
-     *  供绑定判定（>0）、覆盖绘制聚合与叠星共用 */
+    /** 单条记录在 (wx,wy) 处的有效强度（SINR 比值制） */
     public static float satelliteEffAt(SatelliteRecord r, float wx, float wy) {
         float raw = satelliteRawAt(r, wx, wy);
         if (raw <= 0f) return 0f;
@@ -600,20 +900,12 @@ public class SatelliteManager {
         return raw * SignalChannel.sinrQuality(raw, SignalChannel.NOISE_FLOOR + jam);
     }
 
-    /** 单条记录在 (wx,wy) 处的原始强度（未折算干扰）：覆盖圆内为该轨道定值 × 存在度，圆外 0
-     *  （存在度见 {@link #presence}：回绕进出场时强度同步淡出，避免"瞬移"与"图没了信号还在"）
-     *  <p>
-     *  <b>LOIC 不提供信号覆盖</b>：它是武器卫星，不参与通信。这里直接返回 0，于是覆盖绘制、
-     *  强度聚合、中继器激活与绑定判定全部随之失效 —— 本方法是所有覆盖计算的唯一入口，
-     *  在这一处收口即可保证"看不到覆盖圈"与"真的没有覆盖"始终一致。 */
+    /** 单条记录在 (wx,wy) 处的原始强度（未折算干扰）：覆盖圆内为该轨道定值 × 存在度，圆外 0 */
     public static float satelliteRawAt(SatelliteRecord r, float wx, float wy) {
         Unit u = Groups.unit.getByID(r.unitId);
         if (u == null) return 0f;
-        // 双保险：名册 type 与实体机型任一判定为 LOIC 即视为武器卫星。
-        // 只看名册 type 不够——旧存档残留值、补建时序都可能让它不准，
-        // 而机型是引擎里唯一可靠的线索（LOIC 有独立 UnitType）。
         if (r.type == SatelliteLauncher.TYPE_ION || u.type == SatelliteUnits.ionLeo) return 0f;
-        if (!u.within(wx, wy, coverageRadius(r.orbit))) return 0f;
+        if (!u.within(wx, wy, coverageRadius(r))) return 0f;
         return satelliteStrength(r.orbit) * presence(r.orbit, scanU(r));
     }
 
@@ -648,9 +940,8 @@ public class SatelliteManager {
      */
     public static float satelliteStrengthAt(Team team, String code, float wx, float wy) {
         if (code == null || code.isEmpty()) return 0f;
-        // 上行门控：该编码的存活地面源全部消失 → 卫星停止广播（删源即断链：绑定该编码的
-        // 中继器随之去活，覆盖绘制同步消失；重放同编码源自动恢复）。名册与编码固化不动。
-        if (!silicon.world.blocks.signal.SignalChannel.hasLiveSource(team, code)) return 0f;
+        // 上行门控（含 18s 通信星应急维持期）：地面源全灭且应急窗口结束后卫星停止广播
+        if (!silicon.world.blocks.signal.SignalChannel.hasUplink(team, code)) return 0f;
         float sumSq = 0f;
         for (SatelliteRecord r : satellites(team)) {
             if (r.code == null || !code.equals(r.code)) continue;
@@ -693,7 +984,7 @@ public class SatelliteManager {
         satGroupCount = 0;
         for (SatelliteRecord r : satellites(team)) {
             if (channelFilter >= 1 && r.channel != channelFilter) continue;
-            if (r.code != null && !silicon.world.blocks.signal.SignalChannel.hasLiveSource(team, r.code)) continue;
+            if (r.code != null && !silicon.world.blocks.signal.SignalChannel.hasUplink(team, r.code)) continue;
             float e = satelliteEffAt(r, wx, wy);
             if (e <= 0f) continue;
             int idx = -1;
@@ -767,23 +1058,14 @@ public class SatelliteManager {
         return -1;
     }
 
-    /** 编码某队状态为广播串（teamId|sigC|名册|readyC|readyType|producingType；
-     *  名册条目 = unitId:code:channel:orbit:type:phase[:ammoBits:auto:atk]——后三项仅 LOIC 卫星带） */
+    /** 编码某队状态为广播串（v6：每条名册统一带轨道参数/ECM/LOIC 状态，向后兼容旧段数解析） */
     static String encodeState(Team team) {
-        // 广播前先把内存里的 LOIC 状态写回名册，保证客机镜像拿到的是最新弹药/开关值
         syncLoicIntoRecords();
         StringBuilder roster = new StringBuilder();
         for (SatelliteRecord r : satellites(team)) {
             if (roster.length() > 0) roster.append(';');
-            roster.append(r.unitId).append(':')
-                    .append(r.code == null ? "" : r.code).append(':')
-                    .append(r.channel).append(':')
-                    .append(r.orbit).append(':')
-                    .append(r.type).append(':')
-                    .append(Float.floatToIntBits(r.phase));
-            // v4 追加 LOIC 三态（仅离子炮卫星），v5 追加手动优先打击标定（mode:p1:p2）
+            int p1 = 0, p2 = 0;
             if (r.type == SatelliteLauncher.TYPE_ION) {
-                int p1 = 0, p2 = 0;
                 if (r.loicManualMode == LoicWeapon.MANUAL_GROUND
                         && Float.isFinite(r.loicManualX) && Float.isFinite(r.loicManualY)) {
                     p1 = Float.floatToIntBits(r.loicManualX);
@@ -791,26 +1073,32 @@ public class SatelliteManager {
                 } else if (r.loicManualMode == LoicWeapon.MANUAL_UNIT && r.loicManualUnitId >= 0) {
                     p1 = r.loicManualUnitId;
                 }
-                roster.append(':').append(Float.floatToIntBits(r.loicAmmo))
-                        .append(':').append(r.loicAutoFire ? 1 : 0)
-                        .append(':').append(r.loicAttackSats ? 1 : 0)
-                        .append(':').append(r.loicManualMode)
-                        .append(':').append(p1)
-                        .append(':').append(p2);
             }
+            roster.append(r.unitId).append(':')
+                    .append(r.code == null ? "" : r.code).append(':')
+                    .append(r.channel).append(':')
+                    .append(r.orbit).append(':')
+                    .append(r.type).append(':')
+                    .append(Float.floatToIntBits(r.phase)).append(':')
+                    .append(Float.floatToIntBits(r.loicAmmo)).append(':')
+                    .append(r.loicAutoFire ? 1 : 0).append(':')
+                    .append(r.loicAttackSats ? 1 : 0).append(':')
+                    .append(r.loicManualMode).append(':')
+                    .append(p1).append(':')
+                    .append(p2).append(':')
+                    .append(Float.floatToIntBits(r.waveOffset)).append(':')
+                    .append(r.orbitDir < 0 ? -1 : 1).append(':')
+                    .append(Float.isFinite(r.geoX) ? Float.floatToIntBits(r.geoX) : Float.floatToIntBits(Float.NaN)).append(':')
+                    .append(Float.isFinite(r.geoY) ? Float.floatToIntBits(r.geoY) : Float.floatToIntBits(Float.NaN)).append(':')
+                    .append(Float.floatToIntBits(r.ecmCooldown)).append(':')
+                    .append(r.loicPriority);
         }
         return team.id + SEP + launchedCount(team, SatelliteLauncher.TYPE_SIGNAL) + SEP
                 + roster + SEP
                 + readyCount(team) + SEP + readyType(team) + SEP + producingType(team);
     }
 
-    /**
-     * 把 {@link LoicWeapon} 的内存状态（含手动点名标定）写回名册记录。
-     * <p>
-     * 名册是存档与广播的唯一载体，而 LOIC 的弹药/开关/手动标定只活在内存表里；不同步就会出现
-     * 「存档里记的是旧弹药、客机看到的是默认值或丢失标定」。
-     * 调用点：广播前（{@link #encodeState}）与存档写前（{@code SatelliteConsole.write}）。
-     */
+    /** 把 {@link LoicWeapon} 的内存状态（含手动点名标定与目标策略）写回名册记录 */
     public static void syncLoicIntoRecords() {
         for (Team t : satRecords.keys()) {
             for (SatelliteRecord r : satRecords.get(t)) {
@@ -819,6 +1107,7 @@ public class SatelliteManager {
                 r.loicAmmo = s.ammo;
                 r.loicAutoFire = s.autoFire;
                 r.loicAttackSats = s.attackSats;
+                r.loicPriority = s.priority;
                 r.loicManualMode = s.manualMode();
                 r.loicManualX = s.manualTargetX;
                 r.loicManualY = s.manualTargetY;
@@ -827,11 +1116,9 @@ public class SatelliteManager {
         }
     }
 
-    /**
-     * 权威端广播某队卫星状态给同队所有已连接客户端（客机以 applyState 应用）。
-     */
+    /** 权威端广播某队卫星状态给同队所有已连接客户端 */
     public static void broadcastState(Team team) {
-        if (!Vars.net.server()) return; // 仅服务器（host/dedicated）广播；单机无客户端
+        if (!Vars.net.server()) return;
         String data = encodeState(team);
         for (Player p : Groups.player) {
             if (p.team() == team && p.con != null) {
@@ -840,7 +1127,7 @@ public class SatelliteManager {
         }
     }
 
-    /** 权威端周期广播所有在场队伍的卫星状态（控制台名称行保鲜；调用方按约 30 tick 周期） */
+    /** 权威端周期广播所有在场队伍的卫星状态 */
     public static void periodicBroadcastAll() {
         if (!Vars.net.server()) return;
         Seq<Team> seen = new Seq<>();
@@ -851,7 +1138,7 @@ public class SatelliteManager {
         }
     }
 
-    /** 客户端应用主机广播的某队卫星状态（镜像；不修改权威端数据） */
+    /** 客户端应用主机广播的某队卫星状态（镜像；兼容 v3~v6 字段段数） */
     public static void applyState(String data) {
         String[] parts = data.split("\\" + SEP, -1);
         if (parts.length != 6) return;
@@ -862,8 +1149,7 @@ public class SatelliteManager {
             if (!parts[2].isEmpty()) {
                 for (String entry : parts[2].split(";")) {
                     String[] f = entry.split(":", -1);
-                    // 兼容两种条目：6 字段（v3 及更早）与 9 字段（v4 起，末尾追加 LOIC 三态）
-                    if (f.length < 6) continue; // unitId:code:channel:orbit:type:phase[:ammo:auto:atk]
+                    if (f.length < 6) continue;
                     SatelliteRecord r = new SatelliteRecord();
                     r.unitId = Integer.parseInt(f[0]);
                     r.code = f[1].isEmpty() ? null : f[1];
@@ -895,13 +1181,27 @@ public class SatelliteManager {
                             r.loicManualUnitId = p1;
                         }
                     }
+                    if (f.length >= 18) {
+                        float wo = Float.intBitsToFloat(Integer.parseInt(f[12]));
+                        r.waveOffset = Float.isFinite(wo) ? normalizeRad(wo) : 0f;
+                        r.orbitDir = Integer.parseInt(f[13]) < 0 ? (byte) -1 : (byte) 1;
+                        float gx = Float.intBitsToFloat(Integer.parseInt(f[14]));
+                        float gy = Float.intBitsToFloat(Integer.parseInt(f[15]));
+                        if (Float.isFinite(gx) && Float.isFinite(gy)) {
+                            r.geoX = gx;
+                            r.geoY = gy;
+                        }
+                        float ecm = Float.intBitsToFloat(Integer.parseInt(f[16]));
+                        r.ecmCooldown = Float.isFinite(ecm) ? Mathf.clamp(ecm, 0f, ECM_COOLDOWN_TICKS) : 0f;
+                        r.loicPriority = LoicWeapon.clampPriority(Integer.parseInt(f[17]));
+                    }
                     list.add(r);
-                    // 客机镜像回写到内存状态表，让 UI（弹夹/开关/手动标定）与服务端一致
                     if (r.type == SatelliteLauncher.TYPE_ION) {
                         LoicWeapon.State s = LoicWeapon.state(r.unitId);
                         s.ammo = r.loicAmmo;
                         s.autoFire = r.loicAutoFire;
                         s.attackSats = r.loicAttackSats;
+                        s.priority = r.loicPriority;
                         if (f.length >= 12) {
                             if (r.loicManualMode == LoicWeapon.MANUAL_GROUND) {
                                 s.setManualGround(r.loicManualX, r.loicManualY);
@@ -1038,18 +1338,71 @@ public class SatelliteManager {
         return cleared;
     }
 
-    /**
-     * 发射一颗卫星（权威端调用）：控制台与卫星发射中枢必须绑定——
-     * 控制台须处于所选信号范围内（地面源或在轨卫星覆盖均可），且该信号"地面覆盖"范围内
-     * 恰好一台中枢与一台控制台（1:1 配对；卫星覆盖不参与配对，避免全图短路自锁），
-     * 由绑定的中枢扣除该轨道所需石油与缓冲电力（10000），生成卫星实体入轨并登记名册，并向全图播报。
-     * @param signalName 卫星所属信号编码（4 位）
-     * @param orbit 发射轨道（SatelliteConsole.ORBIT_*），决定燃油需求与覆盖半径
-     * @param consoleX/consoleY 控制台世界坐标（像素）——判定控制台自身是否在该信号范围内
-     * @return 发射结果（LAUNCH_*）
-     */
+    /** 信号源自动跳频时，同步刷新同编码在轨卫星的下行信道（权威端调用） */
+    public static void syncSatChannelForCode(Team team, String code, int newChannel) {
+        if (!isAuthority() || team == null || code == null || code.isEmpty()) return;
+        int ch = Mathf.clamp(newChannel, 1, SignalJammer.CHANNEL_MAX);
+        boolean changed = false;
+        for (SatelliteRecord r : satellites(team)) {
+            if (code.equals(r.code) && r.channel != ch) {
+                r.channel = ch;
+                changed = true;
+            }
+        }
+        if (changed) {
+            SignalChannel.bumpRevision();
+            broadcastState(team);
+        }
+    }
+
+    /** 某编码下是否存在至少 1 颗本队在轨通信卫星（用于判定是否享受断链 18s 应急维持窗口） */
+    public static boolean hasLiveCommSat(Team team, String code) {
+        if (team == null || code == null || code.isEmpty()) return false;
+        for (SatelliteRecord r : satellites(team)) {
+            if (r.type != SatelliteLauncher.TYPE_SIGNAL) continue;
+            if (!code.equals(r.code)) continue;
+            Unit u = Groups.unit.getByID(r.unitId);
+            if (u != null && u.isValid() && u.team == team) return true;
+        }
+        return false;
+    }
+
+    /** 切换单颗 LOIC 的目标优先策略（权威端调用） */
+    public static boolean setLoicPriority(Team team, int unitId, int priority) {
+        if (!isAuthority() || team == null) return false;
+        SatelliteRecord rec = satellites(team).find(r -> r.unitId == unitId);
+        if (rec == null || rec.type != SatelliteLauncher.TYPE_ION) return false;
+        int p = LoicWeapon.clampPriority(priority);
+        rec.loicPriority = p;
+        LoicWeapon.state(unitId).priority = p;
+        broadcastState(team);
+        return true;
+    }
+
+    /** 批量设置本队全部在轨 LOIC 的目标优先策略（权威端调用） */
+    public static int setAllLoicPriority(Team team, int priority) {
+        if (!isAuthority() || team == null) return 0;
+        int p = LoicWeapon.clampPriority(priority);
+        int changed = 0;
+        for (SatelliteRecord r : satellites(team)) {
+            if (r.type != SatelliteLauncher.TYPE_ION) continue;
+            r.loicPriority = p;
+            LoicWeapon.state(r.unitId).priority = p;
+            changed++;
+        }
+        if (changed > 0) broadcastState(team);
+        return changed;
+    }
+
+    /** 发射一颗卫星（默认发射中枢就近入轨，向后兼容旧签名） */
     public static int launch(Team team, String signalName, int orbit, float consoleX, float consoleY) {
-        // —— 绑定校验 ——
+        return launch(team, signalName, orbit, consoleX, consoleY, null);
+    }
+
+    /**
+     * 发射一颗卫星（支持自定义目标过境走廊、GEO 任意定点与 TOT 飞临前置；plan == null 时沿用就近入轨）。
+     */
+    public static int launch(Team team, String signalName, int orbit, float consoleX, float consoleY, LaunchPlan plan) {
         if (signalName == null || signalName.isEmpty()) return LAUNCH_NO_HUB;
         if (!SignalChannel.inSignalRange(team, signalName, consoleX, consoleY)) return LAUNCH_NO_HUB;
         Seq<SatelliteLauncher.SatelliteLauncherBuild> hubs = hubsInSignal(team, signalName);
@@ -1057,15 +1410,13 @@ public class SatelliteManager {
         if (hubs.size > 1) return LAUNCH_MULTI_HUB;
         if (consolesInSignal(team, signalName) > 1) return LAUNCH_MULTI_CONSOLE;
         SatelliteLauncher.SatelliteLauncherBuild launcher = hubs.first();
-        // 用**生产时锁定的类型**，而不是当前选择：否则玩家能用 A 的配方生产完、切到 B 再发射。
-        // 锁定发生在首次扣材料那一刻（见 SatelliteLauncherBuild.updateTile），切换选择器只影响下一颗。
         int type = launcher.lockedType;
         if (!SatelliteConsole.orbitAllowed(type, orbit)) return LAUNCH_ORBIT_FORBIDDEN;
         if (!launcher.produced) return LAUNCH_NO_READY;
         int fuel = SatelliteConsole.fuelFor(orbit);
         int reason = launcher.checkLaunchResources(fuel);
         if (reason != LAUNCH_OK) return reason;
-        // 启动方块五阶段电影级发射动画（本地权威端立即播放，多人同步广播给全员客机）
+
         launcher.triggerLaunchAnim(type, orbit);
         int consoleTx = Math.round(consoleX / 8f), consoleTy = Math.round(consoleY / 8f);
         mindustry.world.Tile cTile = Vars.world != null ? Vars.world.tile(consoleTx, consoleTy) : null;
@@ -1073,8 +1424,6 @@ public class SatelliteManager {
             cb.triggerUplinkPulse();
         }
         if (Vars.net.server()) {
-            // 敌方客户端只同步发射中枢升空特效（与 Call.effect(launchFx, launcher.x, launcher.y) 一致），
-            // 不下发控制台坐标，防止泄露己方控制台位置。
             String fxPublic = launcher.tileX() + "," + launcher.tileY() + "|" + type + "|" + orbit;
             String fxTeam = fxPublic + "|" + consoleTx + "," + consoleTy;
             for (Player p : Groups.player) {
@@ -1083,34 +1432,46 @@ public class SatelliteManager {
                 }
             }
         }
-        // 扣该轨道所需石油与缓冲电力，重置该中枢使其可再生产
         launcher.consumeLaunchResources(fuel);
         Seq<SatelliteLauncher.SatelliteLauncherBuild> list = readyLaunchers.get(team);
         if (list != null) list.remove(launcher);
-        // —— 生成卫星实体并入册 ——
+
         SatelliteRecord rec = new SatelliteRecord();
         rec.code = signalName;
         rec.channel = resolveChannel(team, signalName);
         rec.orbit = orbit;
-        rec.type = type; // 类型来自中枢的所选种类（与轨道正交，必须随名册一起持久化与广播）
-        // 初始相位：取星下点轨迹上距中枢最近的点作为出生点（与发射特效、控制台预览 1:1 一致）；
-        // GEO 定点于中枢方位角（距图心 0.05 短半轴的定点环，多颗自然散开）
-        rec.phase = initialLaunchPhase(orbit, launcher.x, launcher.y);
-        // 出生点直接落在轨道点上（相位此刻已确定）：否则出生那一帧卫星会停在发射中枢方块上。
-        // 机型按「轨道 + 种类」选：离子炮卫星有独立机型（唯一挂武器的），不能与信号卫星共用。
+        rec.type = type;
+
+        if (plan != null && plan.hasTarget && Float.isFinite(plan.targetX) && Float.isFinite(plan.targetY)
+                && Vars.world != null && Vars.world.unitWidth() > 0 && Vars.world.unitHeight() > 0) {
+            OrbitSolution sol = new OrbitSolution();
+            float reqLead = plan.leadSec > 0f ? plan.leadSec : immediateLeadSec(orbit);
+            solveCorridor(orbit, plan.targetX, plan.targetY, plan.corridor,
+                    Vars.world.unitWidth(), Vars.world.unitHeight(), scanInset(orbit), reqLead, sol);
+            rec.phase = sol.uLaunch;
+            rec.waveOffset = sol.waveOffset;
+            rec.orbitDir = sol.orbitDir;
+            rec.geoX = sol.geoX;
+            rec.geoY = sol.geoY;
+        } else {
+            rec.phase = initialLaunchPhase(orbit, launcher.x, launcher.y);
+            rec.waveOffset = 0f;
+            rec.orbitDir = 1;
+            rec.geoX = Float.NaN;
+            rec.geoY = Float.NaN;
+        }
+
         UnitType ut = SatelliteUnits.typeFor(orbit, type);
         Unit unit = ut.create(team);
         unit.set(scanX(rec), scanY(rec));
         unit.add();
         rec.unitId = unit.id;
         satRecords.get(team, Seq::new).add(rec);
-        // 辅助世界级冲击波（与方块五阶段电影级主特效互补，去除杂乱的旧爆炸黑烟堆叠）
+
         Call.effect(Fx.launchAccelerator, launcher.x, launcher.y, 0f, null);
         Call.effect(Fx.bigShockwave, launcher.x, launcher.y, 0f, null);
         Call.effect(launchFx, launcher.x, launcher.y, 0f, null);
-        // 发射升空定制音效（权威端本地播放，联机客机由 sat-launch-fx 同步触发，缺失时回退原版核心发射音）
         SiliconSounds.playOrFallback("satellite-launch", Sounds.coreLaunch, launcher.x, launcher.y, 1f, 1f);
-        // 全图播报：xx队发射了一颗xx卫星到xx轨道
         String teamName = Core.bundle.get("team." + team.name + ".name", team.name);
         String typeKey;
         switch (type) {
@@ -1119,7 +1480,6 @@ public class SatelliteManager {
         }
         Call.sendMessage(Core.bundle.format("satellite.launch.message", teamName,
                 Core.bundle.get(typeKey), SatelliteConsole.orbitName(orbit)));
-        // 在轨/待发射变化 → 广播同队客户端（launch 仅在权威端被调用）
         broadcastState(team);
         return LAUNCH_OK;
     }

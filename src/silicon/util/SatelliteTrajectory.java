@@ -80,6 +80,7 @@ public class SatelliteTrajectory {
         public float tCross;
         public boolean future;
         public boolean wrapX;
+        public int dir = 1;
     }
 
     /** 雷达悬停轨迹测距的命中结果（零分配复用对象） */
@@ -183,61 +184,68 @@ public class SatelliteTrajectory {
         return wrapX ? Math.abs(x - prevX) < wrapLimit : Math.abs(y - prevY) < wrapLimit;
     }
 
-    /**
-     * 精确采样一段轨迹并逐段回调（纯数学，无绘图状态依赖）：
-     * <ul>
-     *   <li>在 [fromSec, toSec] 内按 stepSec 推进（要求 fromSec <= toSec 且 stepSec > 0）；</li>
-     *   <li>若相邻两点跨越整数回绕边界（floor(uPrev) != floor(uCur)），解析求出精确跨界相位
-     *       {@code uCross} 与时刻 {@code tCross}，将前后两段无缝贴合至地图边界并回调 {@code wrapConsumer}；</li>
-     *   <li>供世界视图、控制台战术雷达及单元测试三处共用，保证几何完全一致。</li>
-     * </ul>
-     */
+    /** 精确采样一段轨迹（默认波偏 0、顺行 +1，向后兼容旧签名） */
     public static void sampleTrack(int orbit, float u0, float fromSec, float toSec,
+                                   float stepSec, float duPerSecond,
+                                   float worldW, float worldH, float inset,
+                                   SegmentConsumer segConsumer, WrapConsumer wrapConsumer) {
+        sampleTrack(orbit, u0, 0f, 1, fromSec, toSec, stepSec, duPerSecond,
+                worldW, worldH, inset, segConsumer, wrapConsumer);
+    }
+
+    /**
+     * 精确采样一段广义轨迹（支持波偏 waveOffset 与顺/逆行方向 orbitDir）：
+     * 顺行（+1）在右侧/上侧离场、左侧/下侧重入；逆行（-1）在左侧/下侧离场、右侧/上侧重入。
+     */
+    public static void sampleTrack(int orbit, float u0, float waveOffset, int orbitDir,
+                                   float fromSec, float toSec,
                                    float stepSec, float duPerSecond,
                                    float worldW, float worldH, float inset,
                                    SegmentConsumer segConsumer, WrapConsumer wrapConsumer) {
         if (orbit == SatelliteConsole.ORBIT_GEO || stepSec <= 0f || toSec <= fromSec || duPerSecond <= 0f) return;
         if (worldW <= 0f || worldH <= 0f) return;
 
+        int dir = orbitDir < 0 ? -1 : 1;
+        float signedDu = dir * duPerSecond;
         boolean wrapX = orbit != SatelliteConsole.ORBIT_SSO;
         float prevT = fromSec;
-        float prevU = u0 + prevT * duPerSecond;
-        float prevX = SatelliteManager.scanXAt(orbit, prevU, worldW, inset);
-        float prevY = SatelliteManager.scanYAt(orbit, prevU, worldH, inset);
+        float prevU = u0 + prevT * signedDu;
+        float prevX = SatelliteManager.scanXAt(orbit, prevU, waveOffset, worldW, inset);
+        float prevY = SatelliteManager.scanYAt(orbit, prevU, waveOffset, worldH, inset);
         float prevFloor = (float) Math.floor(prevU);
         int stepIndex = 0;
 
         float t = fromSec;
         while (t < toSec - 1e-4f) {
             float nextT = Math.min(toSec, t + stepSec);
-            float nextU = u0 + nextT * duPerSecond;
-            float nextX = SatelliteManager.scanXAt(orbit, nextU, worldW, inset);
-            float nextY = SatelliteManager.scanYAt(orbit, nextU, worldH, inset);
+            float nextU = u0 + nextT * signedDu;
+            float nextX = SatelliteManager.scanXAt(orbit, nextU, waveOffset, worldW, inset);
+            float nextY = SatelliteManager.scanYAt(orbit, nextU, waveOffset, worldH, inset);
             float nextFloor = (float) Math.floor(nextU);
 
-            if (nextFloor != prevFloor && nextU > prevU) {
-                // 解析跨过整数回绕边界 k（nextU > prevU 且步长 << 1 圈，最多跨一个整数）
-                float k = nextFloor;
+            if (nextFloor != prevFloor && nextU != prevU) {
+                // 顺行跨越 k = nextFloor (prevU < k <= nextU)；逆行跨越 k = prevFloor (nextU < k <= prevU)
+                float k = (dir > 0) ? nextFloor : prevFloor;
                 float frac = Mathf.clamp((k - prevU) / (nextU - prevU), 0f, 1f);
                 float tCross = prevT + (nextT - prevT) * frac;
                 float exitX, exitY, entryX, entryY;
                 if (wrapX) {
-                    float crossY = Mathf.clamp(SatelliteManager.scanYAt(orbit, k, worldH, inset), 0f, worldH);
-                    exitX = worldW;
+                    float crossY = Mathf.clamp(SatelliteManager.scanYAt(orbit, k, waveOffset, worldH, inset), 0f, worldH);
+                    exitX = dir > 0 ? worldW : 0f;
                     exitY = crossY;
-                    entryX = 0f;
+                    entryX = dir > 0 ? 0f : worldW;
                     entryY = crossY;
                 } else {
-                    float crossX = Mathf.clamp(SatelliteManager.scanXAt(orbit, k, worldW, inset), 0f, worldW);
+                    float crossX = Mathf.clamp(SatelliteManager.scanXAt(orbit, k, waveOffset, worldW, inset), 0f, worldW);
                     exitX = crossX;
-                    exitY = worldH;
+                    exitY = dir > 0 ? worldH : 0f;
                     entryX = crossX;
-                    entryY = 0f;
+                    entryY = dir > 0 ? 0f : worldH;
                 }
 
-                // 离场贴边段
+                float eps = dir > 0 ? -1e-4f : 1e-4f;
                 if (segConsumer != null && Mathf.dst2(prevX, prevY, exitX, exitY) > 1e-4f) {
-                    float uMid = 0.5f * (prevU + k - 1e-4f);
+                    float uMid = 0.5f * (prevU + k + eps);
                     segConsumer.accept(prevX, prevY, exitX, exitY,
                             0.5f * (prevT + tCross), uMid,
                             SatelliteManager.presence(orbit, uMid), stepIndex);
@@ -245,9 +253,8 @@ public class SatelliteTrajectory {
                 if (wrapConsumer != null) {
                     wrapConsumer.accept(exitX, exitY, entryX, entryY, tCross, wrapX);
                 }
-                // 进场贴边段
                 if (segConsumer != null && Mathf.dst2(entryX, entryY, nextX, nextY) > 1e-4f) {
-                    float uMid = 0.5f * (k + 1e-4f + nextU);
+                    float uMid = 0.5f * (k - eps + nextU);
                     segConsumer.accept(entryX, entryY, nextX, nextY,
                             0.5f * (tCross + nextT), uMid,
                             SatelliteManager.presence(orbit, uMid), stepIndex);
@@ -269,25 +276,33 @@ public class SatelliteTrajectory {
         }
     }
 
-    /**
-     * 在给定轨迹时间窗口 [fromSec, toSec] 内，寻找距查询世界坐标 (qx, qy) 最近的轨道点（纯函数）。
-     * 用于控制台战术雷达的「鼠标悬停时间轴测距」：实时显示该处到达时刻 T±Xs、坐标与预测覆盖/打击圈。
-     */
+    /** 悬停轨迹测距（默认波偏 0、顺行 +1，向后兼容旧签名） */
     public static boolean nearestPointOnTrack(int orbit, float u0, float fromSec, float toSec,
+                                              float duPerSecond, float worldW, float worldH, float inset,
+                                              float qx, float qy, float maxWorldDst, TrackHit out) {
+        return nearestPointOnTrack(orbit, u0, 0f, 1, fromSec, toSec, duPerSecond,
+                worldW, worldH, inset, qx, qy, maxWorldDst, out);
+    }
+
+    /** 广义轨迹最近点投影（支持波偏 waveOffset 与顺/逆行方向 orbitDir） */
+    public static boolean nearestPointOnTrack(int orbit, float u0, float waveOffset, int orbitDir,
+                                              float fromSec, float toSec,
                                               float duPerSecond, float worldW, float worldH, float inset,
                                               float qx, float qy, float maxWorldDst, TrackHit out) {
         out.clear();
         if (orbit == SatelliteConsole.ORBIT_GEO || duPerSecond <= 0f || maxWorldDst <= 0f) return false;
         if (worldW <= 0f || worldH <= 0f) return false;
 
+        int dir = orbitDir < 0 ? -1 : 1;
+        float signedDu = dir * duPerSecond;
         float bestDst2 = maxWorldDst * maxWorldDst;
         float bestT = Float.NaN;
         float step = 0.5f;
         for (float t = fromSec; t <= toSec + 1e-4f; t += step) {
             float tc = Math.min(t, toSec);
-            float u = u0 + tc * duPerSecond;
-            float sx = SatelliteManager.scanXAt(orbit, u, worldW, inset);
-            float sy = SatelliteManager.scanYAt(orbit, u, worldH, inset);
+            float u = u0 + tc * signedDu;
+            float sx = SatelliteManager.scanXAt(orbit, u, waveOffset, worldW, inset);
+            float sy = SatelliteManager.scanYAt(orbit, u, waveOffset, worldH, inset);
             float d2 = Mathf.dst2(sx, sy, qx, qy);
             if (d2 < bestDst2) {
                 bestDst2 = d2;
@@ -296,15 +311,14 @@ public class SatelliteTrajectory {
         }
         if (Float.isNaN(bestT)) return false;
 
-        // 在最佳粗采点附近做局部细分，鼠标沿曲线滑动丝滑无跳格
         float lo = Math.max(fromSec, bestT - step);
         float hi = Math.min(toSec, bestT + step);
         float fineStep = 0.08f;
         for (float t = lo; t <= hi + 1e-4f; t += fineStep) {
             float tc = Math.min(t, hi);
-            float u = u0 + tc * duPerSecond;
-            float sx = SatelliteManager.scanXAt(orbit, u, worldW, inset);
-            float sy = SatelliteManager.scanYAt(orbit, u, worldH, inset);
+            float u = u0 + tc * signedDu;
+            float sx = SatelliteManager.scanXAt(orbit, u, waveOffset, worldW, inset);
+            float sy = SatelliteManager.scanYAt(orbit, u, waveOffset, worldH, inset);
             float d2 = Mathf.dst2(sx, sy, qx, qy);
             if (d2 < bestDst2) {
                 bestDst2 = d2;
@@ -312,14 +326,14 @@ public class SatelliteTrajectory {
             }
         }
 
-        float bestU = u0 + bestT * duPerSecond;
+        float bestU = u0 + bestT * signedDu;
         out.hit = true;
         out.tSec = bestT;
         out.u = bestU;
-        out.x = SatelliteManager.scanXAt(orbit, bestU, worldW, inset);
-        out.y = SatelliteManager.scanYAt(orbit, bestU, worldH, inset);
+        out.x = SatelliteManager.scanXAt(orbit, bestU, waveOffset, worldW, inset);
+        out.y = SatelliteManager.scanYAt(orbit, bestU, waveOffset, worldH, inset);
         out.presence = SatelliteManager.presence(orbit, bestU);
-        out.angle = OrbitSatelliteController.tangentAngle(orbit, bestU, worldW, worldH, inset);
+        out.angle = OrbitSatelliteController.tangentAngle(orbit, bestU, waveOffset, dir, worldW, worldH, inset);
         out.dist = (float) Math.sqrt(bestDst2);
         return true;
     }
@@ -607,35 +621,37 @@ public class SatelliteTrajectory {
 
         if (orbit != SatelliteConsole.ORBIT_GEO) {
             float duPerSecond = 60f / SatelliteManager.orbitPeriod(orbit);
+            float waveOffset = r.waveOffset;
+            int dir = r.orbitDir < 0 ? -1 : 1;
             float baseAlpha = hovered ? 1.0f : 0.86f;
             portalCount = 0;
 
-            // 1) 过去段（-50s ~ 0s）：冷色虚线 + 暗底描边 + 远端自然淡出
-            drawWorldSegment(orbit, u0, -PREVIEW_SECONDS, 0f, duPerSecond, w, h, inset,
+            // 1) 过去段（-50s ~ 0s）
+            drawWorldSegment(orbit, u0, waveOffset, dir, -PREVIEW_SECONDS, 0f, duPerSecond, w, h, inset,
                     PAST_COLOR, (pinned && !hovered ? 0.50f : 0.62f) * baseAlpha, true, zoomScl, false);
 
-            // 2) 未来段（0s ~ +50s）：暖色实线 + 暗底描边 + 远端自然淡出 + 收集边缘穿越点
-            drawWorldSegment(orbit, u0, 0f, PREVIEW_SECONDS, duPerSecond, w, h, inset,
+            // 2) 未来段（0s ~ +50s）
+            drawWorldSegment(orbit, u0, waveOffset, dir, 0f, PREVIEW_SECONDS, duPerSecond, w, h, inset,
                     futureCol, (pinned && !hovered ? 0.85f : 0.96f) * baseAlpha, false, zoomScl, true);
 
-            // 3) 未来轨迹上的流动方向脉冲（3 秒一轮从 t=0 滑向 t=+50s，一眼读清运动方向与相对速度）
-            drawFlowPulse(orbit, u0, duPerSecond, w, h, inset, futureCol, baseAlpha, zoomScl);
+            // 3) 未来轨迹上的流动方向脉冲
+            drawFlowPulse(orbit, u0, waveOffset, dir, duPerSecond, w, h, inset, futureCol, baseAlpha, zoomScl);
 
-            // 4) 10 秒时间刻度节点 + 切线方向箭头 + 时间标牌（悬停全标 +10..+50s，纯钉选精简标 +20/+40s）
-            drawTimeMilestones(orbit, u0, duPerSecond, w, h, inset, futureCol, baseAlpha, hovered, zoomScl);
+            // 4) 10 秒时间刻度节点 + 切线方向箭头 + 时间标牌
+            drawTimeMilestones(orbit, u0, waveOffset, dir, duPerSecond, w, h, inset, futureCol, baseAlpha, hovered, zoomScl);
 
-            // 5) 地图边缘回绕进出传送标（仅未来穿越，标注精确跨界时刻）
+            // 5) 地图边缘回绕进出传送标
             drawWrapPortals(futureCol, baseAlpha, hovered, zoomScl);
 
-            // 6) 信号覆盖圆（t=0 实线战术圈 + 悬停时追加 t=+25s 虚线前瞻足迹圈）
+            // 6) 信号覆盖圆
             if (!loic) {
-                float covR = SatelliteManager.coverageRadius(orbit);
+                float covR = SatelliteManager.coverageRadius(r);
                 drawTacticalCircle(x0, y0, covR, RANGE_COLOR, (pinned && !hovered ? 0.44f : 0.58f),
                         1.4f * zoomScl, true, zoomScl);
                 if (hovered) {
-                    float uFut = u0 + FUTURE_FOOTPRINT_SEC * duPerSecond;
-                    float fx = SatelliteManager.scanXAt(orbit, uFut, w, inset);
-                    float fy = SatelliteManager.scanYAt(orbit, uFut, h, inset);
+                    float uFut = u0 + dir * FUTURE_FOOTPRINT_SEC * duPerSecond;
+                    float fx = SatelliteManager.scanXAt(orbit, uFut, waveOffset, w, inset);
+                    float fy = SatelliteManager.scanYAt(orbit, uFut, waveOffset, h, inset);
                     float fPres = SatelliteManager.presence(orbit, uFut);
                     if (fPres > 0.15f) {
                         drawDashedCircle(fx, fy, covR, RANGE_COLOR, 0.28f * fPres, 1.1f * zoomScl, 36);
@@ -647,7 +663,7 @@ public class SatelliteTrajectory {
             drawGeoReticle(x0, y0, pinned, hovered, zoomScl);
         }
 
-        // 7) LOIC 武器攻击范围（t=0 红色双层圈 + 悬停时追加 t=+25s 前瞻虚线打击圈）
+        // 7) LOIC 武器攻击范围
         if (loic) {
             float attackRange = SatelliteUnits.ION_RANGE_TILES * 8f;
             drawTacticalCircle(x0, y0, attackRange, ATTACK_COLOR, pinned && !hovered ? 0.72f : 0.88f,
@@ -657,9 +673,10 @@ public class SatelliteTrajectory {
             Lines.circle(x0, y0, Math.max(4f, attackRange - 3.5f * zoomScl));
             if (hovered && orbit != SatelliteConsole.ORBIT_GEO) {
                 float duPerSecond = 60f / SatelliteManager.orbitPeriod(orbit);
-                float uFut = u0 + FUTURE_FOOTPRINT_SEC * duPerSecond;
-                float fx = SatelliteManager.scanXAt(orbit, uFut, w, inset);
-                float fy = SatelliteManager.scanYAt(orbit, uFut, h, inset);
+                int dir = r.orbitDir < 0 ? -1 : 1;
+                float uFut = u0 + dir * FUTURE_FOOTPRINT_SEC * duPerSecond;
+                float fx = SatelliteManager.scanXAt(orbit, uFut, r.waveOffset, w, inset);
+                float fy = SatelliteManager.scanYAt(orbit, uFut, r.waveOffset, h, inset);
                 float fPres = SatelliteManager.presence(orbit, uFut);
                 if (fPres > 0.15f) {
                     drawDashedCircle(fx, fy, attackRange, ATTACK_COLOR, 0.38f * fPres, 1.25f * zoomScl, 40);
@@ -700,12 +717,14 @@ public class SatelliteTrajectory {
     }
 
     /** 绘制带暗底对比描边、时间衰减渐变、虚/实区分且精确贴边回绕的轨迹段 */
-    private static void drawWorldSegment(int orbit, float u0, float fromSec, float toSec,
+    private static void drawWorldSegment(int orbit, float u0, float waveOffset, int orbitDir,
+                                         float fromSec, float toSec,
                                          float duPerSecond, float w, float h, float inset,
                                          Color color, float alpha, boolean dashed,
                                          float zoomScl, boolean recordPortals) {
         final float fgBase = (dashed ? 1.55f : 2.1f) * zoomScl;
         final float bgExtra = 1.9f * zoomScl;
+        final int dir = orbitDir < 0 ? -1 : 1;
 
         WrapConsumer wrapCb = recordPortals ? (ex, ey, nx, ny, tCross, wrapX) -> {
             if (portalCount < portalBuf.length) {
@@ -717,11 +736,11 @@ public class SatelliteTrajectory {
                 p.tCross = tCross;
                 p.future = true;
                 p.wrapX = wrapX;
+                p.dir = dir;
             }
         } : null;
 
-        // Pass 1: 暗色对比衬底（保证亮地形上也清晰可读）
-        sampleTrack(orbit, u0, fromSec, toSec, SAMPLE_STEP, duPerSecond, w, h, inset,
+        sampleTrack(orbit, u0, waveOffset, dir, fromSec, toSec, SAMPLE_STEP, duPerSecond, w, h, inset,
                 (x1, y1, x2, y2, tMid, uMid, pres, idx) -> {
                     if (dashed && (idx & 1) == 1) return;
                     float visFade = 0.22f + 0.78f * pres;
@@ -733,8 +752,7 @@ public class SatelliteTrajectory {
                     Lines.line(x1, y1, x2, y2);
                 }, wrapCb);
 
-        // Pass 2: 彩色前景轨迹
-        sampleTrack(orbit, u0, fromSec, toSec, SAMPLE_STEP, duPerSecond, w, h, inset,
+        sampleTrack(orbit, u0, waveOffset, dir, fromSec, toSec, SAMPLE_STEP, duPerSecond, w, h, inset,
                 (x1, y1, x2, y2, tMid, uMid, pres, idx) -> {
                     if (dashed && (idx & 1) == 1) return;
                     float visFade = 0.22f + 0.78f * pres;
@@ -747,23 +765,24 @@ public class SatelliteTrajectory {
                 }, null);
     }
 
-    /** 沿未来轨迹匀速前行的方向脉冲光点（2 个错相光团，直观展示航向与飞行速度） */
-    private static void drawFlowPulse(int orbit, float u0, float duPerSecond,
+    /** 沿未来轨迹匀速前行的方向脉冲光点 */
+    private static void drawFlowPulse(int orbit, float u0, float waveOffset, int orbitDir, float duPerSecond,
                                       float w, float h, float inset,
                                       Color col, float alpha, float zoomScl) {
-        float phase = (Time.time / 180f) % 1f; // 每 3 秒完整扫过 +50s 窗口
+        int dir = orbitDir < 0 ? -1 : 1;
+        float phase = (Time.time / 180f) % 1f;
         for (int k = 0; k < 2; k++) {
             float p = (phase + k * 0.5f) % 1f;
             float t = p * PREVIEW_SECONDS;
-            float u = u0 + t * duPerSecond;
-            float px = SatelliteManager.scanXAt(orbit, u, w, inset);
-            float py = SatelliteManager.scanYAt(orbit, u, h, inset);
+            float u = u0 + dir * t * duPerSecond;
+            float px = SatelliteManager.scanXAt(orbit, u, waveOffset, w, inset);
+            float py = SatelliteManager.scanYAt(orbit, u, waveOffset, h, inset);
             float pres = SatelliteManager.presence(orbit, u);
-            float env = Mathf.sin(p * Mathf.pi); // 首尾柔和淡入淡出
+            float env = Mathf.sin(p * Mathf.pi);
             float a = alpha * (0.25f + 0.75f * pres) * env;
             if (a < 0.06f) continue;
 
-            float ang = OrbitSatelliteController.tangentAngle(orbit, u, w, h, inset);
+            float ang = OrbitSatelliteController.tangentAngle(orbit, u, waveOffset, dir, w, h, inset);
             Draw.color(col, a * 0.42f);
             Fill.circle(px, py, 5.2f * zoomScl);
             Draw.color(Color.white, a * 0.95f);
@@ -772,33 +791,30 @@ public class SatelliteTrajectory {
     }
 
     /** 在 +10s / +20s / +30s / +40s / +50s 绘制切线方向箭头与时间标牌 */
-    private static void drawTimeMilestones(int orbit, float u0, float duPerSecond,
+    private static void drawTimeMilestones(int orbit, float u0, float waveOffset, int orbitDir, float duPerSecond,
                                            float w, float h, float inset,
                                            Color col, float alpha, boolean hovered, float zoomScl) {
+        int dir = orbitDir < 0 ? -1 : 1;
         for (float t = TIME_TICK_INTERVAL; t <= PREVIEW_SECONDS + 0.01f; t += TIME_TICK_INTERVAL) {
-            float u = u0 + t * duPerSecond;
-            float px = SatelliteManager.scanXAt(orbit, u, w, inset);
-            float py = SatelliteManager.scanYAt(orbit, u, h, inset);
+            float u = u0 + dir * t * duPerSecond;
+            float px = SatelliteManager.scanXAt(orbit, u, waveOffset, w, inset);
+            float py = SatelliteManager.scanYAt(orbit, u, waveOffset, h, inset);
             float pres = SatelliteManager.presence(orbit, u);
             float taper = horizonAlpha(t, PREVIEW_SECONDS);
             float a = alpha * (0.30f + 0.70f * pres) * Math.max(0.45f, taper);
-            float ang = OrbitSatelliteController.tangentAngle(orbit, u, w, h, inset);
+            float ang = OrbitSatelliteController.tangentAngle(orbit, u, waveOffset, dir, w, h, inset);
 
-            // 暗衬 + 彩色方向箭头（指向前进切线）
             Draw.color(Color.black, a * 0.6f);
             drawChevron(px, py, ang, 5.6f * zoomScl, 3.0f * zoomScl);
             Draw.color(col, a);
             drawChevron(px, py, ang, 5.6f * zoomScl, 1.7f * zoomScl);
 
-            // 刻度白芯小点
             Draw.color(Color.white, a * 0.9f);
             Fill.circle(px, py, 1.8f * zoomScl);
 
-            // 悬停显示全部 +10s..+50s；纯钉选仅显示 +20s / +40s 保持画面清爽
             int sec = Math.round(t);
             boolean showText = hovered || (sec == 20 || sec == 40);
             if (showText && pres > 0.08f) {
-                // 沿轨道法线方向偏移文字，避免压线
                 float normalAng = ang + 90f;
                 float off = 11.5f * zoomScl;
                 float lx = Mathf.clamp(px + Angles.trnsx(normalAng, off), 18f * zoomScl, w - 18f * zoomScl);
@@ -808,25 +824,24 @@ public class SatelliteTrajectory {
         }
     }
 
-    /** 绘制未来轨迹跨越地图边界的离场/重入传送标 */
+    /** 绘制未来轨迹跨越地图边界的离场/重入传送标（兼容顺行与逆行） */
     private static void drawWrapPortals(Color col, float alpha, boolean hovered, float zoomScl) {
         for (int i = 0; i < portalCount; i++) {
             WrapPortal p = portalBuf[i];
-            float exitAng = p.wrapX ? 0f : 90f;
-            float entryAng = p.wrapX ? 0f : 90f;
+            int dir = p.dir < 0 ? -1 : 1;
+            float exitAng = p.wrapX ? (dir > 0 ? 0f : 180f) : (dir > 0 ? 90f : 270f);
+            float entryAng = exitAng;
             float insetOff = 5f * zoomScl;
 
-            // 离场边界标（向右/向上指向边界外）
-            float ex = p.wrapX ? p.exitX - insetOff : p.exitX;
-            float ey = p.wrapX ? p.exitY : p.exitY - insetOff;
+            float ex = p.wrapX ? (dir > 0 ? p.exitX - insetOff : p.exitX + insetOff) : p.exitX;
+            float ey = p.wrapX ? p.exitY : (dir > 0 ? p.exitY - insetOff : p.exitY + insetOff);
             Draw.color(Color.black, alpha * 0.6f);
             drawChevron(ex, ey, exitAng, 6.2f * zoomScl, 3.2f * zoomScl);
             Draw.color(col, alpha * 0.92f);
             drawChevron(ex, ey, exitAng, 6.2f * zoomScl, 1.8f * zoomScl);
 
-            // 重入边界标（从对侧边界向图内进入）
-            float nx = p.wrapX ? p.entryX + insetOff : p.entryX;
-            float ny = p.wrapX ? p.entryY : p.entryY + insetOff;
+            float nx = p.wrapX ? (dir > 0 ? p.entryX + insetOff : p.entryX - insetOff) : p.entryX;
+            float ny = p.wrapX ? p.entryY : (dir > 0 ? p.entryY + insetOff : p.entryY - insetOff);
             Draw.color(Color.black, alpha * 0.6f);
             drawChevron(nx, ny, entryAng, 6.2f * zoomScl, 3.2f * zoomScl);
             Draw.color(Color.white, alpha * 0.95f);
@@ -835,12 +850,12 @@ public class SatelliteTrajectory {
             if (hovered) {
                 int sec = Math.max(1, Math.round(p.tCross));
                 String tag = "»+" + sec + "s";
-                float tx1 = p.wrapX ? ex - 18f * zoomScl : ex;
-                float ty1 = p.wrapX ? ey + 10f * zoomScl : ey - 12f * zoomScl;
+                float tx1 = p.wrapX ? ex - dir * 18f * zoomScl : ex;
+                float ty1 = p.wrapX ? ey + 10f * zoomScl : ey - dir * 12f * zoomScl;
                 drawWorldBadge(tag, tx1, ty1, col, alpha * 0.9f, zoomScl * 0.82f);
 
-                float tx2 = p.wrapX ? nx + 18f * zoomScl : nx;
-                float ty2 = p.wrapX ? ny + 10f * zoomScl : ny + 12f * zoomScl;
+                float tx2 = p.wrapX ? nx + dir * 18f * zoomScl : nx;
+                float ty2 = p.wrapX ? ny + 10f * zoomScl : ny + dir * 12f * zoomScl;
                 drawWorldBadge("«+" + sec + "s", tx2, ty2, Color.white, alpha * 0.9f, zoomScl * 0.82f);
             }
         }

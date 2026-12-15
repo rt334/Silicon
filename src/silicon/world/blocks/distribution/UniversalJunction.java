@@ -57,6 +57,10 @@ public class UniversalJunction extends Block {
     /** 方向图标（标准方位：0=上 1=右 2=下 3=左） */
     public static final TextureRegionDrawable[] dirIcons = {Icon.up, Icon.right, Icon.down, Icon.left};
 
+    /** 鼠标悬停实时流向提示配色：进料（蓝）、出料（橙黄） */
+    private static final Color COL_FLOW_IN = Color.valueOf("4aa8ff");
+    private static final Color COL_FLOW_OUT = Color.valueOf("ffb443");
+
     /** 预加载方向名称（保留接口兼容） */
     public static void initDirNames() {
         // 直接按当前语言包读取，避免游戏内切换语言后出现陈旧缓存
@@ -550,36 +554,45 @@ public class UniversalJunction extends Block {
             row.add(btn).size(58f, 32f).pad(2f);
         }
 
-        // ---------- 大地图选中流向微标 ----------
+        // ---------- 大地图选中/悬停实时流向微标（蓝=当前进料，橙黄=当前出料） ----------
 
         @Override
         public void drawSelect() {
             super.drawSelect();
+            float now = Time.time;
             for (int d = 0; d < 4; d++) {
-                int angle = cardinalToAngle(d);
-                int dom = UniversalJunctionLogic.dominantOutgoingLane(lanes, d);
-                if (dom == UniversalJunctionLogic.LANE_MAIN) {
-                    float ax = x + Geometry.d4x[angle] * tilesize * 0.64f;
-                    float ay = y + Geometry.d4y[angle] * tilesize * 0.64f;
-                    Draw.color(UniversalJunctionDialog.COL_MAIN, 0.92f);
-                    Fill.poly(ax, ay, 3, 2.8f, angle * 90f);
-                } else if (dom == UniversalJunctionLogic.LANE_OVERFLOW) {
-                    float ax = x + Geometry.d4x[angle] * tilesize * 0.62f;
-                    float ay = y + Geometry.d4y[angle] * tilesize * 0.62f;
-                    Draw.color(UniversalJunctionDialog.COL_OVERFLOW, 0.86f);
-                    Fill.poly(ax, ay, 3, 2.2f, angle * 90f);
-                }
+                boolean hasIn = buffer.indexes[d] > 0 || liveFlow.hasActiveInbound(d, now);
+                boolean hasOut = liveFlow.hasActiveOutbound(d, now);
+                if (!hasIn && !hasOut) continue;
 
-                // 该来料方向完全关闭且紧邻己方建筑时，在连接边标红线提示拒收
-                if (!isDisabled(d)) continue;
-                Building near = nearby(angle);
-                if (near == null || near.team != team) continue;
-                float cx = x + Geometry.d4x[angle] * tilesize * 0.5f;
-                float cy = y + Geometry.d4y[angle] * tilesize * 0.5f;
-                Draw.color(UniversalJunctionDialog.COL_WARN, 0.85f);
-                Draw.rect(Core.atlas.white(), cx, cy, tilesize * 0.86f, 1.5f, angle * 90f + 90f);
+                int angle = cardinalToAngle(d);
+                float nx = Geometry.d4x[angle];
+                float ny = Geometry.d4y[angle];
+                float ax = x + nx * tilesize * 0.64f;
+                float ay = y + ny * tilesize * 0.64f;
+                float outRot = angle * 90f;
+                float inRot = outRot + 180f;
+
+                if (hasIn && hasOut) {
+                    // 同侧同时存在进出（例如原路回流或双向对流）时沿边轻微并排错开，互不遮挡
+                    float tx = -ny * 2.1f;
+                    float ty = nx * 2.1f;
+                    drawFlowArrow(ax + tx, ay + ty, 2.15f, inRot, COL_FLOW_IN);
+                    drawFlowArrow(ax - tx, ay - ty, 2.15f, outRot, COL_FLOW_OUT);
+                } else if (hasIn) {
+                    drawFlowArrow(ax, ay, 2.7f, inRot, COL_FLOW_IN);
+                } else {
+                    drawFlowArrow(ax, ay, 2.7f, outRot, COL_FLOW_OUT);
+                }
             }
             Draw.color();
+        }
+
+        private void drawFlowArrow(float px, float py, float radius, float rotation, Color color) {
+            Draw.color(Color.black, 0.45f);
+            Fill.poly(px, py, 3, radius + 0.65f, rotation);
+            Draw.color(color, 0.94f);
+            Fill.poly(px, py, 3, radius, rotation);
         }
 
         // ---------- 存档（v3：16 字节紧凑存储 + 无损自动迁移 v1/v2） ----------

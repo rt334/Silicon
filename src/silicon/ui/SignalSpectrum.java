@@ -79,9 +79,13 @@ public class SignalSpectrum {
     private static final LabelRef[] occLabels = new LabelRef[SignalJammer.CHANNEL_MAX + 1];
     private static final LabelRef[] itfLabels = new LabelRef[SignalJammer.CHANNEL_MAX + 1];
     private static final LabelRef[] chLabels = new LabelRef[SignalJammer.CHANNEL_MAX + 1];
-
-    /** 节流相位（面板打开期间递增；5 tick 一轮，见 update() 里的刷新块） */
-    private static int tick;
+    /** 每行强度条动态颜色（正常信道色 / 弱边缘暗色 / 受干扰盲区绯红），避免每帧分配 */
+    private static final Color[] barColors = new Color[SignalJammer.CHANNEL_MAX + 1];
+    static {
+        for (int i = 1; i <= SignalJammer.CHANNEL_MAX; i++) {
+            barColors[i] = new Color(CH_COLORS[i - 1]);
+        }
+    }
 
     private SignalSpectrum() {
     }
@@ -155,36 +159,41 @@ public class SignalSpectrum {
             itf.label.setColor(Color.lightGray);
             itfLabels[ch] = itf;
             // 有效强度条（Prov<CharSequence> 构造器：值标签逐帧渲染；文本取预格式化的 effStr，
-            // 见该字段的注释——不要在 provider 里现调 fmtEff）
+            // 颜色根据达标/弱信号/受干扰盲区动态区分）
             spec.add(new Bar(
                     () -> effStr[ci],
-                    () -> CH_COLORS[c],
+                    () -> barColors[ci],
                     () -> effBuf[ci] / (float) SignalSource.MAX_STRENGTH
             )).growX().minWidth(W_BAR_MIN).height(18f).pad(1f);
             spec.row();
         }
+
+        // 推荐最干净信道行（按本点外部干扰最低的信道提示，零额外开销）
+        LabelRef recRef = new LabelRef();
+        recRef.label = spec.add("").colspan(5).center().color(Color.lightGray).padTop(3f).padBottom(1f).get();
+        recRef.label.setAlignment(arc.util.Align.center);
+        spec.row();
 
         // colspan 动态取宿主当前列数（信号源面板=5 个信道按钮列；不同宿主列数不同，
         // 固定 colspan 会只跨部分列、把宿主前几列撑宽导致按钮/标题错位）
         parent.add(spec).growX().minWidth(SECTION_MIN).colspan(parent.getColumns()).pad(1f);
         parent.row();
 
+        // 局部节流相位初值设为 4：打开面板首帧即触发 (4+1)%5==0，彻底消除前 1~4 帧空白闪烁
+        int[] phase = {4};
         parent.update(() -> {
             // 5 tick（约 12 Hz）刷新：卫星是移动的，节流太长会让面板数字明显落后于 H 覆盖（看起来两边"不一致"）
-            tick = (tick + 1) % 5;
-            if (tick != 0) return;
+            phase[0] = (phase[0] + 1) % 5;
+            if (phase[0] != 0) return;
             // 建筑可能在面板打开期间被摧毁——失效后立即停止采样（面板由 BlockConfigFragment 隐藏）
             if (at == null || !at.isValid()) return;
-            // 聚合范围 = 本面板所属编码：信号源=自身编码、中继=绑定编码、检测器=无（逐信道最强编码）。
-            // 判定端（中继激活/控制台绑定）本来就是逐编码的，这里对齐后"可用强度"列就是该编码真实可用的值。
+            // 聚合范围 = 本面板所属编码：信号源=自身编码、中继=绑定编码、检测器/干扰器=无（逐信道最强编码）。
             String scope = silicon.util.SignalOverlay.codeOf(at);
-            // 显示端唯一实现：地面 SINR ⊕ 同编码卫星 RSS 合成（与 H 覆盖完全同一函数——
-            // 所以 H 上的数字必然等于这里最高的那一行，不会两处对不上）
             SignalChannel.usableAll(at.team, at.x, at.y, effBuf, srcBuf, intBuf, codeBuf, scope);
             // 占用计数（信道拥挤度）：全部编码的在轨卫星，逐信道计数
             for (int ch = 1; ch <= SignalJammer.CHANNEL_MAX; ch++) satCnt[ch] = 0;
             for (SatelliteManager.SatelliteRecord r : SatelliteManager.satellites(at.team)) {
-                if (r.code != null && !SignalChannel.hasLiveSource(at.team, r.code)) continue; // 上行门控
+                if (r.code != null && !SignalChannel.hasUplink(at.team, r.code)) continue; // 上行门控（含 18s 应急维持）
                 int rc = r.channel;
                 if (rc < 1 || rc > SignalJammer.CHANNEL_MAX) continue; // 未绑定卫星不进信道视图
                 if (SatelliteManager.satelliteEffAt(r, at.x, at.y) > 0f) satCnt[rc]++;
@@ -193,10 +202,6 @@ public class SignalSpectrum {
             scopeRef.label.setText(scope == null
                     ? Core.bundle.get("block.silicon-signal.spectrum.scope.auto")
                     : Core.bundle.format("block.silicon-signal.spectrum.scope.code", scope));
-            // 占用计数与实际发射条件一致（signal/供电/enabled），断电或关闭的源不计入；
-            // 占用是"信道拥挤度"（含所有编码与其他队伍的干扰器），与按编码的强度列口径不同。
-            // 计数在信道循环外一次算完：原先每信道都要遍历一遍全部源/中继/干扰器（5×全表），
-            // 且 signalChannel() 会对每台中继重复求值 5 次（其内部还会扫全部源与卫星名册）。
             for (int ch = 1; ch <= SignalJammer.CHANNEL_MAX; ch++) { srcCnt[ch] = 0; jamCnt[ch] = 0; }
             for (SignalSource.SignalSourceBuild sb : SignalSource.allSources(at.team)) {
                 if (sb.emitting() && sb.channel >= 1 && sb.channel <= SignalJammer.CHANNEL_MAX) srcCnt[sb.channel]++;
@@ -207,31 +212,39 @@ public class SignalSpectrum {
                 if (rc >= 1 && rc <= SignalJammer.CHANNEL_MAX) srcCnt[rc]++;
             }
             for (SignalJammer.SignalJammerBuild jb : SignalJammer.allJammers()) {
-                if (!jb.enabled) continue;
+                if (!jb.jamming()) continue;
                 if (jb.jamChannel == SignalJammer.ALL) {
                     for (int ch = 1; ch <= SignalJammer.CHANNEL_MAX; ch++) jamCnt[ch]++;
                 } else if (jb.jamChannel >= 1 && jb.jamChannel <= SignalJammer.CHANNEL_MAX) {
                     jamCnt[jb.jamChannel]++;
                 }
             }
+            int bestCleanCh = SignalChannel.cleanestChannel(at.team, at.x, at.y, at);
+            float bestCleanNoise = Math.max(0f, intBuf[bestCleanCh] - SignalChannel.NOISE_FLOOR);
             for (int ch = 1; ch <= SignalJammer.CHANNEL_MAX; ch++) {
-                // 卫星计入占用：与地面源一样占用信道带宽
                 int src = srcCnt[ch] + satCnt[ch];
                 int jam = jamCnt[ch];
-                // 强度列：usableAll 已把卫星层按同一编码 RSS 合成进 effBuf（H 覆盖用的是同一个函数，
-                // 所以 H 上的数字 = 这里最高的一行，两边不会再出现不一致）
                 occLabels[ch].label.setText(Core.bundle.format("block.silicon-signal.spectrum.src", src, jam));
-                // Bar 的文本在这里（节流周期内）一次性格式化好，绘制期只读引用
-                effStr[ch] = fmtEff(effBuf[ch]);
-                // 注意两列口径不同（有意）：本"占用"列只数「直接打在该信道」的干扰器，
-                // 而下面"干扰"列来自 effectiveAll 的 jamA——它含邻信道泄漏（ACIR）与全信道干扰器。
-                // 因此一台只打信道 2 的干扰器会在信道 1 的干扰列显示非 0、占用列显示 0。
-                // I 标签必须预格式化：bundle.format 吃原始 float 会渲染全精度小数
+                float eff = effBuf[ch];
+                boolean jammed = eff <= 0f && SignalChannel.lastUsableJammed(ch);
+                if (jammed) {
+                    effStr[ch] = Core.bundle.get("block.silicon-signal.spectrum.jammed");
+                    barColors[ch].set(SignalJammer.JAM_COLOR);
+                } else if (eff > 0f && eff <= SignalRelay.FORWARD_THRESHOLD) {
+                    effStr[ch] = fmtEff(eff);
+                    barColors[ch].set(CH_COLORS[ch - 1]).lerp(Color.gray, 0.45f);
+                } else {
+                    effStr[ch] = fmtEff(eff);
+                    barColors[ch].set(CH_COLORS[ch - 1]);
+                }
                 itfLabels[ch].label.setText(Core.bundle.format("block.silicon-signal.spectrum.i",
                         fmtEff(intBuf[ch] - SignalChannel.NOISE_FLOOR)));
-                // 当前行高亮：信道号变色（行底色方案受嵌套布局挤压影响，弃用）
-                chLabels[ch].label.setColor(ch == cur ? curColor : Color.lightGray);
+                // 当前行高亮：cur == ch 或全信道干扰（cur == ALL）；检测器传 0 不高亮任何行
+                boolean highlight = (cur == SignalJammer.ALL) || (cur >= 1 && ch == cur);
+                chLabels[ch].label.setColor(highlight ? (cur == SignalJammer.ALL ? SignalJammer.JAM_COLOR : curColor) : Color.lightGray);
             }
+            recRef.label.setText(Core.bundle.format("block.silicon-signal.spectrum.recommend",
+                    bestCleanCh, fmtEff(bestCleanNoise)));
         });
     }
 

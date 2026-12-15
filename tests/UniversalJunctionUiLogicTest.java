@@ -285,6 +285,45 @@ public class UniversalJunctionUiLogicTest {
                 Math.abs(activeFlow.laneIdleTicks(0, 1, 225f) - 25f) < 1e-4f
                         && activeFlow.laneIdleTicks(0, 2, 225f) > 10000f, "");
 
+        // 13. 悬停实时进出方向判定（hasActiveInbound / hasActiveOutbound）
+        UniversalJunctionLogic.LiveFlowTracker<String> dirFlow = new UniversalJunctionLogic.LiveFlowTracker<>();
+        check("初始空载时四向均无活跃进出",
+                !dirFlow.hasActiveInbound(0, 100f) && !dirFlow.hasActiveOutbound(0, 100f)
+                        && !dirFlow.hasActiveInbound(1, 100f) && !dirFlow.hasActiveOutbound(1, 100f), "");
+
+        dirFlow.recordInbound(3, "copper", 100f);
+        check("仅入料未出料时：左(3)活跃进料，四向均无活跃出料",
+                dirFlow.hasActiveInbound(3, 120f)
+                        && !dirFlow.hasActiveOutbound(3, 120f)
+                        && !dirFlow.hasActiveOutbound(1, 120f), "");
+
+        dirFlow.recordMove(3, 1, UniversalJunctionLogic.LANE_MAIN, "copper", 125f);
+        check("真实搬运 3->1 后：左(3)进料活跃、右(1)出料活跃，其余方向不误亮",
+                dirFlow.hasActiveInbound(3, 150f)
+                        && dirFlow.hasActiveOutbound(1, 150f)
+                        && !dirFlow.hasActiveOutbound(3, 150f)
+                        && !dirFlow.hasActiveInbound(1, 150f)
+                        && !dirFlow.hasActiveInbound(0, 150f)
+                        && !dirFlow.hasActiveOutbound(2, 150f), "");
+
+        // 同侧原路回流：方向 2 同时有进有出
+        dirFlow.recordMove(2, 2, UniversalJunctionLogic.LANE_MAIN, "lead", 160f);
+        check("同侧双向流动时：方向 2 同时标记进料与出料活跃",
+                dirFlow.hasActiveInbound(2, 180f) && dirFlow.hasActiveOutbound(2, 180f), "");
+
+        // 超出活跃窗口后自动熄灭
+        float expiredNow = 160f + UniversalJunctionLogic.LIVE_FLOW_ACTIVE_TICKS + 1f;
+        check("超过 LIVE_FLOW_ACTIVE_TICKS 后活跃进出标志自动熄灭",
+                !dirFlow.hasActiveInbound(3, expiredNow)
+                        && !dirFlow.hasActiveOutbound(1, expiredNow)
+                        && !dirFlow.hasActiveInbound(2, expiredNow)
+                        && !dirFlow.hasActiveOutbound(2, expiredNow), "");
+
+        dirFlow.recordMove(0, 2, UniversalJunctionLogic.LANE_OVERFLOW, "silicon", 300f);
+        dirFlow.clear();
+        check("clear() 后立即清空全部活跃进出状态",
+                !dirFlow.hasActiveInbound(0, 305f) && !dirFlow.hasActiveOutbound(2, 305f), "");
+
         System.out.println("\n=== UniversalJunctionUiLogicTest (V5): " + pass + " / " + total + " passed ===");
         if (pass != total) {
             System.exit(1);
