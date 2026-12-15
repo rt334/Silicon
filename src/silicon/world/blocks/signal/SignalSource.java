@@ -416,7 +416,7 @@ public class SignalSource extends Block {
                             Mathf.ceil(hopCooldown / 60f));
                 }
                 return base + " · " + Core.bundle.get("block.silicon-signal-source.autohop.on");
-            }).color(Color.lightGray).pad(2f);
+            }).color(Color.lightGray).pad(2f).width(190f).wrap().left();
         }
 
         /** 选中时显示信号覆盖范围（供电=深蓝，断电=灰色；填充圆 + 圆环，类似电力节点；半径为像素，15 格 = 120px） */

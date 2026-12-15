@@ -264,7 +264,7 @@ public class SatelliteLocator extends Block {
                             "block.silicon-satellite-locator.degraded", (int) effectiveRangeTiles) + "[]";
                 }
                 return base;
-            }).color(Color.lightGray).pad(2f);
+            }).color(Color.lightGray).pad(2f).width(190f).wrap().left();
         }
 
         @Override

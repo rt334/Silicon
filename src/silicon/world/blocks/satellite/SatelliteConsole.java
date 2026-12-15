@@ -1120,7 +1120,7 @@ public class SatelliteConsole extends Block {
                         : "[#ff5a4a]" + Core.bundle.get("block.silicon-satellite-console.ui.link.err") + "[]";
                 return Core.bundle.format("block.silicon-satellite-console.hover.link",
                         sig, orbitKeyShort(selectedOrbit), link);
-            }).color(Color.lightGray).pad(2f).row();
+            }).color(Color.lightGray).pad(2f).width(190f).wrap().left().row();
             table.label(() -> {
                 if (!scheduleActive) return "";
                 int rem = (int) Math.ceil(scheduleRemainingSec());
@@ -1128,10 +1128,10 @@ public class SatelliteConsole extends Block {
                 return scheduleLeadSec > 0.5f
                         ? "[#ffb35c]" + Core.bundle.format("block.silicon-satellite-console.hover.scheduleTot", rem, eta) + "[]"
                         : "[#ffb35c]" + Core.bundle.format("block.silicon-satellite-console.hover.schedule", rem) + "[]";
-            }).color(Color.lightGray).pad(2f).row();
+            }).color(Color.lightGray).pad(2f).width(190f).wrap().left().row();
             table.label(() -> Core.bundle.format("block.silicon-satellite-console.roster.summary",
                     SatelliteManager.launchedCount(team), SatelliteManager.readyCount(team)))
-                    .color(Color.lightGray).pad(2f);
+                    .color(Color.lightGray).pad(2f).width(190f).wrap().left();
         }
 
         /** 供蓝图/复制粘贴带走绑定的信号编码（轨道属于发射时的一次性选择，不进配置） */

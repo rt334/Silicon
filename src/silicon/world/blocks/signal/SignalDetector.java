@@ -285,7 +285,7 @@ public class SignalDetector extends Block {
                     }
                 }
                 return cachedHover;
-            }).color(Color.lightGray).pad(2f);
+            }).color(Color.lightGray).pad(2f).width(190f).wrap().left();
         }
 
         /** 选中显示：弱提示圈；本队查看且存在干扰源时自动绘制 ±18° 绯红被动测向扇区 */

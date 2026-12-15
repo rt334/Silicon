@@ -237,7 +237,7 @@ public class SignalJammer extends Block {
                         ? Core.bundle.get("block.silicon-signal-jammer.status.active")
                         : Core.bundle.get(!enabled ? "block.silicon-signal-relay.status.off" : "block.silicon-signal-relay.status.noPower");
                 return Core.bundle.format("block.silicon-signal-jammer.hover", chStr, state) + " · " + mode;
-            }).color(Color.lightGray).pad(2f);
+            }).color(Color.lightGray).pad(2f).width(190f).wrap().left();
         }
 
         @Override

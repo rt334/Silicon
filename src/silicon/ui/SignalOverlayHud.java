@@ -35,6 +35,25 @@ public class SignalOverlayHud {
     private static final Seq<TextButton> legendButtons = new Seq<>();
     private static TextButton autoButton;
     private static String lastLegendSig = "";
+    /** 本帧是否需要重新 pack（只在图例重建/初始化后置位；文本读数变化不再触发布局） */
+    private static boolean needPack = true;
+
+    /**
+     * 固定列宽：光标读数每帧都在变（坐标位数、强度数字都会变），如果让 Label 决定宽度，
+     * root.pack() 后整条 HUD 的宽度每帧变化，居中位置随之左右跳动——这就是"奇怪的抖动"。
+     * 固定这两列宽度后，HUD 外框宽度恒定，读数变化只影响文字本身。
+     */
+    private static final float STATUS_WIDTH = 320f;
+    private static final float PROBE_WIDTH = 500f;
+    private static final float LEGEND_WIDTH = 520f;
+    /**
+     * 图例按钮固定宽度（实测原因：Arc 的 Label 在用 {@code setFontScale(0.76)} 之后，
+     * {@code getPrefWidth()} 会在两帧之间来回跳（同一段「自动」文字 12.92 ↔ 25.08），
+     * TextButton 的 prefWidth 跟着变 → 图例行重排 → 自动 / 编码按钮左右抖动。
+     * 按钮显式给死宽度后，布局不再读取那个不稳定的 prefWidth）。
+     */
+    private static final float AUTO_BUTTON_WIDTH = 44f;
+    private static final float LEGEND_BUTTON_WIDTH = 84f;
 
     public static void init() {
         if (Vars.headless || Vars.ui == null || Vars.ui.hudGroup == null) return;
@@ -51,8 +70,9 @@ public class SignalOverlayHud {
             statusLabel.setFontScale(0.75f);
             probeLabel = new Label("", Styles.outlineLabel);
             probeLabel.setFontScale(0.75f);
-            top.add(statusLabel).padRight(14f);
-            top.add(probeLabel);
+            top.left();
+            top.add(statusLabel).width(STATUS_WIDTH).left().padRight(14f);
+            top.add(probeLabel).width(PROBE_WIDTH).left();
         }).row();
 
         // 第 2 行：信道筛选（全部 / #1~#5） + 彩色编码图例（点击锁定）
@@ -61,7 +81,7 @@ public class SignalOverlayHud {
             for (int ch = 0; ch <= SignalJammer.CHANNEL_MAX; ch++) {
                 final int c = ch;
                 String text = c == 0 ? Core.bundle.get("signal.overlay.filter.all") : "#" + c;
-                TextButton btn = new TextButton(text, Styles.flatTogglet);
+            TextButton btn = new TextButton(text, Styles.flatTogglet);
                 btn.getLabel().setFontScale(0.76f);
                 btn.clicked(() -> SignalOverlay.toggleFilterChannel(c));
                 channelButtons[c] = btn;
@@ -72,15 +92,18 @@ public class SignalOverlayHud {
             legendRow = new Table();
             ScrollPane pane = new ScrollPane(legendRow, Styles.noBarPane);
             pane.setScrollingDisabled(false, true);
-            bar.add(pane).maxWidth(520f).height(26f);
+            bar.add(pane).width(LEGEND_WIDTH).height(26f);
         }).padTop(3f).row();
 
         Vars.ui.hudGroup.addChild(root);
+        root.pack();
+        needPack = false;
         lastLegendSig = "";
     }
 
     public static void reset() {
         lastLegendSig = "";
+        needPack = true;
         if (root != null) root.visible = false;
     }
 
@@ -137,14 +160,18 @@ public class SignalOverlayHud {
         if (!sig.equals(lastLegendSig)) {
             lastLegendSig = sig;
             rebuildLegend(team);
+            needPack = true;
         }
         syncLegendChecked(lockedCode);
 
-        // 5) 居中停靠在底部
+        // 5) 居中停靠在底部：列宽固定 + 只在布局变化时 pack（读数变化不再让整条 HUD 左右跳）
         root.visible = true;
-        root.pack();
+        if (needPack) {
+            needPack = false;
+            root.pack();
+        }
         float x = Core.graphics.getWidth() * 0.5f - root.getWidth() * 0.5f;
-        root.setPosition(Mathf.clamp(x, 8f, Math.max(8f, Core.graphics.getWidth() - root.getWidth() - 8f)), 34f);
+        root.setPosition(Mathf.round(Mathf.clamp(x, 8f, Math.max(8f, Core.graphics.getWidth() - root.getWidth() - 8f))), 34f);
     }
 
     private static String legendSignature(Team team) {
@@ -166,7 +193,7 @@ public class SignalOverlayHud {
         autoButton = new TextButton(Core.bundle.get("signal.overlay.filter.auto"), Styles.flatTogglet);
         autoButton.getLabel().setFontScale(0.76f);
         autoButton.clicked(() -> SignalOverlay.setLockedCode(null));
-        legendRow.add(autoButton).height(24f).padRight(3f);
+        legendRow.add(autoButton).size(AUTO_BUTTON_WIDTH, 24f).padRight(3f);
 
         ObjectSet<String> seen = new ObjectSet<>();
         Seq<SignalSourceBuild> srcs = SignalSource.allSources(team);
@@ -182,7 +209,7 @@ public class SignalOverlayHud {
             btn.getLabel().setFontScale(0.76f);
             btn.clicked(() -> SignalOverlay.toggleLockedCode(code));
             legendButtons.add(btn);
-            legendRow.add(btn).height(24f).padRight(3f);
+            legendRow.add(btn).size(LEGEND_BUTTON_WIDTH, 24f).padRight(3f);
         }
     }
 

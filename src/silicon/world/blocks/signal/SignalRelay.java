@@ -436,7 +436,7 @@ public class SignalRelay extends Block {
                     return state;
                 }
                 return Core.bundle.format("block.silicon-signal-relay.hover", selectedSource, signalChannel(), state);
-            }).color(arc.graphics.Color.lightGray).pad(2f);
+            }).color(arc.graphics.Color.lightGray).pad(2f).width(190f).wrap().left();
         }
 
         /** 选中时显示信号范围与同编码上游连线（激活=深蓝，未激活=灰色/断链绯红；纯卫星供信显星轨青菱标） */
