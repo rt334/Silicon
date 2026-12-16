@@ -9,19 +9,12 @@ import javazoom.jl.decoder.SampleBuffer;
 import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 
 /**
  * MP3 解码（JLayer，LGPL-2.1）。
- * <p>
- * 为什么自己解：SoLoud 能放 mp3，但对「流式声源」的 idSeek 会落到错误位置
- * （项目里为此外挂了 0.35s 读回校验与禁用拖动）。这里把 mp3 解成 WAV 再播，
- * 拖动自然精确——不再依赖流式 seek。
- * <p>
- * 注意：JLayer 的 SynthesisFilter 通过类加载器资源读取 {@code sfd.ser}
- * （{@code JavaLayerUtils.getResourceAsStream}），该文件随库打进 mod jar，
- * 桌面端 URLClassLoader 可正常读取；若某平台读不到，可回退到 FFmpeg。
  */
 public class Mp3Decoder implements PcmDecoder {
 
@@ -30,13 +23,15 @@ public class Mp3Decoder implements PcmDecoder {
         String n = fileName == null ? "" : fileName.toLowerCase();
         if (n.endsWith(".mp3")) return true;
         if (head == null || head.length < 4) return false;
+        // 避免误吞常见非 MP3 容器
+        if (TrackProbe.startsWith(head, "OggS") || TrackProbe.startsWith(head, "fLaC")
+                || TrackProbe.startsWith(head, "RIFF") || TrackProbe.isMp4(head)) {
+            return false;
+        }
         // ID3v2 头
         if (head[0] == 'I' && head[1] == 'D' && head[2] == '3') return true;
-        // MPEG 帧同步：0xFF 后高 3 位全 1
-        for (int i = 0; i + 1 < head.length; i++) {
-            if ((head[i] & 0xFF) == 0xFF && (head[i + 1] & 0xE0) == 0xE0) return true;
-        }
-        return false;
+        // 严格 4 字节 MPEG 帧头校验（排除 ADTS layer==00 与非法 version/bitrate/rate）
+        return TrackProbe.mpegSync(head) >= 0;
     }
 
     @Override
@@ -46,11 +41,15 @@ public class Mp3Decoder implements PcmDecoder {
         long frames = 0;
         long fileLen = Math.max(1L, src.length());
         int lastPercent = -1;
-        try (InputStream in = new BufferedInputStream(new FileInputStream(src), 1 << 16)) {
-            bitstream = new Bitstream(in);
+        Throwable primary = null;
+        try (CountingInputStream cin = new CountingInputStream(new BufferedInputStream(new FileInputStream(src), 1 << 16))) {
+            bitstream = new Bitstream(cin);
             Decoder decoder = new Decoder();
             Header header;
             while ((header = bitstream.readFrame()) != null) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new IOException("interrupted");
+                }
                 Obuffer ob = decoder.decodeFrame(header, bitstream);
                 if (ob instanceof SampleBuffer sb) {
                     if (wav == null) {
@@ -68,7 +67,7 @@ public class Mp3Decoder implements PcmDecoder {
                 }
                 bitstream.closeFrame();
                 if (onPercent != null) {
-                    int p = (int) Math.min(100L, Math.max(0L, bitstream.header_pos()) * 100L / fileLen);
+                    int p = (int) Math.min(100L, Math.max(0L, cin.bytesRead) * 100L / fileLen);
                     if (p != lastPercent) {
                         lastPercent = p;
                         onPercent.accept(p);
@@ -76,8 +75,18 @@ public class Mp3Decoder implements PcmDecoder {
                 }
             }
             if (wav == null) throw new IOException("no mp3 frames decoded");
+        } catch (Throwable t) {
+            primary = t;
+            throw t;
         } finally {
-            if (wav != null) wav.close();
+            if (wav != null) {
+                try {
+                    wav.close();
+                } catch (Throwable ce) {
+                    if (primary != null) primary.addSuppressed(ce);
+                    else throw ce;
+                }
+            }
             if (bitstream != null) {
                 try {
                     bitstream.close();
@@ -86,5 +95,35 @@ public class Mp3Decoder implements PcmDecoder {
             }
         }
         return frames;
+    }
+
+    /** 统计底层已读字节数，替代 JLayer 恒返回首帧偏移的 bitstream.header_pos() */
+    private static final class CountingInputStream extends FilterInputStream {
+        long bytesRead;
+
+        CountingInputStream(InputStream in) {
+            super(in);
+        }
+
+        @Override
+        public int read() throws IOException {
+            int b = super.read();
+            if (b >= 0) bytesRead++;
+            return b;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            int n = super.read(b, off, len);
+            if (n > 0) bytesRead += n;
+            return n;
+        }
+
+        @Override
+        public long skip(long n) throws IOException {
+            long s = super.skip(n);
+            if (s > 0) bytesRead += s;
+            return s;
+        }
     }
 }

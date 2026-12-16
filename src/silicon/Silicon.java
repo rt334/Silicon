@@ -112,18 +112,22 @@ public class Silicon extends Mod {
         // —— 音乐播放器：核心/网络/悬浮条初始化 ——
         MusicPlayer.init();
         MusicNetwork.init();
-        MusicBar.init();
+        if (!headless) {
+            MusicBar.init();
 
-        // ClientLoadEvent 时确保内置曲目已载入（Musics.* 此时已 load）
-        Events.on(EventType.ClientLoadEvent.class, e -> MusicPlayer.ensureInternalTracks());
+            // ClientLoadEvent 时确保内置曲目已载入（Musics.* 此时已 load）
+            Events.on(EventType.ClientLoadEvent.class, e -> MusicPlayer.ensureInternalTracks());
 
-        // 音乐播放器快捷键（默认 F9，可在设置里通过 core settings 调整）
-        Events.run(EventType.Trigger.update, () -> {
-            if (!state.isGame() && !ui.settings.isShown()) return;
-            if (Core.input.keyTap(musicKey())) {
-                MusicPlayerDialog.open();
-            }
-        });
+            // 音乐播放器快捷键（默认 F9，可在设置里通过 core settings 调整）
+            Events.run(EventType.Trigger.update, () -> {
+                if (ui == null || ui.settings == null || Core.scene == null) return;
+                if (!state.isGame() && !ui.settings.isShown()) return;
+                if (Core.scene.getKeyboardFocus() instanceof TextField) return;
+                if (Core.input.keyTap(musicKey())) {
+                    MusicPlayerDialog.open();
+                }
+            });
+        }
 
         // 主界面自动检查 GitHub 更新（可在设置中关闭；有更新才显示横幅，初始隐藏）
         Events.on(EventType.ClientLoadEvent.class, e -> {

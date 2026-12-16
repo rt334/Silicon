@@ -210,9 +210,11 @@ public class MusicPlayer {
             int removed = 0;
             for (Fi f : files) {
                 if (files.size - removed <= CACHE_MAX_FILES && total <= CACHE_MAX_BYTES) break;
+                String baseHash = f.nameWithoutExtension();
+                if (isHashInUse(baseHash)) continue;
                 // 源缓存：仍被曲目引用的不动；转码产物（wav/）是派生文件，按 LRU 删（代价只是重新解码）
                 boolean isTranscode = "wav".equalsIgnoreCase(f.parent() == null ? "" : f.parent().name());
-                if (!isTranscode && isReferenced(f.nameWithoutExtension())) continue;
+                if (!isTranscode && isReferenced(baseHash)) continue;
                 long len = f.length();
                 if (f.delete()) {
                     total -= len;
@@ -272,17 +274,25 @@ public class MusicPlayer {
     /** 当前激活的专辑名（null = 全部曲目）；决定「上一首/下一首」在专辑内切换并限定循环范围 */
     private static String activeAlbum = null;
 
+    private static long nowMs() {
+        return System.currentTimeMillis();
+    }
+
     private static boolean playing = false;
     private static int localVoiceId = -1;
-    private static float lastBlip = 0;
+    private static long lastBlipMs = 0L;
     /** 用户主动暂停中（可恢复）。与 pausedPosition 区分：后者 seek() 也会写，不能用来判定「暂停中」 */
     private static boolean pausedByUser = false;
     /** 暂停时保存的进度（秒）；恢复播放时 seek 回该位置 */
     private static float pausedPosition = 0f;
-    /** 暂停时保存的声源时长（秒）；暂停后声源被停止、trackLength() 无法再从 voice 读取，
-     *  对「仅声源可知长度、曲目探测失败」的外部歌曲（如超长/不可探测）会回退 -1，导致暂停时进度显示变 0。
-     *  暂停时暂存该长度，暂停期间 trackLength() 优先用它，恢复后清空。 */
+    /** 异步起播（下载/转码）期间保留的恢复进度（秒），避免 resume() 走异步时丢弃 pausedPosition */
+    private static float pendingAsyncResumePos = -1f;
+    /** 暂停时保存的声源时长（秒）；暂停后声源被停止、trackLength() 无法再从 voice 读取 */
     private static float pausedLength = -1f;
+    /** 当前曲目时长热路径缓存（避免渲染线程每帧调 trackLength() 触发多次磁盘/反射/正则） */
+    private static String cachedTrackLenKey = null;
+    private static float cachedTrackLen = -1f;
+    private static long cachedTrackLenAtMs = 0L;
     /** 已解析文件绝对路径 → 时长（秒）缓存，避免反复用 Music.create 读取耗时 */
     private static final ObjectMap<String, Float> lengthCache = new ObjectMap<>();
     /** 转码失败的曲目 hash：避免每次播放都重试（直接退回原生播放或提示） */
@@ -297,54 +307,49 @@ public class MusicPlayer {
         return p.endsWith(".mp3") || p.endsWith(".ogg") || p.endsWith(".wav");
     }
     private static boolean autoAdvancing = false;
-    /** 最近一次 seek 的游戏内时间（秒）；seek 后给 Soloud 一段恢复期，防止流式声源跳转瞬间被误判为「已播完」而跳歌 */
-    private static float lastSeekAt = -1000f;
-    /** 上一帧本地位置（秒），用于识别 LOOP_ONE 原生循环在曲末回绕到 0 的进度回退（区分于手动拖动 seek） */
+    /** 最近一次 seek 的墙钟时刻（毫秒）；seek 后给 Soloud 1 秒恢复期，防止流式声源跳转瞬间被误判为「已播完」 */
+    private static long lastSeekAtMs = 0L;
+    /** 上一次 A-B 回跳 seek 时刻（毫秒），防止连续多帧重复触发 idSeek */
+    private static long lastAbSeekAtMs = 0L;
+    /** 上一帧本地位置（秒），用于识别 LOOP_ONE 原生循环在曲末回绕到 0 的进度回退 */
     private static float lastPos = 0f;
     private static boolean initialized = false;
-    /** 待应用的恢复进度（秒）；<0 表示无。resume 后不立即 idSeek（新流式声源可能未就绪，实测即时 seek 会原生崩溃），
-     *  推迟到声源确认存活（isPlaying 且在 beginPlayback 后经过 0.3s）再应用 */
+    /** 待应用的恢复进度（秒）；<0 表示无。需等声源存活且距建源 ≥300ms 才应用 idSeek */
     private static float pendingResumeSeek = -1f;
-    /** 恢复播放（pause→resume）给慢速加载的流式/外部声源延长的确认窗口截止时刻（秒）。
-     *  暂停前已确认播放过的曲目，恢复后给比全新选曲更长的加载期，避免其尚未回到播放态就被
-     *  「从未播放→停止」守卫误杀；窗口过期仍未恢复则停（不自动跳到内置/其它曲）。 */
-    private static float resumeGraceUntil = -1f;
-    /** 恢复播放的额外加载确认窗口时长（秒）：URL/流式外部声源回到播放态可能超过 0.5s 的常规 ADVANCE_DELAY */
-    private static final float RESUME_GRACE = 3f;
+    /** 恢复播放（pause→resume）给慢速加载流式声源延长的确认窗口截止时刻（毫秒） */
+    private static long resumeGraceUntilMs = 0L;
+    /** 恢复播放的额外加载确认窗口时长（毫秒） */
+    private static final long RESUME_GRACE_MS = 3000L;
+    /** 建源后允许首次 idSeek 的最小等待时长（毫秒，防 arc64.dll 原生崩溃） */
+    private static final long VOICE_SEEK_GUARD_MS = 300L;
     /** 暂停发生前是否确实在播放（记录给 resume 决定是否延长加载确认窗口） */
     private static boolean wasPlayingBeforePause = false;
-    /** 倒放累积回退的目标位置（秒）：每次以它减去 step，再统一抽稀 seek。独立于 currentTime 驱动，
-     *  避免读取-回写之间被流式解码器正向推进干扰（这是此前「完全不能倒放」的深层根因之一） */
+    /** 倒放累积回退的目标位置（秒） */
     private static float lastReversePos = 0f;
-    /** 上次倒放实际执行 idSeek 的时刻（秒），用于抽稀 */
-    private static float lastReverseSeekAt = 0f;
+    /** 上次倒放实际执行 idSeek 的时刻（毫秒），用于抽稀 */
+    private static long lastReverseSeekAtMs = 0L;
     /** 倒放抽稀计数（每 N 帧才 seek 一次） */
     private static int reverseTick = 0;
 
-    /** seek 结果校验：目标位置（秒）。Soloud 对部分流式外部声源（典型：mp3 流）的 idSeek 可能落到
-     *  错误位置——跳到极高进度（随即「播完」被误判自然结束而自动跳下一首，表现为「外部曲拖进度跳到 game2」）
-     *  或归零（表现为「暂停恢复后进度跳回开头」）。对每次实际下发的同步 seek 安排校验：
-     *  0.35s 后读回真实位置，与目标差超过容差则再等 0.5s 复查，两次都不匹配判失败。 */
+    /** seek 结果校验：目标位置（秒） */
     private static float seekVerifyTarget = -1f;
-    /** 下次 seek 校验检查时刻（秒）；<0 表示无待校验 seek */
-    private static float seekVerifyAt = -1f;
+    /** 下次 seek 校验检查时刻（毫秒）；<=0 表示无待校验 seek */
+    private static long seekVerifyAtMs = 0L;
     /** seek 校验连续不匹配次数（≥2 判失败） */
     private static int seekVerifyFails = 0;
     /** 当前声源 seek 已被判定不可靠（校验失败置位）：该曲禁用拖动/±10s，resume 不再尝试 seek，播完不再推进 */
     private static boolean seekUnreliable = false;
-    /** 超长 flac 走流式播放（全量解码超内存上限）时的预置标记：流式 seek 原生损坏（idSeek 后位置归 0），
-     *  建源时直接禁用拖动，而非等校验失败停播（2026-09-04 实测，见 beginPlayback flac 分支注释） */
+    /** 超长 flac 走流式播放时的预置标记 */
     private static boolean streamSeekBroken = false;
 
-    /** 当前本机声源是否曾确认进入播放态（用于区分「自然播完可推进」与「新声源启动即失败」：
-     *  后者不得静默跳到别的曲目（曾因误判把本地曲跳成内置曲），应停播并留日志 */
+    /** 当前本机声源是否曾确认进入播放态 */
     private static boolean voiceEverPlayed = false;
-    /** 随机循环（LOOP_SHUFFLE）的播放顺序（tracks 索引）；进入随机模式或曲目库/作用域变化时重建 */
+    /** 随机循环（LOOP_SHUFFLE）的播放顺序（tracks 索引） */
     private static final Seq<Integer> shuffleOrder = new Seq<>();
     private static boolean shuffleDirty = true;
 
-    /** 声源结束检测的静默阈值（秒）：自然播完后等待该时长再推进下一首，避免新声源流式加载未就绪时重复推进 */
-    private static final float ADVANCE_DELAY = 0.5f;
+    /** 声源结束检测的静默阈值（毫秒）：自然播完/建源确认等待 500ms */
+    private static final long ADVANCE_DELAY_MS = 500L;
 
     /** 单个活跃声源句柄（本机 owner 或远程，可叠加）。远程按 ownerUuid 区分归属 */
     static class Voice {
@@ -353,9 +358,7 @@ public class MusicPlayer {
         boolean isLocalOwner;
         int voiceId;
         float lastX, lastY;
-        float createdAt;       // 创建时刻（秒），用于判断远程声源是否已足够久可安全清理
-        /** 主动被暂停（owner 暂停播放 / 本机暂停全部远程声源）。暂停中的远程声源不得被当「自然播完」清理，
-         *  否则 owner 暂停后恢复（resumeRemoteVoice 只是 setPaused(false)）声源早已被销毁 → 恢复无声。 */
+        long createdAtMs;      // 创建时刻（毫秒），用于判断远程声源是否已足够久可安全清理
         boolean paused;
         Sound sound;           // 对应 createStream 的 Sound，停止/清理时需 dispose 释放原生 Soloud 源
     }
@@ -428,18 +431,16 @@ public class MusicPlayer {
         activeAlbum = (alb == null || alb.isEmpty()) ? null : alb;
         // 持久化专辑若已被删除则回退到全部，避免悬浮条显示幽灵专辑名且 next/prev 失效
         if (activeAlbum != null && !existsAlbum(activeAlbum)) activeAlbum = null;
-        // current 越界（如曲目已删除）时回退到 -1，避免 currentTrack 越界；空库时保留 -1
-        if (current < -1 || (tracks.size > 0 && current >= tracks.size)) {
+        // current 越界（含空库 tracks.size==0）时回退到 -1，避免 currentTrack/trackLength/resume 越界崩溃
+        if (current < -1 || current >= tracks.size) {
             current = -1;
             Core.settings.put(CFG_LAST, current);
         }
 
         Events.run(EventType.Trigger.update, MusicPlayer::update);
-        // 退出地图（回到主菜单/进地图编辑器）时立刻停止播放：此前音乐会跟着回到主菜单继续响。
-        // 只在「离开游戏地图」这个方向停（to == menu）；进入地图属于用户主动点播，不动。
-        // 停播顺带会让原生音乐压制自动放开（见 tickNativeMusic 的 isAudioActive 判定）。
+        // 退出地图（回到主菜单/进地图编辑器）时立刻停止播放（含 0:00 暂停态与转码中）
         Events.on(EventType.StateChangeEvent.class, e -> {
-            if (e.to == mindustry.core.GameState.State.menu && (playing || isStarting() || pausedPosition > 0f)) {
+            if (e.to == mindustry.core.GameState.State.menu && (isAudioActive() || pausedPosition > 0f)) {
                 Log.info("[Music] leaving map, stopping playback");
                 stop();
             }
@@ -542,7 +543,9 @@ public class MusicPlayer {
         Album a = album(albumIndex);
         if (a == null || trackIndex < 0 || trackIndex >= tracks.size) return;
         if (a.hashes == null) a.hashes = new Seq<>();
-        a.hashes.addAll(tracks.get(trackIndex).cacheHash);
+        String h = tracks.get(trackIndex).cacheHash;
+        if (h == null || h.isEmpty() || a.hashes.contains(h)) return;
+        a.hashes.add(h);
         saveAlbums();
         shuffleDirty = true;
     }
@@ -572,7 +575,7 @@ public class MusicPlayer {
         boolean changed = false;
         for (Album a : albums) {
             if (a == null || !albumName.equals(a.name) || a.hashes == null) continue;
-            if (a.hashes.remove(hash)) changed = true;
+            while (a.hashes.remove(hash)) changed = true;
         }
         if (changed) {
             saveAlbums();
@@ -583,9 +586,13 @@ public class MusicPlayer {
     public static void removeFromAlbum(int albumIndex, int trackIndex) {
         Album a = album(albumIndex);
         if (a == null || trackIndex < 0 || trackIndex >= tracks.size || a.hashes == null) return;
-        a.hashes.remove(tracks.get(trackIndex).cacheHash);
-        saveAlbums();
-        shuffleDirty = true;
+        String h = tracks.get(trackIndex).cacheHash;
+        boolean changed = false;
+        while (a.hashes.remove(h)) changed = true;
+        if (changed) {
+            saveAlbums();
+            shuffleDirty = true;
+        }
     }
 
     /** 当前激活专辑名（null = 全部曲目） */
@@ -736,14 +743,14 @@ public class MusicPlayer {
     // 游戏自带音乐（原生音乐）压制
     // ------------------------------------------------------------------
 
-    /** 原生淡出时长（秒）：SoundControl.foutTime 默认 120 秒，压制时临时改小，让游戏自己的淡出快速完成 */
-    private static final float NATIVE_FADE_TIME = 1.5f;
+    /** 原生淡出时长（tick，SoundControl.foutTime 单位为 tick，默认 120 tick = 2s；90 tick = 1.5s） */
+    private static final float NATIVE_FADE_TIME = 90f;
     /** 0=未压制 1=正在淡出（保留当前曲、让游戏自己淡出） 2=已静音（后续新曲立即停） */
     private static int nativeState = 0;
     private static float nativeSavedFoutTime = -1f;
-    private static float nativeLastStop = -100f;
-    /** 压制开始时刻：状态 1（等游戏自己淡出）超时兜底用 */
-    private static float nativeSuppressStart = -100f;
+    private static long nativeLastStopMs = 0L;
+    /** 压制开始时刻（毫秒）：状态 1 超时兜底用 */
+    private static long nativeSuppressStartMs = 0L;
 
     /**
      * 本模组音乐的「活跃」判定：正在播放 / 正在起播（转码） / **用户主动暂停中**。
@@ -798,31 +805,24 @@ public class MusicPlayer {
 
             if (nativeState == 0) {
                 nativeState = sc.getCurrent() == null ? 2 : 1;
-                nativeSuppressStart = Time.time;
+                nativeSuppressStartMs = nowMs();
                 nativeSavedFoutTime = sc.foutTime;
                 sc.foutTime = NATIVE_FADE_TIME;
                 Log.info("[Music] native music suppressed (fout=" + nativeSavedFoutTime + " -> " + NATIVE_FADE_TIME
                         + ", current=" + (sc.getCurrent() == null ? "none" : "playing") + ")");
             } else if (nativeState == 1) {
-                // 游戏自己在 update() 里淡出（每帧调 silence() → play(null)），current 归空即淡出完成。
-                // 但若它内部 silenced 已是 true，play(null) 会直接 return、根本不会淡出——它自己
-                // playRandom()→playOnce() 挑过新曲后就是这个状态（playOnce 不清 silenced）。
-                // 那种情况必须超时兜底硬停，否则原生音乐会一直以满音量压在我们的音乐上，且状态机永远卡在 1。
                 if (sc.getCurrent() == null) {
                     nativeState = 2;
-                } else if (Time.time - nativeSuppressStart > NATIVE_FADE_TIME * 2f + 0.5f) {
+                } else if (nowMs() - nativeSuppressStartMs > 3500L) {
                     Log.warn("[SiliconMusic] native music fade timeout (silenced internally), hard stop");
                     sc.stop();
                     nativeState = 2;
                 }
             } else if (sc.getCurrent() != null) {
-                // 已静音期间它又挑到新曲（playOnce 不检查 silenced，且 playOnce 把音量直接设为满值，
-                // 不是慢慢淡入）——所以游戏内逐帧补停，绝不与我们的音乐重叠；
-                // 主菜单里游戏每帧都会重新 play(Musics.menu)，逐帧停会造成原生声源每秒 60 次建/销，
-                // 改为 5 秒一次的节奏（菜单曲是 120 秒淡入，前几秒本来听不到）。
-                float gap = mindustry.Vars.state.isMenu() ? 5f : 0f;
-                if (Time.time - nativeLastStop >= gap) {
-                    nativeLastStop = Time.time;
+                long gapMs = (mindustry.Vars.state != null && mindustry.Vars.state.isMenu()) ? 5000L : 0L;
+                long now = nowMs();
+                if (now - nativeLastStopMs >= gapMs) {
+                    nativeLastStopMs = now;
                     sc.stop();
                 }
             }
@@ -835,131 +835,116 @@ public class MusicPlayer {
 
     private static void tickLocal() {
         if (!playing || localVoiceId < 0) return;
-        // 音乐独立于游戏暂停（Fix 9）：声源挂 musicBus，ESC 暂停不影响播放，
-        // 故不再对游戏暂停短路——进度与推进逻辑正常执行。
-        // 恢复播放的延迟 seek：新声源确认存活（isPlaying 且距建源 ≥0.3s）才应用 seek。
-        // 必须 isPlaying 才 apply：soloud 对未就绪声源 idSeek 会原生崩溃（见 seek() 铁律注释）。
-        // 外部流式/URL 声源缓冲中存的 pending，会在声源转为真正播放态后自动应用（安全可等的延迟）。
-        if (pendingResumeSeek >= 0f && Core.audio.isPlaying(localVoiceId) && Time.time - lastBlip >= 0.3f) {
+        long now = nowMs();
+        // 恢复播放的延迟 seek：新声源确认存活（isPlaying 且距建源 ≥300ms）才应用 seek
+        if (pendingResumeSeek >= 0f && Core.audio.isPlaying(localVoiceId) && now - lastBlipMs >= VOICE_SEEK_GUARD_MS) {
             float s = pendingResumeSeek;
             pendingResumeSeek = -1f;
             seek(s);
         }
-        // seek 结果校验（修外部曲「拖进度跳到极高进度/归零→跳 game2/恢复进度归零」）：
-        // 对同步下发的 idSeek，在 0.35s 后读回声源真实位置比对目标；不匹配再等 0.5s 复查一次，
-        // 两次都不匹配判「该声源 seek 不可靠」→ 立即停播并提示，绝不留在错误位置继续播。
-        if (seekVerifyAt > 0f && Time.time >= seekVerifyAt && localVoiceId >= 0 && !reverse) {
+        // seek 结果校验（350ms 后首查，不匹配再等 500ms 复查，两次不匹配判不可靠并停播）
+        if (seekVerifyAtMs > 0L && now >= seekVerifyAtMs && localVoiceId >= 0 && !reverse) {
             if (Core.audio.isPlaying(localVoiceId)) {
                 float pos = SoloudBridge.getPosition(localVoiceId);
                 float tol = 3f + Math.abs(seekVerifyTarget) * 0.05f;
                 if (!Float.isNaN(pos) && !Float.isInfinite(pos) && Math.abs(pos - seekVerifyTarget) <= tol) {
-                    // 校验通过：清空校验状态
-                    seekVerifyAt = -1f;
+                    seekVerifyAtMs = 0L;
                     seekVerifyTarget = -1f;
                 } else {
                     seekVerifyFails++;
                     if (seekVerifyFails >= 2) {
                         Log.warn("[SiliconMusic] seek verify failed (target=" + seekVerifyTarget + "s, pos=" + pos + "s) - stream seek unreliable, stopping");
                         seekUnreliable = true;
-                        seekVerifyAt = -1f;
+                        seekVerifyAtMs = 0L;
                         seekVerifyTarget = -1f;
                         pendingResumeSeek = -1f;
                         stopLocal();
                         bcast("stop");
                         toast("musicplayer.seekFail", null);
                     } else {
-                        seekVerifyAt = Time.time + 0.5f; // 解码器可能仍在缓冲/回同步，给 0.5s 复查
+                        seekVerifyAtMs = now + 500L;
                     }
                 }
             } else {
-                // 声源尚未回到播放态（外部流缓冲中）：推迟复查；若 seek 已过去 1s 仍未播放态，
-                // 交由下方「播完检测」的新增守卫处理（seek 落到末尾之外的典型表现）
-                seekVerifyAt = Time.time + 0.5f;
+                seekVerifyAtMs = now + 500L;
             }
         }
-        // 倒放：进度按「帧时长 × 实际速率」反向回退（近似倒着播放）；回退到开头则停播（保留开关状态）。
-        // 修复（2026-09-03 rev2）：此前倒放分支开头有 `!Core.audio.isPlaying(id)` 守卫——Soloud 流式声源
-        // 在 idSeek 跳转瞬间会短暂返回非播放态，导致每帧都被跳过，从未真正 seek →「完全不能倒放」。
-        // 现去掉 isPlaying 守卫（倒放期间声源必然已处于本机播放态），只保留 localVoiceId 判空；
-        // 并对 seek 抽稀（每 2 帧 seek 一次 + 最小 25ms 推进），给流式解码器稳定时间，避免连续 seek
-        // 互相覆盖/与解码器打架导致跳不动。lp 为上一次实际 seek 的位置，持续累积回退。
+        // 倒放：进度按「帧时长(秒) × 实际播放速率(pitch*speed)」反向回退；从 0:00 新开播时自动从曲末开始倒放
         if (reverse) {
             if (localVoiceId < 0) return;
-            // 修复（2026-09-03 rev3）：beginPlayback/stopLocal 会把 lastReversePos 重置为 0，
-            // 而「倒放开启状态下 暂停→恢复」时 resume 会 seek 回暂停位置（如 45s），
-            // 若仍以 0 为起点，第一步 target=0-step<0 就会立即 stopLocal → 恢复即停，无法继续倒着播。
-            // 这里在 lastReversePos 尚未初始化到本声源真实起点（≤0，即刚建源/刚恢复）时，
-            // 用 currentTime()（本帧若为 resume 已被 pendingResumeSeek 应用，返回目标位置）作起点，
-            // 让倒放从实际位置继续回退；新播起点为 0 时仍符合「到开头自动停止」语义。
-            if (lastReversePos <= 0f) lastReversePos = currentTime();
-            // 修复（倒放速度）：Time.delta 单位是 tick（60 tick/s，60fps 下每帧 ≈1.0），而声源位置/进度单位是
-            // 秒——此前直接把 Time.delta 当秒用，倒放以约 60 倍速回退（「倒放速度快」根因）。换算 /60 才是
-            // 真实 1x 速率；下限 1/120s 仅防御异常帧计时（正常 60fps 为 1/60s，不触发）。
-            float step = Math.max(1f / 120f, Time.delta / 60f);
+            if (!Core.audio.isPlaying(localVoiceId) && !voiceEverPlayed) {
+                if (now - lastBlipMs < ADVANCE_DELAY_MS) return;
+                stopLocal();
+                return;
+            }
+            if (Core.audio.isPlaying(localVoiceId)) voiceEverPlayed = true;
+            if (lastReversePos <= 0f) {
+                float cur = currentTime();
+                if (cur <= 0.05f) {
+                    float len = trackLength();
+                    lastReversePos = len > 1f ? Math.max(0f, len - 0.5f) : cur;
+                } else {
+                    lastReversePos = cur;
+                }
+            }
+            float effRate = Math.max(0.05f, pitch * speed);
+            float step = Math.max(1f / 120f, (Time.delta / 60f) * effRate);
             float target = lastReversePos - step;
             lastReversePos = target;
-            lastSeekAt = Time.time;
-            // 抽稀：间隔至少 2 帧且 25ms 才真正 idSeek，避免每帧 seek 与流式解码互相干扰
-            if (Time.time - lastReverseSeekAt >= 0.025f && ++reverseTick >= 2) {
+            lastSeekAtMs = now;
+            if (now - lastReverseSeekAtMs >= 25L && ++reverseTick >= 2) {
                 reverseTick = 0;
-                lastReverseSeekAt = Time.time;
+                lastReverseSeekAtMs = now;
                 if (target <= 0f) {
                     stopLocal();
                     bcast("stop");
-                } else if (localVoiceId >= 0 && Core.audio.isPlaying(localVoiceId) && Time.time - lastBlip >= 0.3f) {
+                } else if (localVoiceId >= 0 && Core.audio.isPlaying(localVoiceId) && now - lastBlipMs >= VOICE_SEEK_GUARD_MS) {
                     SoloudBridge.seek(localVoiceId, Math.max(0f, target));
                 }
             }
             return;
         }
-        // A-B 区间循环：进度到达 B 点（hi）后回转到 A 点（lo），实现区间重复
+        // A-B 区间循环：增加 250ms 冷却避免连续多帧重复 seek
         if (hasAb()) {
             float pos = currentTime();
             float lo = Math.min(abA, abB);
             float hi = Math.max(abA, abB);
-            if (pos >= hi) {
+            if (pos >= hi && now - lastAbSeekAtMs >= 250L) {
+                lastAbSeekAtMs = now;
                 seek(lo);
-            } else if (Time.time - lastSeekAt >= 1.0f && lastPos - pos > 0.5f) {
-                // LOOP_ONE 原生循环在曲末无痕回绕到 0：位置相对上帧明显回退，且非手动拖动后刚发生，
-                // 说明整曲被原生层重启，把播放无缝拉回区间起点，避免每圈先播一段 [0,lo) 再进区间
+            } else if (now - lastSeekAtMs >= 1000L && now - lastAbSeekAtMs >= 250L && lastPos - pos > 0.5f) {
+                lastAbSeekAtMs = now;
                 seek(lo);
             }
             lastPos = currentTime();
         }
-        // 仍在播放（含暂停态，暂停时 Soloud 的 id 仍有效）→ 复位推进守卫
         if (Core.audio.isPlaying(localVoiceId)) {
             autoAdvancing = false;
             voiceEverPlayed = true;
             return;
         }
-        // 声音已结束（非循环播完或已 stop）
-        if (autoAdvancing) return; // 上一条刚触发推进，等新声源就绪，避免重复推进/跳曲
-        if (Time.time - lastSeekAt < 1.0f) return; // seek 后声源可能瞬时未就绪，误判已播完会跳歌
-        // seek 校验未完成且声源在 seek 后 2.5s 内就结束——典型为「不可靠 seek 落到曲末之外」立即播完：
-        // 判定该声源 seek 不可靠并停播，绝不自动推进下一首（「外部曲拖进度跳到 game2」根因）。
-        // 正常拖动到曲末附近时校验会在 0.35s 内通过（还剩 ≥0.5s 尾音），不会进入此分支。
-        if (seekVerifyAt > 0f && Time.time - lastSeekAt < 2.5f) {
+        if (autoAdvancing) return;
+        if (now - lastSeekAtMs < 1000L) return;
+        if (seekVerifyAtMs > 0L && now - lastSeekAtMs < 2500L) {
             Log.warn("[SiliconMusic] voice ended right after seek with verify pending - stream seek unreliable, stopped without advance");
             seekUnreliable = true;
-            seekVerifyAt = -1f;
+            seekVerifyAtMs = 0L;
             seekVerifyTarget = -1f;
             stopLocal();
             toast("musicplayer.seekFail", null);
             return;
         }
-        if (Time.time - lastBlip < ADVANCE_DELAY) return; // 新声源流式加载未就绪的静默窗口
-        if (resumeGraceUntil > Time.time) return; // 恢复播放（pause→resume）的延长加载确认窗口：慢速 URL/流式外部声源
+        if (now - lastBlipMs < ADVANCE_DELAY_MS) return;
+        if (resumeGraceUntilMs > now) return;
         if (!voiceEverPlayed) {
-            // 静默窗口过后仍从未进入播放态 → 启动即失败（解码不支持/缓存损坏/文件缺失）。
-            // 不自动跳到别的曲目（此前会静默推进成「内置歌曲」），停播并留日志便于排查。
             MusicTrack cur = currentTrack();
             Log.warn("Playback failed to start, stopped without auto-skip: " + (cur == null ? "?" : cur.name));
-            resumeGraceUntil = -1f;
+            resumeGraceUntilMs = 0L;
             stopLocal();
             return;
         }
         autoAdvancing = true;
-        lastBlip = Time.time;
+        lastBlipMs = now;
         autoAdvance();
     }
 
@@ -1062,22 +1047,20 @@ public class MusicPlayer {
             // 注意：主动暂停的远程声源（v.paused）isPlaying 也为 false，但不得在此清理——否则
             // owner 暂停后恢复（仅 setPaused(false)）声源已被销毁，恢复无声。故用 v.paused 区分「自然播完」与「被暂停」；
             // 暂停态超过 5 分钟仍未恢复则视为僵死清理，避免无限常驻。
-            if (!v.isLocalOwner && !Core.audio.isPlaying(v.voiceId) && Time.time - v.createdAt > 2f
-                    && (!v.paused || Time.time - v.createdAt > 300f)) {
+            long now = nowMs();
+            if (!v.isLocalOwner && !Core.audio.isPlaying(v.voiceId) && now - v.createdAtMs > 2000L
+                    && (!v.paused || now - v.createdAtMs > 300_000L)) {
                 disposeVoice(v);
                 voices.remove(i);
                 continue;
             }
-            // 本机声源原点跟随玩家（自己永远在声源处 → 恒 0 位移全音量）；
-            // 远程声源原点固定在 owner 位置，听者按「自己到 owner」衰减。
             if (v.isLocalOwner) {
-                // player 在主菜单可能为 null（本模组音乐允许在菜单播放）：直接解引用会 NPE，
-                // 被外层 catch 吞掉后声源已被 dispose 但没有 stop，可能留下无法回收的残留声音。
                 v.lastX = player == null ? 0f : player.x;
                 v.lastY = player == null ? 0f : player.y;
             }
-            // 本机恒在声源处 → 全音量；远程才做距离衰减。修复：本机音量不再乘以 0.12 的 BASE_VOLUME，避免几乎听不见。
-            float vol = v.isLocalOwner ? effectiveVolume() : calcListenVolume(v.lastX - player.x, v.lastY - player.y);
+            float vol = v.isLocalOwner
+                    ? effectiveVolume()
+                    : (player == null ? effectiveVolume() : calcListenVolume(v.lastX - player.x, v.lastY - player.y));
             float pan = calcListenPan(v.lastX);
             // set(voiceId, pan, volume) 同时更新左右声像与音量（arc 中第2参为 pan、第3参为 volume；
             // 反向传入会把 pan 当 volume，声源在屏幕中央(pan≈0)时音量≈0 → 听不到声音）
@@ -1182,13 +1165,14 @@ public class MusicPlayer {
             changed = true;
             if (h != null) {
                 for (Album a : albums) {
-                    if (a != null && a.hashes != null) a.hashes.remove(h);
+                    if (a != null && a.hashes != null) {
+                        while (a.hashes.remove(h)) {}
+                    }
                 }
             }
-            // 正在播放这首被清掉的曲目时停止播放；否则索引要跟着左移（只判 current>=size 是不够的：
-            // 删中间某首时 current 会静默指向「后一首滑到该位置」，UI 高亮错、resume 从错曲开始）
             if (current == i) {
                 stopLocal();
+                clearAb();
                 pausedPosition = 0f;
                 pausedLength = -1f;
                 current = -1;
@@ -1207,7 +1191,7 @@ public class MusicPlayer {
         }
     }
 
-    static int indexOfHash(String hash) {
+    public static int indexOfHash(String hash) {
         for (int i = 0; i < tracks.size; i++) {
             if (hash != null && hash.equals(tracks.get(i).cacheHash)) return i;
         }
@@ -1298,11 +1282,9 @@ public class MusicPlayer {
         String hash = tracks.get(index).cacheHash;
         if (current == index) {
             stopLocal();
+            clearAb();
             pausedPosition = 0f;
             pausedLength = -1f;
-            // 删掉的正是当前曲目：current 必须置空。否则删除后索引滑位，currentTrack() 会静默指向
-            // 「滑进来的下一首」——UI 高亮成另一首、play()/resume() 也会从那一首开始；
-            // 同时要广播 stop，否则远端会继续把那首（已删的）播完。
             current = -1;
             Core.settings.put(CFG_LAST, current);
             bcast("stop");
@@ -1312,8 +1294,12 @@ public class MusicPlayer {
         if (current >= tracks.size) current = -1;
         Core.settings.put(CFG_LAST, current);
         saveTracks();
-        // 同步清理专辑中对该曲目的引用，避免孤悬 hash
-        for (Album a : albums) if (a.hashes != null) a.hashes.remove(hash);
+        // 同步清理专辑中对该曲目的全部引用，避免重复残留或孤悬 hash
+        for (Album a : albums) {
+            if (a != null && a.hashes != null) {
+                while (a.hashes.remove(hash)) {}
+            }
+        }
         saveAlbums();
         shuffleDirty = true; // 曲目库变化 → 随机播放顺序需重建
     }
@@ -1362,7 +1348,8 @@ public class MusicPlayer {
         if (re != null) transcodeFailed.remove(re.cacheHash);
         stopLocal();
         wasPlayingBeforePause = false;
-        resumeGraceUntil = -1f;
+        resumeGraceUntilMs = 0L;
+        pendingAsyncResumePos = -1f;
         autoAdvancing = false; // 清除推进守卫，防止残留状态影响新曲播放
         beginPlayback(current);
         if (playing) bcast("play");
@@ -1372,61 +1359,69 @@ public class MusicPlayer {
         if (current >= 0) play(current);
     }
 
+    /** 异步回调（下载/转码/降采样完成）统一重入起播：按 hash 校验当前曲目未被切走或删除 */
+    private static void resumeAsyncPlaybackByHash(String hash) {
+        MusicTrack cur = currentTrack();
+        if (cur == null || !hash.equals(cur.cacheHash) || playing || pausedByUser) return;
+        int idx = indexOfHash(hash);
+        if (idx < 0) return;
+        float seekTo = pendingAsyncResumePos;
+        pendingAsyncResumePos = -1f;
+        beginPlayback(idx);
+        if (playing) {
+            if (seekTo > 0.05f && !isSeekUnreliable()) {
+                deferSeek(seekTo);
+            }
+            setAllRemotePaused(false);
+            bcast(seekTo > 0.05f ? "resume" : "play");
+        }
+    }
+
     private static void beginPlayback(int index) {
+        if (index < 0 || index >= tracks.size) return;
         MusicTrack t = tracks.get(index);
-        // 新声源重置 seek 可靠性判定（换曲/重播给新的机会）
+        if (t == null) return;
+        // 新声源重置 seek 可靠性判定与当前时长热缓存
         seekUnreliable = false;
         streamSeekBroken = false;
-        seekVerifyAt = -1f;
+        seekVerifyAtMs = 0L;
         seekVerifyTarget = -1f;
         seekVerifyFails = 0;
+        cachedTrackLenKey = null;
         Fi file = resolveToPlayableFile(t);
+        // 超 64MB 本地大文件 localAsciiCopy 会返回 null；此时回退到原始文件走转码或 ASCII 流式播放，不再直接报错
+        if ((file == null || !file.exists()) && t.isLocal()) {
+            Fi orig = originalLocalFile(t);
+            if (orig != null && orig.exists()) file = orig;
+        }
         if (file == null || !file.exists()) {
-            if (t != null && t.isUrl()) {
-                // 本机 URL 曲目尚未下载：先下载到缓存，完成后在主线程重播
-                final int target = index;
-                MusicNetwork.fetchLocalThenPlay(t, () -> {
-                    if (current == target && !playing) {
-                        beginPlayback(target);
-                        if (playing) bcast("play");
-                    }
-                });
+            if (t.isUrl()) {
+                final String hash = t.cacheHash;
+                MusicNetwork.fetchLocalThenPlay(t, () -> resumeAsyncPlaybackByHash(hash));
                 return;
             }
-            SiliconLog.log("Cannot resolve " + (t == null ? "?" : t.name) + " to a local file");
-            // UI 反馈：此前失败完全静默，用户以为「播放按钮没反应/坏了」（问题6b/15）
-            toast("musicplayer.cannotPlay", t == null ? "?" : t.name);
+            SiliconLog.log("Cannot resolve " + t.name + " to a local file");
+            toast("musicplayer.cannotPlay", t.name);
             return;
         }
-        // m4a/wma/aac/opus 等 Soloud 无内置解码器：以「最终可播放文件」的扩展名判定（缓存文件已按真实内容头落盘），
-        // 直接创建声源会原生崩溃 → 阻止并在日志说明（仅排除本机解码，仍可分享字节给他人）
-        // （flac 已实测可解码：短曲走全量加载，见下方 flac 分支）
         if (t.isUrl() || t.isLocal()) {
-            // 需要「精确拖动」的格式（mp3/flac/以及 Soloud 根本不支持的 m4a/aac/wma…）：
-            // 有 FFmpeg 时统一转成 WAV 再播——WAV 采样级 seek，拖动立刻精确；
-            // 没有 FFmpeg 则退回原有行为（能播的照播，不能播的给出明确提示）。
             if (needsTranscode(file) && !transcodeFailed.contains(t.cacheHash)) {
                 Fi wav = transcodedWav(t.cacheHash);
                 Log.info("[Music] play idx=" + index + " name=" + t.name + " hash=" + t.cacheHash
                         + " src=" + file.name() + " cachedWav=" + (wav != null));
                 if (wav != null) {
-                    // 旧缓存里超过上限的长曲 WAV：先让转码器在原地压回预算内再播。
-                    // （转码器里那段「已有缓存 → 降采样」的逻辑此前不可达：调用方只在 transcodedWav()==null
-                    //   时才 request()，条件正好与之互斥，于是 449MB/246MB 这类老缓存永远不会被压。）
-                    if (wav.length() > AudioTranscoder.maxWavBytes() && !isHashInUse(t.cacheHash)) {
+                    long budget = AudioTranscoder.maxWavBytes();
+                    if (wav.length() > budget && !isHashInUse(t.cacheHash)
+                            && AudioTranscoder.shouldTryShrink(t.cacheHash, budget)) {
                         Log.info("[Music] cached wav over limit, shrinking before playback: " + wav.name());
-                        final int target0 = index;
-                        AudioTranscoder.request(file, t.cacheHash, () -> {
-                            if (current == target0 && !playing) beginPlayback(target0);
-                        }, null);
+                        final String hash = t.cacheHash;
+                        AudioTranscoder.request(file, hash, () -> resumeAsyncPlaybackByHash(hash), null);
                         return;
                     }
                     file = wav;
                 } else if (AudioTranscoder.canHandle(file)) {
-                    final int target = index;
                     final String hash = t.cacheHash;
-                    final Fi srcFile = file; // lambda 捕获需 final
-                    // 优先用「原始文件」解码：缓存副本可能是旧版本留下的坏拷贝（实测旧版 flac 副本无法加载）
+                    final Fi srcFile = file;
                     Fi decodeSrc = file;
                     if (t.isLocal()) {
                         Fi orig = originalLocalFile(t);
@@ -1436,31 +1431,20 @@ public class MusicPlayer {
                     Log.info("[Music] transcode request hash=" + hash + " from=" + src.absolutePath());
                     toast("musicplayer.transcoding", t.name);
                     AudioTranscoder.request(src, hash, () -> {
-                        Log.info("[Music] transcode ready idx=" + target + " hash=" + hash);
+                        Log.info("[Music] transcode ready hash=" + hash);
                         if (transcodedWav(hash) == null) {
-                            // 防死循环：报就绪但产物不存在（如命名不一致）时标记失败并提示，不再反复请求
                             Log.warn("[Music] transcode reported ready but wav missing: " + hash);
                             transcodeFailed.add(hash);
                             toast("musicplayer.transcodeFail", t.name);
                             return;
                         }
-                        // 起播前用户若已按暂停（转码期间点暂停是允许的），不要再自动开声
-                        if (current == target && !playing && !pausedByUser) {
-                            beginPlayback(target);
-                            if (playing) bcast("play");
-                        }
+                        resumeAsyncPlaybackByHash(hash);
                     }, msg -> {
                         Log.warn("[Music] transcode failed hash=" + hash + " : " + msg);
                         transcodeFailed.add(hash);
-                        if (isNativePlayable(srcFile.absolutePath())) {
-                            // 内置解码失败但 SoLoud 能放（mp3/ogg/wav）→ 退回原生播放（拖动精度次之，先能听）。
-                            // 必须与成功路径同一套陈旧性守卫：用户中途换曲/删曲后，迟到的失败回调不能把播放拉回旧曲目
-                            // （target 越界时 beginPlayback 里的 tracks.get(index) 会抛 IndexOutOfBounds）。
+                        if (isNativePlayable(srcFile.absolutePath()) && isAsciiPath(srcFile.absolutePath())) {
                             Log.info("[Music] fallback to native playback for " + srcFile.name());
-                            if (current == target && !playing && !pausedByUser) {
-                                beginPlayback(target);
-                                if (playing) bcast("play");
-                            }
+                            resumeAsyncPlaybackByHash(hash);
                         } else {
                             toast("musicplayer.transcodeFail", t.name);
                         }
@@ -1551,10 +1535,10 @@ public class MusicPlayer {
             localVoiceId = id;
             playing = true;
             voiceEverPlayed = false; // 新声源尚未确认进入播放态前不推进
-            lastBlip = Time.time;
+            lastBlipMs = nowMs();
             lastPos = 0f; // 新播放从 0 起算，避免上一首的残留位置触发 A-B 回绕误判
             lastReversePos = 0f; // 新播放重置倒放累积位置
-            lastReverseSeekAt = 0f;
+            lastReverseSeekAtMs = 0L;
             reverseTick = 0;
             unregisterLocalVoice();
             Voice v = new Voice();
@@ -1564,7 +1548,7 @@ public class MusicPlayer {
             v.sound = snd;
             v.lastX = player == null ? 0f : player.x;
             v.lastY = player == null ? 0f : player.y;
-            v.createdAt = Time.time;
+            v.createdAtMs = nowMs();
             voices.add(v);
         } catch (Exception e) {
             // 播放失败时释放刚创建的原生 Sound，避免泄漏
@@ -1591,7 +1575,7 @@ public class MusicPlayer {
     }
 
     public static void toggle() {
-        if (playing) pause();
+        if (playing || isStarting()) pause();
         else resume();
     }
 
@@ -1624,31 +1608,28 @@ public class MusicPlayer {
     public static void resume() {
         if (playing) return;
         pausedByUser = false;
-        // 不再 gated by enabled：enabled 只控制网络收发，本地恢复播放随时可用
-        // 从未选曲（current=-1，如刚打开游戏直接按播放）时从第一首开始，而非静默无响应
-        if (current < 0 && tracks.size > 0) current = 0;
-        if (current >= 0) {
+        // 从未选曲时优先从当前激活专辑首曲开始，无激活专辑则从全部第 0 首开始
+        if (current < 0 && tracks.size > 0) {
+            int first = activeAlbum != null ? firstTrackOfAlbum(activeAlbum) : 0;
+            current = first >= 0 ? first : 0;
+            Core.settings.put(CFG_LAST, current);
+        }
+        if (current >= 0 && current < tracks.size) {
             float seekTo = pausedPosition;
             pausedPosition = 0f;
             pausedLength = -1f;
-            // 暂停前曲目已在播放（暂停经由 pause() 记录过进度）→ 恢复给更长的加载确认窗口，
-            // 防止慢速的 URL/流式外部声源尚未回到播放态就被「从未播放→停止」守卫误杀（表现为
-            // 「外部暂停再播放立即停止/跳走」）。窗口过期仍未恢复则停（不自动跳内置/其它曲）。
-            if (wasPlayingBeforePause) resumeGraceUntil = Time.time + RESUME_GRACE;
+            pendingAsyncResumePos = seekTo > 0.05f ? seekTo : -1f;
+            if (wasPlayingBeforePause) resumeGraceUntilMs = nowMs() + RESUME_GRACE_MS;
             beginPlayback(current);
-            if (playing && seekTo > 0.05f && !isSeekUnreliable()) {
-                // 恢复播放通常要 seek 到暂停位置，但刚创建的新流式声源可能尚未就绪；
-                // 实测此时立刻 idSeek 会在原生 arc64.dll 崩溃（Soloud 内部锁断言，见 hs_err_pid*）。
-                // 推迟到声源确认存活后应用（tickLocal 内 pendingResumeSeek 处理）。
-                // seek 不可靠的声源不尝试恢复进度（校验已判失败，seek 会落到错误位置）。
-                deferSeek(seekTo);
-            }
-            wasPlayingBeforePause = false;
-            // 恢复本地播放的同时，恢复其它被暂停的远程声源（与 pause() 对称）
             if (playing) {
+                pendingAsyncResumePos = -1f;
+                if (seekTo > 0.05f && !isSeekUnreliable()) {
+                    deferSeek(seekTo);
+                }
                 setAllRemotePaused(false);
                 bcast(seekTo > 0.05f ? "resume" : "play");
             }
+            wasPlayingBeforePause = false;
         }
     }
 
@@ -1674,13 +1655,14 @@ public class MusicPlayer {
 
     public static void stopLocal() {
         pendingResumeSeek = -1f;
-        resumeGraceUntil = -1f;
+        resumeGraceUntilMs = 0L;
         voiceEverPlayed = false;
+        autoAdvancing = false;
         lastReversePos = 0f;
-        lastReverseSeekAt = 0f;
+        lastReverseSeekAtMs = 0L;
         reverseTick = 0;
         // 清理 seek 校验状态（停播后无需再校验旧 seek）
-        seekVerifyAt = -1f;
+        seekVerifyAtMs = 0L;
         seekVerifyTarget = -1f;
         seekVerifyFails = 0;
         if (localVoiceId >= 0) {
@@ -1693,10 +1675,12 @@ public class MusicPlayer {
         unregisterLocalVoice();
     }
 
-    /** 公开停止：停止本地并广播给其他玩家 */
+    /** 公开停止：停止本地、取消在途转码并广播给其他玩家 */
     public static void stop() {
         pausedPosition = 0f;
         pausedLength = -1f;
+        pendingAsyncResumePos = -1f;
+        AudioTranscoder.cancelAll();
         stopLocal();
         bcast("stop");
     }
@@ -1838,33 +1822,39 @@ public class MusicPlayer {
 
     /** 当前本地曲目总时长（秒）；未知/未播放返回 -1 */
     public static float trackLength() {
-        // 时长优先以「曲目可解析文件」探测（trackLengthOf 走文件/缓存读取，对已落盘的 ogg/mp3/wav 可靠），
-        // 防止流式声源 getLength() 返回异常大的值 → seek 时被 clamp 到高进度（问题4「外部跳到超高进度」）。
-        // 声源 getLength 仅在文件探测失败时兜底，并对「异常巨大的流式长度」（直播/无限流往往返回超大或 -1）
-        // 一律排除 —— 只有有限且有界（≤ 12h）的长度才可用于 seek clamp，否则视为「不限制」，由 seek 端
-        // 用当前位置夹取，避免把进度条/seek 基座设到假的天文数字。
-        if (current >= 0) {
-            float len = trackLengthOf(tracks.get(current));
-            if (len > 0f) return len;
+        // 渲染线程每帧会被悬浮条/弹窗调用多次：对当前曲目按 hash + 500ms TTL 缓存结果，
+        // 避免每帧执行文件存在检查、正则、mkdirs 与反射。
+        if (current >= 0 && current < tracks.size) {
+            MusicTrack cur = tracks.get(current);
+            if (cur != null) {
+                String k = cur.cacheHash + "#" + localVoiceId;
+                long now = nowMs();
+                if (k.equals(cachedTrackLenKey) && (cachedTrackLen > 0f || now - cachedTrackLenAtMs < 500L)) {
+                    if (cachedTrackLen > 0f) return cachedTrackLen;
+                } else {
+                    float len = trackLengthOf(cur);
+                    cachedTrackLenKey = k;
+                    cachedTrackLen = len;
+                    cachedTrackLenAtMs = now;
+                    if (len > 0f) return len;
+                }
+            }
         }
         if (localVoiceId >= 0) {
             for (Voice v : voices) {
                 if (v.isLocalOwner && v.sound != null) {
                     float l = v.sound.getLength();
-                    // 只接受「明确有限且 ≥0」的有界长度；Soloud 对无限流式源可能返回很大/负值，均排除
-                    // 修复：上限从 6h 放宽到 12h，覆盖超长 DJ mix/有声书等合理音频；仍拒绝流式/直播源的假大值
-                    if (l > 0f && l < 12f * 3600f && !Float.isInfinite(l) && !Float.isNaN(l)) return l;
+                    if (l > 0f && l < 12f * 3600f && !Float.isInfinite(l) && !Float.isNaN(l)) {
+                        cachedTrackLen = l;
+                        return l;
+                    }
                 }
             }
         }
-        // 暂停态：声源已 stop、localVoiceId=-1，无法从 voice 读长度；
-        // 若暂停时暂存了长度（防「仅声源可知长度」的外部歌曲探测 -1 导致进度显示变 0）优先使用
         if (!Float.isNaN(pausedLength) && !Float.isInfinite(pausedLength) && pausedLength > 0f) return pausedLength;
         return -1f;
     }
 
-    /** 指定曲目时长（秒）；未知返回 -1。本地曲目优先读原始文件（避免无谓的全文件异步缓存拷贝造成卡顿），
-     *  非 ASCII 路径读取失败时回退到已有 ASCII 缓存（若无则不拷贝，返回 -1，播放后将填充）。结果按路径缓存。 */
     /** 列表用：只取已缓存的时长，绝不做 I/O；未缓存则返回 -1 并转后台探测（探测完刷新列表）。 */
     public static float trackLengthCached(MusicTrack t) {
         if (t == null) return -1f;
@@ -1888,29 +1878,39 @@ public class MusicPlayer {
                 return th;
             });
 
-    /** 后台探测时长（不阻塞渲染线程），完成后刷新播放器列表 */
+    /** 纯 Java 时长探测（线程安全：不触碰 lengthCache，不调原生 SoLoud Music.create） */
+    private static float probeLengthPureJava(java.io.File file) {
+        if (file == null || !file.isFile()) return -1f;
+        float probed = silicon.audio.decode.TrackProbe.durationSeconds(file);
+        if (probed > 0f) return probed;
+        return WavDownsampler.durationSeconds(file);
+    }
+
+    /** 后台探测时长（仅跑纯 Java 探测，严禁在后台线程读写 lengthCache 或调用原生 Music.create） */
     private static void scheduleLengthProbe(MusicTrack t) {
         if (t == null) return;
         final Fi f = t.isInternal() ? cacheFileOf(t) : (t.isUrl() ? cacheFileOf(t) : originalLocalFile(t));
         if (f == null || !f.exists()) return;
         final String key = f.absolutePath();
         if (lengthCache.containsKey(key) || lengthPending.contains(key)) return;
+        final java.io.File rawFile = f.file();
         lengthPending.add(key);
         probePool.submit(() -> {
-            float len;
+            float len = -1f;
             try {
-                len = readLengthFrom(f);
+                len = probeLengthPureJava(rawFile);
+            } catch (Throwable ignored) {
             } finally {
-                // 队列标记只在主线程改：arc 的 ObjectSet 不是线程安全的，而渲染线程会读 lengthPending
-                Core.app.post(() -> lengthPending.remove(key));
-            }
-            if (len > 0f) {
-                // 缓存写入同样回主线程：lengthCache 由渲染线程读（trackLengthCached），
-                // 在探测线程 put 属于跨线程改非线程安全集合（审查项）。
+                final float finalLen = len;
                 Core.app.post(() -> {
+                    lengthPending.remove(key);
                     try {
-                        lengthCache.put(key, len);
-                        silicon.ui.MusicPlayerDialog.refreshIfOpen();
+                        if (lengthCache.size > 256) lengthCache.clear();
+                        lengthCache.put(key, finalLen);
+                        if (finalLen > 0f) {
+                            cachedTrackLenKey = null;
+                            silicon.ui.MusicPlayerDialog.refreshIfOpen();
+                        }
                     } catch (Throwable ignored) {
                     }
                 });
@@ -1951,18 +1951,22 @@ public class MusicPlayer {
         String key = f.absolutePath();
         Float cached = lengthCache.get(key);
         if (cached != null) return cached;
-        // 1) 纯 Java 元数据探测优先：flac/mp3 完全不走 SoLoud。
-        //    当前游戏的 SoLoud 已不支持 flac——对它调 Music.create 会抛错刷屏且拿不到时长；
-        //    flac 读 STREAMINFO、mp3 帧扫描/码率估算，毫秒级且稳定。
-        float probed = silicon.audio.decode.TrackProbe.durationSeconds(f.file());
+        float probed = probeLengthPureJava(f.file());
         if (probed > 0f) {
+            if (lengthCache.size > 256) lengthCache.clear();
             lengthCache.put(key, probed);
             return probed;
         }
-        if (!isAsciiPath(key)) return -1f; // 非 ASCII 路径不读（防 Soloud 内部锁崩溃），由 ASCII 缓存补齐
-        if (!isDecodablePath(key)) return -1f; // m4a/wma/aac/opus 无 Soloud 解码器，探测会原生失败 → 跳过
+        if (!isAsciiPath(key) || !isDecodablePath(key)) {
+            // 负结果也缓存，避免每帧反复打开同一个不可探测文件读盘
+            if (lengthCache.size > 256) lengthCache.clear();
+            lengthCache.put(key, -1f);
+            return -1f;
+        }
         if (f.length() > LENGTH_READ_SIZE_LIMIT) {
             Log.warn("[SiliconMusic] file too large for length probe: " + f.name() + " (" + f.length() + " bytes)");
+            if (lengthCache.size > 256) lengthCache.clear();
+            lengthCache.put(key, -1f);
             return -1f;
         }
         float len = -1f;
@@ -2061,19 +2065,11 @@ public class MusicPlayer {
             seconds = Math.min(seconds, Math.max(0f, cur + 30f));
         }
         pausedPosition = seconds;
-        lastSeekAt = Time.time;
-        // 倒放中手动 seek（进度条拖动/快进快退）后，同步倒放累积位置到目标点——
-        // 否则 tickLocal 倒放分支仍从旧 lastReversePos 回退，刚跳到的位置立即被反向拉回去（拖了白拖）。
+        lastSeekAtMs = nowMs();
         if (reverse) lastReversePos = Math.max(0f, seconds);
-        // 铁律：soloud 对「未确认存活」的声源同步 idSeek 会在原生 arc64.dll 崩溃（断言 !mInsideAudioThreadMutex，
-        // 见 hs_err 栈 idSeek→SoloudBridge.seek←MusicPlayer.seek←UI 滑杆 changed；AGENTS「对刚创建的新声源
-        //  立刻 idSeek 会原生进程崩溃」）。isPlaying 是 soloud 判定声源真正就绪/可 seek 的唯一可靠信号——
-        //  只有 isPlaying 且距建源 ≥0.3s 才同步 seek；否则整体走 deferSeek，由 tickLocal 在声源 isPlaying
-        //  后延迟应用。外部流式声源缓冲中拖进度：先 defer，声源一旦真播放即自动应用（延迟但安全，不会崩）。
         if (localVoiceId >= 0) {
-            if (Core.audio.isPlaying(localVoiceId) && Time.time - lastBlip >= 0.3f) {
+            if (Core.audio.isPlaying(localVoiceId) && nowMs() - lastBlipMs >= VOICE_SEEK_GUARD_MS) {
                 SoloudBridge.seek(localVoiceId, seconds);
-                // 对实际下发的同步 seek 安排结果校验（倒放分支直接操作声源不走这里，倒放时不校验）
                 if (!reverse) scheduleSeekVerify(seconds);
             } else {
                 deferSeek(seconds);
@@ -2081,13 +2077,11 @@ public class MusicPlayer {
         }
     }
 
-    /** 记录待校验的 seek：0.35s 后由 tickLocal 读回真实位置比对（两次不匹配判不可靠） */
+    /** 记录待校验的 seek：350ms 后由 tickLocal 读回真实位置比对（两次不匹配判不可靠） */
     private static void scheduleSeekVerify(float target) {
-        // 反射桥不可用时不要做校验：那时 getPosition() 恒返回 0、seek() 是空操作，
-        // 校验必然失败并把 seekUnreliable 置真、停播（表现为「拖动一下就停播」）。
         if (!SoloudBridge.available()) return;
         seekVerifyTarget = target;
-        seekVerifyAt = Time.time + 0.35f;
+        seekVerifyAtMs = nowMs() + 350L;
         seekVerifyFails = 0;
     }
 
@@ -2141,10 +2135,11 @@ public class MusicPlayer {
         if (reverse) {
             // 从当前真实进度开始往回退；清空上次的抽稀状态
             lastReversePos = currentTime();
-            lastReverseSeekAt = 0f;
+            lastReverseSeekAtMs = 0L;
             reverseTick = 0;
-            lastBlip = Time.time;
-            lastSeekAt = Time.time;
+            long now = nowMs();
+            lastBlipMs = now;
+            lastSeekAtMs = now;
         }
     }
 
@@ -2364,7 +2359,7 @@ public class MusicPlayer {
         }
     }
 
-    /** 清理残留的未完成分块暂存文件（世界切换时无进行中的传输，避免孤儿 .part 长期堆积） */
+    /** 清理残留的未完成分块暂存与转码/降采样临时文件 */
     public static void cleanupStagingFiles() {
         try {
             Fi dir = cacheRoot();
@@ -2372,25 +2367,29 @@ public class MusicPlayer {
                 for (Fi f : dir.list()) {
                     if (f != null && "part".equalsIgnoreCase(f.extension())) f.delete();
                 }
+                Fi wavDir = dir.child("wav");
+                if (wavDir.isDirectory()) {
+                    for (Fi f : wavDir.list()) {
+                        if (f == null) continue;
+                        String ext = f.extension();
+                        if ("part".equalsIgnoreCase(ext) || "shrink".equalsIgnoreCase(ext)) f.delete();
+                    }
+                }
             }
         } catch (Exception ignored) {
         }
     }
 
-    /** 解析 hash 对应缓存文件的真实扩展名：优先扫缓存目录 `<hash>.*`（磁盘事实，可跨重启命中），
-     *  其次用已登记扩展名，最后兜底 .ogg */
+    /** 解析 hash 对应缓存文件的真实扩展名：命中登记表直接返回，否则扫描磁盘 `<hash>.*`；磁盘无文件时返回 null（不污染登记表为 .ogg） */
     private static String resolveExt(String hash) {
         if (hash == null || hash.isEmpty()) return null;
-        // 已知扩展名直接返回，**不要**每次扫目录：本方法在 trackLength() 里被调用，而悬浮条/弹窗的
-        // 进度条 update() 每帧都会问一次时长 → URL 曲目播放时等于每帧列一遍缓存目录（最多 512 个 Fi 分配）。
-        // 只有「登记表里没有」时才需要按磁盘事实纠正一次（URL 内容格式可能与 URL 扩展名不一致）。
         String known = hashExt.get(hash);
         if (known != null) return known;
         try {
             Fi dir = cacheRoot();
             if (dir != null && dir.isDirectory()) {
                 for (Fi f : dir.list()) {
-                    if (f != null && "part".equalsIgnoreCase(f.extension())) continue; // 跳过未完成的分块暂存文件
+                    if (f != null && "part".equalsIgnoreCase(f.extension())) continue;
                     if (f != null && f.nameWithoutExtension().equals(hash)) {
                         String e = f.extension();
                         String ext = (e == null || e.isEmpty()) ? ".ogg" : ("." + e.toLowerCase());
@@ -2401,8 +2400,7 @@ public class MusicPlayer {
             }
         } catch (Exception ignored) {
         }
-        hashExt.put(hash, ".ogg");
-        return ".ogg";
+        return null;
     }
 
     private static String normalizeExt(String ext) {
@@ -2474,36 +2472,93 @@ public class MusicPlayer {
         }
     }
 
-    /** 按文件头嗅探真实容器格式：取到 Soloud 可解码或已知格式的扩展名；无法识别返回 null。
-     *  覆盖：OggS / RIFF-WAVE / fLaC / ftyp(m4a) / ID3v1 / ID3v2(可跳过任意大 tag 找 MPEG 帧同步) / 裸 MPEG */
+    /** 按文件头嗅探真实容器格式：先识别强魔数（Ogg/Opus/FLAC/MP4/WAV/ASF-WMA/ADTS-AAC），再严格校验 MPEG 帧头 */
     private static String sniffExt(byte[] head) {
         if (head == null || head.length < 12) return null;
-        if (startsWith(head, "OggS")) return ".ogg";
+        if (startsWith(head, "OggS")) {
+            if (head.length >= 36 && startsWith(head, 28, "OpusHead")) return ".opus";
+            return ".ogg";
+        }
         if (startsWith(head, "fLaC")) return ".flac";
         if (startsWith(head, 4, "ftyp")) return ".m4a";
-        if (startsWith(head, "RIFF") && head.length >= 12 && head[8] == 'W' && head[9] == 'A' && head[10] == 'V' && head[11] == 'E') {
+        if (startsWith(head, "RIFF") && head[8] == 'W' && head[9] == 'A' && head[10] == 'V' && head[11] == 'E') {
             return ".wav";
         }
-        // ID3v2：同步字 "ID3" + 版本 + 标志 + 4 字节同步安全大小（7 位/ byte），按它跳过整段 tag 再在音频区找帧同步
+        // ASF / WMA GUID: 30 26 B2 75 8E 66 CF 11
+        if ((head[0] & 0xFF) == 0x30 && (head[1] & 0xFF) == 0x26 && (head[2] & 0xFF) == 0xB2 && (head[3] & 0xFF) == 0x75
+                && (head[4] & 0xFF) == 0x8E && (head[5] & 0xFF) == 0x66 && (head[6] & 0xFF) == 0xCF && (head[7] & 0xFF) == 0x11) {
+            return ".wma";
+        }
+        // ID3v2：跳过整段 tag（含 v2.4 footer 10B）后再判断 ADTS / MPEG
+        int audioOff = 0;
         if (startsWith(head, "ID3") && head.length >= 10) {
             int size = ((head[6] & 0x7F) << 21) | ((head[7] & 0x7F) << 14) | ((head[8] & 0x7F) << 7) | (head[9] & 0x7F);
-            int off = 10 + size;
-            if (findMpegFrame(head, Math.min(off, head.length))) return ".mp3";
-            return null;
+            int footer = ((head[5] & 0x10) != 0) ? 10 : 0;
+            audioOff = 10 + size + footer;
+            if (audioOff >= head.length) return null;
         }
-        // 兜底：整个可控段内找裸 MPEG 帧同步（0xFF 高3位111）
-        if (findMpegFrame(head, 0)) return ".mp3";
+        if (isAdtsFrameAt(head, audioOff)) return ".aac";
+        if (findMpegFrame(head, audioOff)) return ".mp3";
         return null;
     }
 
-    /** 在 head 内从 start 起找 MPEG 帧同步（0xFF 后高 3 位全 1）；找到返回 true。
-     *  扫描上限取探测窗口，足以穿透大 ID3v2 tag */
+    /** 检查 head[off..] 是否为合法 ADTS AAC 帧头（0xFFF 同步字 + layer==00 + 合法采样率与帧长） */
+    private static boolean isAdtsFrameAt(byte[] head, int off) {
+        if (off < 0 || off + 7 > head.length) return false;
+        int b0 = head[off] & 0xFF;
+        int b1 = head[off + 1] & 0xFF;
+        if (b0 != 0xFF || (b1 & 0xF6) != 0xF0) return false; // 12-bit sync + layer == 00
+        int freqIdx = (head[off + 2] >> 2) & 0x0F;
+        int frameLen = ((head[off + 3] & 0x03) << 11) | ((head[off + 4] & 0xFF) << 3) | ((head[off + 5] & 0xE0) >> 5);
+        int hdrLen = (b1 & 0x01) != 0 ? 7 : 9;
+        return freqIdx < 13 && frameLen > hdrLen;
+    }
+
+    /** 严格校验 MPEG 音频帧头（拒绝 ADTS layer=00、非法 version/bitrate/sampleRate，并在缓冲区允许时校验下一帧同步） */
     private static boolean findMpegFrame(byte[] head, int start) {
         int n = Math.min(head.length, PROBE_WINDOW);
-        for (int i = start; i + 1 < n; i++) {
-            if ((head[i] & 0xFF) == 0xFF && (head[i + 1] & 0xE0) == 0xE0) return true;
+        int scanEnd = Math.min(n, start + 16384); // 仅在音频起始 16KB 窗口找同步，防 1MB 随机二进制误命中
+        for (int i = start; i + 4 <= scanEnd; i++) {
+            int frameLen = mpegFrameLength(head, i);
+            if (frameLen <= 0) continue;
+            int next = i + frameLen;
+            if (next + 4 <= n) {
+                if (mpegFrameLength(head, next) > 0) return true;
+            } else {
+                return true;
+            }
         }
         return false;
+    }
+
+    private static int mpegFrameLength(byte[] b, int i) {
+        if ((b[i] & 0xFF) != 0xFF) return -1;
+        int b1 = b[i + 1] & 0xFF;
+        if ((b1 & 0xE0) != 0xE0) return -1;
+        int ver = (b1 >> 3) & 0x03;     // 0=MPEG2.5, 1=reserved, 2=MPEG2, 3=MPEG1
+        int layer = (b1 >> 1) & 0x03;   // 0=reserved(ADTS), 1=L3, 2=L2, 3=L1
+        if (ver == 1 || layer == 0) return -1;
+        int b2 = b[i + 2] & 0xFF;
+        int brIdx = (b2 >> 4) & 0x0F;
+        int srIdx = (b2 >> 2) & 0x03;
+        int pad = (b2 >> 1) & 0x01;
+        if (brIdx == 0 || brIdx == 15 || srIdx == 3) return -1;
+        int[] srTbl = ver == 3 ? new int[]{44100, 48000, 32000}
+                : (ver == 2 ? new int[]{22050, 24000, 16000} : new int[]{11025, 12000, 8000});
+        int sr = srTbl[srIdx];
+        int kbps;
+        if (ver == 3) {
+            if (layer == 3) kbps = new int[]{0,32,64,96,128,160,192,224,256,288,320,352,384,416,448}[brIdx];
+            else if (layer == 2) kbps = new int[]{0,32,48,56,64,80,96,112,128,160,192,224,256,320,384}[brIdx];
+            else kbps = new int[]{0,32,40,48,56,64,80,96,112,128,160,192,224,256,320}[brIdx];
+        } else {
+            if (layer == 3) kbps = new int[]{0,32,48,56,64,80,96,112,128,144,160,176,192,224,256}[brIdx];
+            else kbps = new int[]{0,8,16,24,32,40,48,56,64,80,96,112,128,144,160}[brIdx];
+        }
+        int len = layer == 3
+                ? ((12 * kbps * 1000 / sr + pad) * 4)
+                : (((layer == 1 && ver != 3 ? 72 : 144) * kbps * 1000 / sr) + pad);
+        return len >= 24 ? len : -1;
     }
 
     private static boolean startsWith(byte[] b, String s) {
@@ -2567,19 +2622,27 @@ public class MusicPlayer {
                 SiliconLog.log("Block remote play of non-ASCII path: " + file.name());
                 return;
             }
-            // 转码产物优先：远端共享的 mp3/flac/m4a 等在有 FFmpeg 时同样能播、能定位；
-            // 否则按需触发一次转码，完成后回到本方法继续（isTranscoding 期间直接返回，避免递归）
+            // 若该 hash 正在转码/降采样中，不得抢先打开正在被覆盖的 WAV 文件，挂回调等待完成
+            if (AudioTranscoder.isTranscoding(hash)) {
+                final String rh = hash;
+                final float ox = ownerX;
+                final float oy = ownerY;
+                AudioTranscoder.request(file, hash,
+                        () -> { if (MusicNetwork.isOwnerPlayingHash(ownerUuid, rh)) playRemoteVoice(ownerUuid, rh, ox, oy); },
+                        msg -> transcodeFailed.add(rh));
+                return;
+            }
             Fi wav = transcodedWav(hash);
             if (wav != null) {
                 file = wav;
             } else if (needsTranscode(file) && AudioTranscoder.canHandle(file)
-                    && !transcodeFailed.contains(hash)) { // 与本地路径同一道闸：已确认失败的别再反复请求
-                if (!AudioTranscoder.isTranscoding(hash)) {
-                    final String rh = hash;
-                    final float ox = ownerX;
-                    final float oy = ownerY;
-                    AudioTranscoder.request(file, hash, () -> playRemoteVoice(ownerUuid, rh, ox, oy), null);
-                }
+                    && !transcodeFailed.contains(hash)) {
+                final String rh = hash;
+                final float ox = ownerX;
+                final float oy = ownerY;
+                AudioTranscoder.request(file, hash,
+                        () -> { if (MusicNetwork.isOwnerPlayingHash(ownerUuid, rh)) playRemoteVoice(ownerUuid, rh, ox, oy); },
+                        msg -> transcodeFailed.add(rh));
                 return;
             }
             // 转码已确认失败：对 flac 这类 SoLoud 根本不能播的格式，别再掉进全量加载（会白读整个文件再报错）。
@@ -2616,7 +2679,7 @@ public class MusicPlayer {
             Core.audio.setLooping(id, false);
             v.lastX = ownerX;
             v.lastY = ownerY;
-            v.createdAt = Time.time;
+            v.createdAtMs = nowMs();
             voices.add(v);
             ownerHash.put(ownerUuid, hash);
         } catch (Exception e) {

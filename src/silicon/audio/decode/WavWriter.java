@@ -8,26 +8,40 @@ import java.io.RandomAccessFile;
 /**
  * 极简 16bit PCM WAV 写入器（LE）。
  * <p>
- * 先写占位头，边解码边追加数据，收尾时回填 RIFF/data 长度。用 RandomAccessFile 是因为
- * 长度只有解码完才知道；不依赖 javax.sound（Android 上没有），因此可在所有平台使用。
+ * 先写占位头，边解码边追加数据，收尾时回填 RIFF/data 长度。不依赖 javax.sound（Android 上没有）。
  */
 public class WavWriter implements Closeable {
+    /** 保守 32 位有符号上限（~2GB），避免 RIFF/data 长度回绕与有符号解析器溢出 */
+    public static final long MAX_DATA_BYTES = 0x7FFFFFFFL - 36L;
+    private static final int MAX_CHANNELS = 8;
+
     private final File out;
     private final RandomAccessFile raf;
     private final int sampleRate;
     private final int channels;
     private long dataBytes;
     private boolean closed;
+    private byte[] scratch = new byte[0];
 
     public WavWriter(File out, int sampleRate, int channels) throws IOException {
-        if (sampleRate <= 0 || channels <= 0) throw new IOException("bad wav params: " + sampleRate + "/" + channels);
+        if (sampleRate <= 0 || channels <= 0 || channels > MAX_CHANNELS) {
+            throw new IOException("bad wav params: " + sampleRate + "/" + channels);
+        }
+        if ((long) sampleRate * channels * 2L > Integer.MAX_VALUE) {
+            throw new IOException("wav byteRate overflow: " + sampleRate + "/" + channels);
+        }
         this.out = out;
         this.sampleRate = sampleRate;
         this.channels = channels;
         if (out.getParentFile() != null) out.getParentFile().mkdirs();
         this.raf = new RandomAccessFile(out, "rw");
-        raf.setLength(0L);
-        writeHeader();
+        try {
+            raf.setLength(0L);
+            writeHeader();
+        } catch (IOException e) {
+            try { raf.close(); } catch (IOException ignored) {}
+            throw e;
+        }
     }
 
     public int channels() {
@@ -44,19 +58,29 @@ public class WavWriter implements Closeable {
 
     /** 写入交错 16bit PCM 样本 */
     public void writeSamples(short[] buf, int off, int len) throws IOException {
-        byte[] tmp = new byte[len * 2];
+        if (len <= 0) return;
+        int byteLen = len * 2;
+        if (dataBytes + byteLen > MAX_DATA_BYTES) {
+            throw new IOException("wav size limit exceeded");
+        }
+        if (scratch.length < byteLen) {
+            scratch = new byte[byteLen];
+        }
         for (int i = 0; i < len; i++) {
             short s = buf[off + i];
-            tmp[i * 2] = (byte) (s & 0xFF);
-            tmp[i * 2 + 1] = (byte) ((s >> 8) & 0xFF);
+            scratch[i * 2] = (byte) (s & 0xFF);
+            scratch[i * 2 + 1] = (byte) ((s >> 8) & 0xFF);
         }
-        raf.write(tmp);
-        dataBytes += tmp.length;
+        raf.write(scratch, 0, byteLen);
+        dataBytes += byteLen;
     }
 
-    /** 写入已经是 16bit LE 的原始字节（jFLAC 直接给字节流） */
+    /** 写入已经是 16bit LE 的原始字节（jFLAC/JAAD 直接给字节流） */
     public void writeBytes(byte[] data, int off, int len) throws IOException {
         if (len <= 0) return;
+        if (dataBytes + len > MAX_DATA_BYTES) {
+            throw new IOException("wav size limit exceeded");
+        }
         raf.write(data, off, len);
         dataBytes += len;
     }
@@ -65,16 +89,19 @@ public class WavWriter implements Closeable {
     public void close() throws IOException {
         if (closed) return;
         closed = true;
-        raf.seek(0L);
-        writeHeader();
-        raf.setLength(44L + dataBytes);
-        raf.close();
+        try {
+            raf.seek(0L);
+            writeHeader();
+            raf.setLength(44L + dataBytes);
+        } finally {
+            raf.close();
+        }
     }
 
     private void writeHeader() throws IOException {
         int byteRate = sampleRate * channels * 2;
         raf.writeBytes("RIFF");
-        writeIntLE((int) (36 + dataBytes));
+        writeIntLE((int) (36L + dataBytes));
         raf.writeBytes("WAVE");
         raf.writeBytes("fmt ");
         writeIntLE(16);              // PCM 头长度

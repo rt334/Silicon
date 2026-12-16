@@ -70,6 +70,7 @@ public class InternalDecoders {
                     return true;
                 }
                 if (firstError == null) firstError = d.getClass().getSimpleName() + ": decoded 0 frames";
+                cleanupFailedAttempt(outWav, d.getClass().getSimpleName(), null);
             } catch (Exception e) {
                 // 本包刻意不引用 arc（便于用普通 JVM 单测）；失败原因由调用方记录
                 String msg = d.getClass().getSimpleName() + ": " + e.getMessage();
@@ -81,14 +82,15 @@ public class InternalDecoders {
         return false;
     }
 
-    /** 单个解码器失败时把「产物清掉」，避免下一个解码器看到上一个的半成品（WavWriter 会截断，但空文件会让
-     *  AudioTranscoder 误判成功）；失败细节进日志便于排查。 */
+    /** 单个解码器失败或产出 0 帧时无条件清理半成品（含 0 字节与仅 44 字节头的空 WAV） */
     private static void cleanupFailedAttempt(File outWav, String name, Exception e) {
         try {
-            if (outWav != null && outWav.exists() && outWav.length() > 44) outWav.delete();
+            if (outWav != null && outWav.exists()) outWav.delete();
         } catch (Exception ignored) {
         }
-        System.out.println("[SiliconMusic] decoder " + name + " failed: " + e);
+        if (e != null) {
+            System.out.println("[SiliconMusic] decoder " + name + " failed: " + e);
+        }
     }
 
     /** 上一次 decode 失败原因（供调用方记录/提示） */

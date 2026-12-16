@@ -6,20 +6,20 @@ import arc.graphics.Color;
 import arc.graphics.g2d.Draw;
 import arc.graphics.g2d.Fill;
 import arc.graphics.g2d.ScissorStack;
+import arc.input.KeyCode;
 import arc.math.Mathf;
 import arc.math.geom.Rect;
-import arc.util.Align;
-import arc.util.Log;
+import arc.math.geom.Vec2;
 import arc.scene.Element;
 import arc.scene.event.InputEvent;
 import arc.scene.event.InputListener;
-import arc.scene.style.Drawable;
 import arc.scene.ui.ImageButton;
 import arc.scene.ui.TextButton;
 import arc.scene.ui.Tooltip;
-import arc.scene.ui.layout.Cell;
-import arc.scene.ui.layout.Table;
 import arc.scene.ui.layout.Scl;
+import arc.scene.ui.layout.Table;
+import arc.util.Align;
+import arc.util.Log;
 import mindustry.game.EventType;
 import mindustry.gen.Icon;
 import mindustry.graphics.Pal;
@@ -54,7 +54,10 @@ public class MusicBar {
     /** 默认位置：屏幕高度比例（≈ 用户当前所在位置，见 settings: pos.y=1147 于 1440 高、uiscale 150%） */
     private static final float DEFAULT_TOP_FRAC = 0.85f;
     private static Table bar;
+    private static boolean initialized = false;
     private static boolean collapsed = true;
+    private static int lastScreenW = -1;
+    private static int lastScreenH = -1;
     /** 当前展开/收起态播放按钮的引用：供 MusicPlayer 每帧推送刷新（元素自身 update 不可靠，见 syncNow） */
     private static ImageButton playBtn;
     private static ImageButton collapsedBtn;
@@ -62,37 +65,50 @@ public class MusicBar {
     private MusicBar() {}
 
     public static void init() {
+        if (initialized) return;
+        initialized = true;
         collapsed = Core.settings.getBool(CFG_COLLAPSED, true);
         Events.run(EventType.Trigger.update, () -> {
             if (Core.scene == null || Core.scene.root == null) {
-                bar = null;
+                detach();
                 return;
             }
             if (bar != null && !bar.isDescendantOf(Core.scene.root)) {
-                // scene 未真正变化但条被其它 UI 从 root 摘除：移除遗留控件并置空，避免孤儿 → 重复新建出新实例
-                bar.remove();
-                bar = null;
+                // scene 未真正变化但条被其它 UI 从 root 摘除：统一走 detach 同步清空按钮引用
+                detach();
             }
             // 仅在游戏中且有玩家实体时显示（避免主菜单 player==null 时误播 NPE）
             if (!mindustry.Vars.state.isGame() || mindustry.Vars.player == null || !MusicPlayer.isEnabled()) {
                 if (bar != null) {
-                    // 记录被挡掉的原因：总开关关掉时悬浮条会整体消失（音乐却照常播放），
-                    // 用户只会看到「条不见了」，非常难排查——写进诊断文件（含是否因为在游戏中/有没有玩家）
                     diag("bar hidden: isGame=" + mindustry.Vars.state.isGame()
                             + " player=" + (mindustry.Vars.player != null)
                             + " enabled=" + MusicPlayer.isEnabled());
-                    bar.remove();
-                    bar = null;
+                    detach();
                 }
                 return;
             }
+            int sw = Core.graphics.getWidth();
+            int sh = Core.graphics.getHeight();
             if (bar == null) {
                 build();
+                lastScreenW = sw;
+                lastScreenH = sh;
+            } else if (sw != lastScreenW || sh != lastScreenH) {
+                lastScreenW = sw;
+                lastScreenH = sh;
+                if (bar.getWidth() > sw - Scl.scl(8f) || bar.getHeight() > sh - Scl.scl(8f)) {
+                    detach();
+                    build();
+                } else {
+                    clampBar();
+                }
             }
         });
     }
 
     private static void build() {
+        playBtn = null;
+        collapsedBtn = null;
         bar = new Table();
         // 悬浮条背景：半透明黑（black6 = 60% 黑），既保证按钮/文字对比度、又能透出后面的游戏画面
         // （grayPanel 是纯色 region，会精确铺满元素范围，所以「背景不能完全覆盖」只可能是元素被设得比内容小
@@ -105,19 +121,11 @@ public class MusicBar {
         if (collapsed) {
             // 收起态：播放中显示暂停、暂停中显示播放，颜色随状态高亮，悬停显示曲名
             ImageButton btn = new ImageButton(MusicPlayer.isPlaying() ? Icon.pause : Icon.play, playStyle(Styles.cleari));
-            btn.resizeImage(Scl.scl(26f));
+            btn.resizeImage(26f);
             collapsedBtn = btn; // 供 MusicPlayer 每帧推送刷新（见 syncNow）
-            btn.update(() -> {
-                boolean p = MusicPlayer.isPlaying();
-                boolean starting = !p && MusicPlayer.isStarting();
-                btn.getImage().setDrawable(p || starting ? Icon.pause : Icon.play);
-                btn.getImage().setColor(p ? Pal.accent : (starting ? Color.lightGray : Color.white));
-            });
-            btn.addListener(new Tooltip(t -> {
-                MusicTrack curTrack = MusicPlayer.currentTrack();
-                String cur = (curTrack == null || curTrack.name == null) ? "none" : curTrack.name;
-                t.background(Styles.black6).margin(4f).add(cur.replace("[", "[[").replace("]", "]]"));
-            }));
+            applyPlayIcon(btn);
+            playButtonFrameSync(btn);
+            btn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).label(MusicBar::collapsedTooltipText)));
             bar.add(btn).size(COLLAPSED_BTN);
             makeDraggable(btn, () -> {
                 collapsed = false;
@@ -135,28 +143,28 @@ public class MusicBar {
             // 表现为「背景不能完全覆盖」。改为按钮先装进子表，三行各自 growX，面板即精确覆盖内容。
             Table controls = new Table();
             ImageButton grip = new ImageButton(Icon.move, Styles.flati);
-            grip.resizeImage(Scl.scl(20f));
-            grip.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add("拖动移动")) );
+            grip.resizeImage(20f);
+            grip.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipDrag", "Drag to move"))));
             controls.add(grip).size(32f).pad(1f);
             makeDraggable(grip);
             ImageButton prevBtn = new ImageButton(Icon.leftOpen, Styles.cleari);
-            prevBtn.resizeImage(Scl.scl(18f));
+            prevBtn.resizeImage(18f);
             prevBtn.clicked(MusicPlayer::prev);
-            prevBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add("上一曲")));
+            prevBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.prev", "Prev"))));
             controls.add(prevBtn).size(32f).pad(1f);
             // 快退（相对 -10s）
             ImageButton rewindBtn = new ImageButton(Icon.leftSmall, Styles.cleari);
-            rewindBtn.resizeImage(Scl.scl(18f));
+            rewindBtn.resizeImage(18f);
             rewindBtn.clicked(() -> MusicPlayer.seekRelative(-10f));
-            rewindBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add("快退10秒")));
+            rewindBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipRewind", "Rewind 10s"))));
             controls.add(rewindBtn).size(32f).pad(1f);
 
             // 播放/暂停
             ImageButton play = new ImageButton(MusicPlayer.isPlaying() ? Icon.pause : Icon.play, playStyle(Styles.flati));
-            play.resizeImage(Scl.scl(22f));
+            play.resizeImage(22f);
             playBtn = play; // 供 MusicPlayer 每帧推送刷新（见 syncNow）
-            play.getImage().setColor(MusicPlayer.isPlaying() ? Pal.accent : Color.white);
-            play.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add("播放/暂停")));
+            applyPlayIcon(play);
+            play.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.playpause", "Play/Pause"))));
             play.clicked(() -> {
                 // 起播阶段（按钮画成暂停）点击也应当「暂停」，否则这一下反而又发起一次 resume
                 if (MusicPlayer.isPlaying() || MusicPlayer.isStarting()) MusicPlayer.pause(); else MusicPlayer.resume();
@@ -169,14 +177,14 @@ public class MusicBar {
 
             // 快进（相对 +10s）
             ImageButton forwardBtn = new ImageButton(Icon.rightSmall, Styles.cleari);
-            forwardBtn.resizeImage(Scl.scl(18f));
+            forwardBtn.resizeImage(18f);
             forwardBtn.clicked(() -> MusicPlayer.seekRelative(10f));
-            forwardBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add("快进10秒")));
+            forwardBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipForward", "Forward 10s"))));
             controls.add(forwardBtn).size(32f).pad(1f);
             ImageButton nextBtn = new ImageButton(Icon.rightOpen, Styles.cleari);
-            nextBtn.resizeImage(Scl.scl(18f));
+            nextBtn.resizeImage(18f);
             nextBtn.clicked(MusicPlayer::next);
-            nextBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add("下一曲")));
+            nextBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.next", "Next"))));
             controls.add(nextBtn).size(32f).pad(1f);
 
             // 倍速快捷循环按钮（覆盖 1/16–16x 对数档的常用子集）：0.25 / 0.5 / 1 / 1.5 / 2 / 4 / 8；固定宽度完整显示
@@ -185,7 +193,7 @@ public class MusicBar {
             speedBtn.getLabel().setWrap(false);
             speedBtn.getLabel().setEllipsis(false);
             speedBtn.setColor(Pal.accent);
-            speedBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add("点击切换倍速")));
+            speedBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipSpeed", "Click to cycle speed"))));
             final String[] lastSpeed = {speedLabel()};
             speedBtn.update(() -> {
                 String lbl = speedLabel();
@@ -205,7 +213,7 @@ public class MusicBar {
             albumBtn.getLabel().setWrap(false);
             albumBtn.getLabel().setEllipsis(true);
             albumBtn.setColor(Pal.accent);
-            albumBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add("点击切换专辑")));
+            albumBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipAlbum", "Click to switch album"))));
             final String[] lastScope = {albumScopeLabel()};
             albumBtn.update(() -> {
                 String lbl = albumScopeLabel();
@@ -224,7 +232,7 @@ public class MusicBar {
             loopBtn.getLabel().setWrap(false);
             loopBtn.getLabel().setEllipsis(false);
             loopBtn.setColor(Pal.accent);
-            loopBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add("点击切换循环模式")));
+            loopBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipLoop", "Click to cycle loop mode"))));
             final String[] lastLoop = {loopModeLabel()};
             loopBtn.update(() -> {
                 String lbl = loopModeLabel();
@@ -239,16 +247,16 @@ public class MusicBar {
 
             // 设置按钮：打开音乐播放器设置页
             ImageButton settingsBtn = new ImageButton(Icon.settings, Styles.cleari);
-            settingsBtn.resizeImage(Scl.scl(18f));
+            settingsBtn.resizeImage(18f);
             settingsBtn.clicked(MusicPlayerDialog::open);
-            settingsBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add("设置")));
+            settingsBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipSettings", "Settings"))));
             controls.add(settingsBtn).size(32f).pad(1f);
 
             // 收起（最小值化）
             ImageButton collapseBtn = new ImageButton(Icon.down, Styles.cleari);
-            collapseBtn.resizeImage(Scl.scl(18f));
+            collapseBtn.resizeImage(18f);
             collapseBtn.clicked(() -> { collapsed = true; Core.settings.put(CFG_COLLAPSED, true); detach(); });
-            collapseBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add("收起")));
+            collapseBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.collapse", "Minimize"))));
             controls.add(collapseBtn).size(32f).pad(1f);
 
             // 适配屏幕：展开条宽度 = 在「按钮排最小宽」与「600 Scl」之间取屏幕放得下的值。
@@ -275,8 +283,10 @@ public class MusicBar {
             final arc.scene.ui.Slider previewSlider = seekSlider();
             // 曲名 growX 占满剩余（MarqueeLabel 的 this.width 即剩余宽，超过才滚动）；右侧固定时长标签
             infoRow.add(track).growX().left();
-            final arc.scene.ui.Label timeLbl = new arc.scene.ui.Label("0:00 / 0:00", Styles.outlineLabel);
+            final arc.scene.ui.Label timeLbl = new arc.scene.ui.Label("0:00 / --:--", Styles.outlineLabel);
             timeLbl.setColor(Color.white);
+            final int[] lastCurSec = {-1};
+            final int[] lastLenSec = {-2};
             // 字号与曲名标签/按钮一致（此前单独 0.75 显得比旁边小）
             timeLbl.update(() -> {
                 float len = MusicPlayer.trackLength();
@@ -286,8 +296,13 @@ public class MusicBar {
                 } else {
                     cur = MusicPlayer.currentTime();
                 }
-                String s = formatFloaterTime(cur, len);
-                if (!s.equals(timeLbl.getText().toString())) timeLbl.setText(s);
+                int curSec = (Float.isNaN(cur) || Float.isInfinite(cur) || cur < 0f) ? 0 : (int) cur;
+                int lenSec = (Float.isNaN(len) || Float.isInfinite(len) || len <= 0f) ? -1 : (int) len;
+                if (curSec != lastCurSec[0] || lenSec != lastLenSec[0]) {
+                    lastCurSec[0] = curSec;
+                    lastLenSec[0] = lenSec;
+                    timeLbl.setText(formatFloaterTime(cur, len));
+                }
             });
             infoRow.add(timeLbl).padLeft(8f).width(96f).right();
             // 行高给足（44f 彻底避免上半部被裁），配合 MarqueeLabel 垂直居中
@@ -329,8 +344,14 @@ public class MusicBar {
         diagBar();
     }
 
-    /** 诊断输出（包内可见，弹窗也在用）：同时进日志与 {@code silicon-musicbar.log}（追加，不会被下次启动覆盖） */
+    /** 是否启用音乐条布局调试日志（默认关闭，避免正常游玩时在渲染线程同步追加磁盘文件） */
+    static boolean debugLogEnabled() {
+        return Core.settings != null && Core.settings.getBool("musicbar.debugLog", false);
+    }
+
+    /** 诊断输出（包内可见，弹窗也在用）：仅在开启 musicbar.debugLog 时输出 */
     static void diag(String msg) {
+        if (!debugLogEnabled()) return;
         Log.info("[Music] bar " + msg);
         try {
             Core.files.local("silicon-musicbar.log").writeString(msg + "\n", true);
@@ -340,6 +361,7 @@ public class MusicBar {
 
     /** 诊断：逐个子元素记录 pref/size（两层），用于定位是谁把悬浮条撑爆的 */
     private static void diagBar() {
+        if (!debugLogEnabled() || bar == null) return;
         try {
             for (arc.scene.Element e : bar.getChildren()) {
                 diag("  child " + e.getClass().getSimpleName()
@@ -495,16 +517,19 @@ public class MusicBar {
             if (MusicPlayer.hasAb()) {
                 float len = MusicPlayer.trackLength();
                 if (len > 0f) {
-                    float lo = Math.min(MusicPlayer.abA(), MusicPlayer.abB()) / len;
-                    float hi = Math.max(MusicPlayer.abA(), MusicPlayer.abB()) / len;
-                    float w = this.x + this.width;
-                    float x0 = this.x + Scl.scl(4f) + lo * (w - this.x - Scl.scl(8f));
-                    float x1 = this.x + Scl.scl(4f) + hi * (w - this.x - Scl.scl(8f));
-                    float mid = this.y + this.height / 2f;
-                    float th = Math.max(Scl.scl(3f), Math.min(Scl.scl(6f), this.height * 0.5f));
-                    Draw.color(Pal.accent, 0.45f);
-                    Fill.crect(x0, mid - th / 2f, x1 - x0, th);
-                    Draw.reset();
+                    float lo = Mathf.clamp(Math.min(MusicPlayer.abA(), MusicPlayer.abB()) / len, 0f, 1f);
+                    float hi = Mathf.clamp(Math.max(MusicPlayer.abA(), MusicPlayer.abB()) / len, 0f, 1f);
+                    float pad = Scl.scl(4f);
+                    float trackW = Math.max(0f, this.width - pad * 2f);
+                    if (hi > lo && trackW > 0f) {
+                        float x0 = this.x + pad + lo * trackW;
+                        float x1 = this.x + pad + hi * trackW;
+                        float mid = this.y + this.height / 2f;
+                        float th = Math.max(Scl.scl(3f), Math.min(Scl.scl(6f), this.height * 0.5f));
+                        Draw.color(Pal.accent, 0.45f * parentAlpha * color.a);
+                        Fill.crect(x0, mid - th / 2f, x1 - x0, th);
+                        Draw.reset();
+                    }
                 }
             }
         }
@@ -523,7 +548,8 @@ public class MusicBar {
     static class MarqueeLabel extends arc.scene.ui.Label {
         public float maxPref = 0f;
         private float scroll = 0f;
-        private String lastKey = "";
+        private final Vec2 tmpStagePos = new Vec2();
+        private final Rect tmpClip = new Rect();
         /** 滚动回绕间隙（48dp 更易读） */
         private static final float GAP = 48f;
 
@@ -531,8 +557,16 @@ public class MusicBar {
             super(text, style);
             setWrap(false);
             setEllipsis(false);
-            // 中心对齐：在固定的行高内文本居中显示
-            setAlignment(Align.center);
+            // 左对齐并垂直居中：长曲名从左边缘稳定起滚，短曲名不会在单元格中央左右跳动
+            setAlignment(Align.left);
+        }
+
+        @Override
+        public void setText(CharSequence newText) {
+            if (!textEquals(newText)) {
+                scroll = 0f;
+            }
+            super.setText(newText);
         }
 
         @Override
@@ -546,18 +580,12 @@ public class MusicBar {
             return super.getPrefWidth();
         }
 
-        private String textKey() {
-            return this.text == null ? "" : this.text.toString();
-        }
-
         @Override
         public void act(float delta) {
             super.act(delta);
             if (Float.isNaN(delta) || Float.isInfinite(delta)) return;
             delta = Math.min(delta, 0.1f);
             if (Float.isNaN(scroll) || Float.isInfinite(scroll)) scroll = 0f;
-            String key = textKey();
-            if (!lastKey.equals(key)) { lastKey = key; scroll = 0f; }
             float cw = this.width;
             float gw = Scl.scl(8f);
             float real = realWidth();
@@ -572,8 +600,9 @@ public class MusicBar {
         @Override
         public void draw() {
             float cw = this.width;
+            if (cw <= Scl.scl(1f) || this.height <= 0f) return;
             float tw = realWidth();
-            if (cw <= Scl.scl(1f) || tw <= cw + Scl.scl(8f) || scroll == 0f) {
+            if (tw <= cw + Scl.scl(8f)) {
                 super.draw();
                 return;
             }
@@ -582,11 +611,10 @@ public class MusicBar {
             float ph = scroll % period;
             Draw.flush();
             // 裁剪矩形必须是**舞台/屏幕坐标**：ScissorStack.push 直接把矩形喂给 glScissor（不乘矩阵），
-            // 而 this.x/this.y 在弹窗里是「对话框局部坐标」（Dialog.show 会 setTransform(true)、
-            // 子元素走 Draw.trans）——直接用局部坐标会让裁剪区域整体偏移对话框位置，
-            // 结果是弹窗里的长曲名被裁到错误区域（悬浮条没有变换，所以那里看不出问题）。
-            arc.math.geom.Vec2 stagePos = localToStageCoordinates(new arc.math.geom.Vec2(0f, 0f));
-            boolean clipped = ScissorStack.push(new Rect(stagePos.x, stagePos.y, cw, this.height));
+            // 而 this.x/this.y 在弹窗里是「对话框局部坐标」（Dialog.show 会 setTransform(true)）。
+            localToStageCoordinates(tmpStagePos.set(0f, 0f));
+            tmpClip.set(tmpStagePos.x, tmpStagePos.y, cw, this.height);
+            if (!ScissorStack.push(tmpClip)) return;
             try {
                 this.x = ox - ph;
                 super.draw();
@@ -595,26 +623,26 @@ public class MusicBar {
             } finally {
                 this.x = ox;
                 Draw.flush();
-                if (clipped) ScissorStack.pop();
-                Draw.flush();
+                ScissorStack.pop();
             }
         }
     }
 
     /** 给元素挂拖动监听（用于收起态音符按钮：既能拖动也能单击展开）：
-     *  - 用普通 addListener 并在 touchDown 返回 true 取得触摸焦点（而非 addCaptureListener），
-     *    确保能可靠收到 touchDragged/touchUp，也不会干扰其它按钮的点击。
-     *  - 拖动时移动整个 control bar（target 本身）。
-     *  - 若最终未发生位移（单击），触发 onClick 回调（展开）。
+     *  - 仅响应左键且锁定单个 pointer，防止右键或双指触控劫持拖动。
+     *  - 累计位移超过 5dp 才进入拖动并移动条体；未达阈值则视为单击并触发 onClick。
      */
     private static void makeDraggable(Element target, Runnable onClick) {
         target.addListener(new InputListener() {
             float lastX, lastY;
             float startX, startY;
             boolean dragged;
+            int activePointer = -1;
 
             @Override
-            public boolean touchDown(InputEvent e, float x, float y, int pointer, arc.input.KeyCode button) {
+            public boolean touchDown(InputEvent e, float x, float y, int pointer, KeyCode button) {
+                if (button != KeyCode.mouseLeft || activePointer != -1) return false;
+                activePointer = pointer;
                 lastX = e.stageX;
                 lastY = e.stageY;
                 startX = e.stageX;
@@ -625,19 +653,29 @@ public class MusicBar {
 
             @Override
             public void touchDragged(InputEvent e, float x, float y, int pointer) {
-                float dx = e.stageX - lastX, dy = e.stageY - lastY;
-                // 只有「累计位移超过阈值」才算拖动：原先任意 1px 抖动就置 dragged，导致 5px 点击阈值永远不成立、
-                moveBar(dx, dy);
+                if (pointer != activePointer) return;
+                float thresh = Scl.scl(5f);
+                if (!dragged) {
+                    if (Math.abs(e.stageX - startX) < thresh && Math.abs(e.stageY - startY) < thresh) {
+                        return;
+                    }
+                    dragged = true;
+                    lastX = startX;
+                    lastY = startY;
+                }
+                moveBar(e.stageX - lastX, e.stageY - lastY);
                 lastX = e.stageX;
                 lastY = e.stageY;
             }
 
             @Override
-            public void touchUp(InputEvent e, float x, float y, int pointer, arc.input.KeyCode button) {
+            public void touchUp(InputEvent e, float x, float y, int pointer, KeyCode button) {
+                if (pointer != activePointer) return;
+                activePointer = -1;
                 if (bar == null) return;
-                savePosition();
-                // 未拖动（位移小于阈值）才视为单击
-                if (!dragged && Math.abs(e.stageX - startX) < Scl.scl(5f) && Math.abs(e.stageY - startY) < Scl.scl(5f)) {
+                if (dragged) {
+                    savePosition();
+                } else {
                     onClick.run();
                 }
             }
@@ -648,9 +686,12 @@ public class MusicBar {
     private static void makeDraggable(Element target) {
         target.addListener(new InputListener() {
             float lastX, lastY;
+            int activePointer = -1;
 
             @Override
-            public boolean touchDown(InputEvent e, float x, float y, int pointer, arc.input.KeyCode button) {
+            public boolean touchDown(InputEvent e, float x, float y, int pointer, KeyCode button) {
+                if (button != KeyCode.mouseLeft || activePointer != -1) return false;
+                activePointer = pointer;
                 lastX = e.stageX;
                 lastY = e.stageY;
                 return true;
@@ -658,13 +699,16 @@ public class MusicBar {
 
             @Override
             public void touchDragged(InputEvent e, float x, float y, int pointer) {
+                if (pointer != activePointer) return;
                 moveBar(e.stageX - lastX, e.stageY - lastY);
                 lastX = e.stageX;
                 lastY = e.stageY;
             }
 
             @Override
-            public void touchUp(InputEvent e, float x, float y, int pointer, arc.input.KeyCode button) {
+            public void touchUp(InputEvent e, float x, float y, int pointer, KeyCode button) {
+                if (pointer != activePointer) return;
+                activePointer = -1;
                 if (bar == null) return;
                 savePosition();
             }
@@ -712,29 +756,47 @@ public class MusicBar {
         Core.settings.remove(CFG_X);
         Core.settings.remove(CFG_TOP);
         Core.settings.remove(CFG_Y_LEGACY);
-        if (bar != null) {
-            bar.remove();
-            bar = null;
+        detach();
+    }
+
+    /** Arc GlyphLayout 颜色标记转义：仅转义 '[' 为 '[['（']]' 不会解码回 ']'，会多出一个方括号） */
+    static String escapeMarkup(String s) {
+        return s == null ? "" : s.replace("[", "[[");
+    }
+
+    static String bundleOr(String key, String fallback) {
+        try {
+            if (Core.bundle != null && Core.bundle.has(key)) return Core.bundle.get(key);
+        } catch (Exception ignored) {
         }
+        return fallback;
+    }
+
+    private static String collapsedTooltipText() {
+        MusicTrack curTrack = MusicPlayer.currentTrack();
+        if (curTrack == null || curTrack.name == null || curTrack.name.isEmpty()) {
+            return bundleOr("musicplayer.none", "(none)");
+        }
+        return escapeMarkup(curTrack.name);
     }
 
     private static String trackLabel() {
         MusicTrack t = MusicPlayer.currentTrack();
         if (t == null) {
-            try { String v = Core.bundle.get("musicplayer.none"); return v != null && !v.contains("??") ? v : "none"; } catch (Exception e) { return "none"; }
+            return bundleOr("musicplayer.none", "(none)");
         }
-        String safe = t.name == null ? "" : t.name.replace("[", "[[").replace("]", "]]");
-        if (MusicPlayer.isPlaying()) return "[accent]> " + safe;
+        String safe = escapeMarkup(t.name);
+        if (MusicPlayer.isPlaying()) return "[accent]> " + safe + "[]";
         return safe;
     }
 
     private static String albumScopeLabel() {
         String active = MusicPlayer.activeAlbum();
         if (active == null) {
-            try { String v = Core.bundle.get("musicplayer.allAlbums"); return v != null && !v.contains("??") ? v : "all"; } catch (Exception e) { return "all"; }
+            return bundleOr("musicplayer.allAlbums", "All Tracks");
         }
         // 问题3：不显示「专辑：」前缀，按钮直接显示专辑名，避免冗余前缀
-        return active;
+        return escapeMarkup(active);
     }
 
     /** 悬浮条当前/总时长文本；未知时长显示 0:00 */

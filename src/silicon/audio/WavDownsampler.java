@@ -106,7 +106,13 @@ public final class WavDownsampler {
             if (!wav.delete()) throw new IOException("cannot delete original");
             if (!tmp.renameTo(wav)) throw new IOException("cannot rename tmp");
         } catch (Exception e) {
-            if (tmp.exists() && !wav.exists()) tmp.renameTo(wav);
+            if (tmp.exists()) {
+                if (!wav.exists()) {
+                    tmp.renameTo(wav);
+                } else {
+                    tmp.delete();
+                }
+            }
             res.text = "replace failed: " + e;
             return res;
         }
@@ -159,10 +165,19 @@ public final class WavDownsampler {
                 byte[] raw = new byte[blockInFrames * ch * 2];
                 short[] samples = new short[blockInFrames * ch];
                 short[] conv = new short[blockOutFrames * outCh];
-                while (true) {
-                    int read = readSome(in, raw);
-                    if (read < ch * 2) break;
-                    int inFrames = read / (ch * 2);
+                long remaining = h.dataSize;
+                int frameBytes = ch * 2;
+                while (remaining >= frameBytes) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw new IOException("interrupted");
+                    }
+                    int want = (int) Math.min(raw.length, remaining);
+                    want -= want % frameBytes;
+                    if (want <= 0) break;
+                    int read = readSome(in, raw, want);
+                    if (read < frameBytes) break;
+                    remaining -= read;
+                    int inFrames = read / frameBytes;
                     int inSamples = inFrames * ch;
                     for (int i = 0; i < inSamples; i++) {
                         samples[i] = (short) ((raw[i * 2] & 0xFF) | (raw[i * 2 + 1] << 8));
@@ -222,6 +237,8 @@ public final class WavDownsampler {
                     byte[] fmt = new byte[16];
                     raf.seek(body);
                     raf.readFully(fmt);
+                    int formatTag = (fmt[0] & 0xFF) | ((fmt[1] & 0xFF) << 8);
+                    if (formatTag != 1) throw new IOException("not PCM wav: formatTag=" + formatTag);
                     out.channels = (fmt[2] & 0xFF) | ((fmt[3] & 0xFF) << 8);
                     out.rate = (fmt[4] & 0xFF) | ((fmt[5] & 0xFF) << 8) | ((fmt[6] & 0xFF) << 16) | ((fmt[7] & 0xFF) << 24);
                     out.bits = (fmt[14] & 0xFF) | ((fmt[15] & 0xFF) << 8);
@@ -240,10 +257,25 @@ public final class WavDownsampler {
         return out;
     }
 
-    private static int readSome(InputStream in, byte[] buf) throws IOException {
+    /** 纯 Java 探测 PCM WAV 时长（秒），避免后台探测线程调原生 SoLoud Music.create */
+    public static float durationSeconds(File f) {
+        if (f == null || !f.isFile()) return -1f;
+        try {
+            Header h = readHeader(f);
+            int bytesPerSample = h.bits / 8;
+            if (bytesPerSample <= 0) return -1f;
+            double denom = (double) h.rate * h.channels * bytesPerSample;
+            if (denom <= 0) return -1f;
+            return (float) (h.dataSize / denom);
+        } catch (Exception e) {
+            return -1f;
+        }
+    }
+
+    private static int readSome(InputStream in, byte[] buf, int maxLen) throws IOException {
         int off = 0;
-        while (off < buf.length) {
-            int r = in.read(buf, off, buf.length - off);
+        while (off < maxLen) {
+            int r = in.read(buf, off, maxLen - off);
             if (r < 0) break;
             off += r;
         }

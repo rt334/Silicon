@@ -52,32 +52,45 @@ public class FlacDecoder implements PcmDecoder {
                         st.init(info.getSampleRate(), info.getChannels(), info.getBitsPerSample(), info.getTotalSamples());
                     } catch (Exception e) {
                         error[0] = e;
+                        throw new AbortDecodeException();
                     }
                 }
 
                 @Override
                 public void processPCM(ByteData pcm) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        error[0] = new IOException("interrupted");
+                        throw new AbortDecodeException();
+                    }
                     try {
                         if (error[0] == null) st.feed(pcm.getData(), pcm.getLen());
                     } catch (Exception e) {
                         error[0] = e;
+                        throw new AbortDecodeException();
                     }
                 }
             });
 
+            boolean succeeded = false;
             try {
-                decoder.decode();
+                try {
+                    decoder.decode();
+                } catch (AbortDecodeException ignored) {
+                }
                 if (error[0] != null) throw error[0];
                 if (!st.started) throw new IOException("no flac stream info");
                 st.finish();
+                succeeded = true;
             } finally {
-                // 必须无条件关闭 WavWriter：解码抛异常/回调里存了 error 时，原先 finish() 不会被调用，
-                // RandomAccessFile 句柄泄漏，而且 Windows 下调用方的 tmp.delete() 会因文件被占用而失败。
-                st.closeQuietly();
+                // 异常退出时绝不 flushOut()，仅关闭文件句柄释放锁
+                st.closeQuietly(succeeded);
             }
             return st.framesWritten;
         }
     }
+
+    /** 供 PCMProcessor 回调立刻中止 jFLAC decode() 循环的内部异常 */
+    private static final class AbortDecodeException extends RuntimeException {}
 
     /** 解码状态机：位深转换 + 可选整数倍降采样 + 分块边界处理 */
     private static final class State {
@@ -113,8 +126,8 @@ public class FlacDecoder implements PcmDecoder {
             this.bits = bits;
             this.decimation = decimationFor(rate);
             this.started = true;
-            this.totalFrames = decimation > 1 ? Math.max(1L, totalSamples / decimation) : Math.max(1L, totalSamples);
-            this.acc = new short[channels * decimation * 8192];
+            this.totalFrames = totalSamples <= 0L ? 0L : (decimation > 1 ? totalSamples / decimation : totalSamples);
+            this.acc = new short[channels * decimation];
             this.wav = new WavWriter(outWav, rate / decimation, channels);
         }
 
@@ -127,7 +140,11 @@ public class FlacDecoder implements PcmDecoder {
         }
 
         void feed(byte[] data, int len) throws IOException {
+            if (!started || bits <= 0 || wav == null) {
+                throw new IOException("flac PCM arrived before StreamInfo");
+            }
             int bps = bits / 8;
+            if (bps <= 0) throw new IOException("invalid flac bits: " + bits);
             int off = 0;
             while (off < len) {
                 while (carryLen < bps && off < len) carry[carryLen++] = data[off++];
@@ -180,11 +197,13 @@ public class FlacDecoder implements PcmDecoder {
             outLen = 0;
         }
 
-        /** 关闭输出（幂等）：无论正常结束还是异常退出都要释放句柄 */
-        void closeQuietly() {
-            try {
-                flushOut();
-            } catch (Exception ignored) {
+        /** 关闭输出（幂等）：正常收尾才刷缓冲，失败退出只释放句柄 */
+        void closeQuietly(boolean flush) {
+            if (flush && wav != null) {
+                try {
+                    flushOut();
+                } catch (Exception ignored) {
+                }
             }
             if (wav != null) {
                 try {

@@ -51,10 +51,11 @@ public class MusicNetwork {
     private static final ObjectMap<String, String> ownerHash = new ObjectMap<>();
     /** ownerUuid → 最近已知坐标 */
     private static final ObjectMap<String, float[]> ownerPos = new ObjectMap<>();
-    /** hash → 该 URL 下载完成后的待执行回调；命中即表示该 hash 正在下载中（去重，防止对同一 URL 并发多次 Http） */
-    private static final ObjectMap<String, arc.struct.Seq<Runnable>> pendingDownloads = new ObjectMap<>();
+    /** hash → 该 URL 下载完成/失败后的待执行回调；命中即表示该 hash 正在下载中（去重，防止对同一 URL 并发多次 Http） */
+    private static final ObjectMap<String, arc.struct.Seq<DownloadWaiter>> pendingDownloads = new ObjectMap<>();
 
     private static float lastPosTick = 0;
+    private static long lastRecvSweepMs = 0L;
     private static boolean initialized = false;
 
     /** 本地路径曲目分块发送状态：流式读盘（复用单块缓冲，不整文件读入内存），帧速分片，避免一次灌爆可靠包队列 */
@@ -131,6 +132,7 @@ public class MusicNetwork {
             // 服务端转发层的账也要清（否则长寿命服务器上按 uuid 无界累积）
             relayHash.remove(uuid);
             relayQuota.remove(uuid);
+            relayQuota.remove("s:" + uuid);
             MusicPlayer.stopRemoteVoice(uuid);
         });
 
@@ -177,32 +179,39 @@ public class MusicNetwork {
                     else relayHash.remove(key);
                 }
             } catch (Exception ignored) {
+                return;
             }
             if (!allowStringRelay(key, data.length())) return; // 字符串控制包也要限速
+            Call.clientPacketReliable(MSG_SYNC, data);
         });
         netServer.addPacketHandler(MSG_META, (p, data) -> {
             if (p == null || data == null) return;
+            String key = playerKey(p);
             try {
                 // 信任边界其二：meta 的 owner 同样必须等于发送者
                 String declaredOwner = extract(data, "owner");
-                if (declaredOwner == null || !declaredOwner.equals(playerKey(p))) return;
+                if (declaredOwner == null || !declaredOwner.equals(key)) return;
                 String hash = extract(data, "hash");
-                if (isValidHash(hash)) relayHash.put(playerKey(p), hash);
-            } catch (Exception ignored) {
-            }
-            if (!allowStringRelay(playerKey(p), data.length())) return;
-        });
-        netServer.addPacketHandler(MSG_POS, (p, data) -> {
-            if (p == null || data == null) return;
-            // 信任边界其三：坐标包的 owner（"owner|hash|x|y"）必须等于发送者，
-            // 否则任意客户端都能把别人的声源坐标刷到任意位置
-            try {
-                int bar = data == null ? -1 : data.indexOf('|');
-                if (bar <= 0 || !data.substring(0, bar).equals(playerKey(p))) return;
+                if (isValidHash(hash)) relayHash.put(key, hash);
             } catch (Exception ignored) {
                 return;
             }
-            if (!allowStringRelay(playerKey(p), data.length())) return;
+            if (!allowStringRelay(key, data.length())) return;
+            Call.clientPacketReliable(MSG_META, data);
+        });
+        netServer.addPacketHandler(MSG_POS, (p, data) -> {
+            if (p == null || data == null) return;
+            String key = playerKey(p);
+            // 信任边界其三：坐标包的 owner（"owner|hash|x|y"）必须等于发送者，
+            // 否则任意客户端都能把别人的声源坐标刷到任意位置
+            try {
+                int bar = data.indexOf('|');
+                if (bar <= 0 || !data.substring(0, bar).equals(key)) return;
+            } catch (Exception ignored) {
+                return;
+            }
+            if (!allowStringRelay(key, data.length())) return;
+            Call.clientPacketUnreliable(MSG_POS, data);
         });
         netServer.addBinaryPacketHandler(MSG_CHUNK, (p, bytes) -> {
             if (p == null || bytes == null) return;
@@ -305,9 +314,8 @@ public class MusicNetwork {
           .append("\",\"type\":").append(t.type);
         if (t.isUrl() && t.source != null) {
             sb.append(",\"url\":\"").append(escape(t.source)).append('"');
-        } else if (t.isLocal() && t.source != null) {
-            sb.append(",\"src\":\"").append(escape(t.source)).append('"');
         }
+        // 不再向全场广播本地文件路径（t.source 含本机目录与用户名，接收端从未使用该字段）
         // 附带 owner 当前坐标，接收端首帧即可准确定位（mp-pos 稍后到达以期精确）
         sb.append(",\"x\":").append(playerX()).append(",\"y\":").append(playerY());
         sb.append('}');
@@ -317,6 +325,7 @@ public class MusicNetwork {
     /** 坐标上报（周期调用） */
     private static void tick() {
         if (!net.active()) return;
+        sweepStaleRecv();
         // 帧速送出队列中的二进制分块（本地路径曲目）。
         // 修复（2026-09-03 rev8）：flushPendingChunks 此前在 canShare/isPlaying 守卫之前无条件执行，
         // 且 stop/pause/切曲不会 closePending —— 停止/暂停一首大的本地曲目后，剩余分块仍每帧继续发给远端
@@ -328,8 +337,38 @@ public class MusicNetwork {
         lastPosTick = Time.time;
         String owner = ownerKey();
         String hash = MusicPlayer.currentTrack() == null ? "" : MusicPlayer.currentTrack().cacheHash;
-        ownerHash.put(owner, hash);
+        putOwnerHash(owner, hash);
         sendUnreliable(MSG_POS, owner + "|" + hash + "|" + playerX() + "|" + playerY());
+    }
+
+    /** 定期清理静默超时的分块接收状态并删除对应 .part 暂存文件 */
+    private static void sweepStaleRecv() {
+        if (recv.size == 0) return;
+        long now = System.currentTimeMillis();
+        if (now - lastRecvSweepMs < RECV_SWEEP_INTERVAL_MS) return;
+        lastRecvSweepMs = now;
+        for (ObjectMap.Entries<String, ChunkRecv> it = recv.entries().iterator(); it.hasNext(); ) {
+            ObjectMap.Entry<String, ChunkRecv> e = it.next();
+            ChunkRecv r = e.value;
+            if (r == null || now - r.lastAt > RECV_TIMEOUT_MS) {
+                it.remove();
+                if (r != null && r.hash != null) {
+                    try { MusicPlayer.stagingFile(r.hash).delete(); } catch (Exception ignored) {}
+                }
+            }
+        }
+    }
+
+    private static void putOwnerHash(String owner, String hash) {
+        if (owner == null || owner.isEmpty()) return;
+        if (!ownerHash.containsKey(owner) && ownerHash.size >= MAX_OWNER_ENTRIES) return;
+        ownerHash.put(owner, hash);
+    }
+
+    private static void putOwnerPos(String owner, float x, float y) {
+        if (owner == null || owner.isEmpty()) return;
+        if (!ownerPos.containsKey(owner) && ownerPos.size >= MAX_OWNER_ENTRIES) return;
+        ownerPos.put(owner, new float[]{x, y});
     }
 
     /** 本机作为播放者时，向服务端上报或直接广播 */
@@ -367,19 +406,25 @@ public class MusicNetwork {
         try {
             closePending(); // 上一轮发送未完时先关掉旧流，避免文件描述符泄漏
             long total = file.length();
+            if (total <= 0L || total > MAX_SHARE_BYTES) {
+                Log.info("[SiliconMusic] skip local share (size=" + total + "B, limit=" + MAX_SHARE_BYTES + "B): " + t.name);
+                return;
+            }
             int chunkCount = (int) ((total + CHUNK_SIZE - 1) / CHUNK_SIZE);
+            if (chunkCount <= 0 || chunkCount > MAX_CHUNK_COUNT) return;
             String hash = t.cacheHash;
+            String ext = MusicPlayer.extensionFrom(t.source).replace(".", "");
 
-            // 先广播元数据
+            // 先广播元数据（全部字符串字段转义并正确闭合引号）
             StringBuilder meta = new StringBuilder();
-            meta.append("{\"owner\":\"").append(owner)
-                .append("\",\"hash\":\"").append(hash)
+            meta.append("{\"owner\":\"").append(escape(owner))
+                .append("\",\"hash\":\"").append(escape(hash))
                 .append("\",\"name\":\"").append(escape(t.name))
                 .append("\",\"type\":2")
                 .append(",\"total\":").append(total)
                 .append(",\"chunks\":").append(chunkCount)
-                .append(",\"ext\":\"").append(MusicPlayer.extensionFrom(t.source).replace(".", ""))
-                .append('}');
+                .append(",\"ext\":\"").append(escape(ext))
+                .append("\"}");
             sendReliable(MSG_META, meta.toString());
 
             // 流式分块（每次只读一块进复用缓冲），由 tick() 每帧限量发出，避免大文件整读内存与包队列暴涨
@@ -475,20 +520,22 @@ public class MusicNetwork {
             int type = parseInt(extract(data, "type"), -1);
             String name = extract(data, "name");
             String url = extract(data, "url");
-            String src = extract(data, "src");
             // 首帧坐标（emitSync 附带）
             String sx = extract(data, "x");
             String sy = extract(data, "y");
             float ox = sx == null ? Float.NaN : parseFloatSafe(sx);
             float oy = sy == null ? Float.NaN : parseFloatSafe(sy);
             if (!Float.isNaN(ox) && !Float.isNaN(oy)) {
-                ownerPos.put(owner, new float[]{ox, oy});
+                putOwnerPos(owner, ox, oy);
             }
 
             if ("stop".equals(op)) {
                 MusicPlayer.stopRemoteVoice(owner);
-                ownerHash.remove(owner);
-                recv.remove(owner);
+                String oldHash = ownerHash.remove(owner);
+                if (oldHash != null && ownerOfHash(oldHash) == null) {
+                    recvRemoveByHash(oldHash);
+                    try { MusicPlayer.stagingFile(oldHash).delete(); } catch (Exception ignored) {}
+                }
                 return;
             }
             if ("pause".equals(op)) { MusicPlayer.pauseRemoteVoice(owner); return; }
@@ -500,7 +547,7 @@ public class MusicNetwork {
             if (type != MusicTrack.INTERNAL && !isValidHash(hash)) return; // 内置曲目用 key，其余必须是合法 hash
             if (type != MusicTrack.INTERNAL && type != MusicTrack.URL && type != MusicTrack.LOCAL) return;
             if (url != null && !isHttpUrl(url)) return;
-            ownerHash.put(owner, hash);
+            putOwnerHash(owner, hash);
             MusicPlayer.stopRemoteVoice(owner); // 切换曲目时先停旧的
 
             if (type == MusicTrack.INTERNAL || MusicPlayer.hasCache(hash)) {
@@ -570,38 +617,48 @@ public class MusicNetwork {
      *  @param onFail 失败回调（主线程）：调用方必须能收到失败，否则用户点了播放会「永远没反应、也没有提示」 */
     private static void downloadHash(String hash, String url, Runnable onDone, java.util.function.Consumer<String> onFail) {
         if (MusicPlayer.hasCache(hash)) {
-            Core.app.post(onDone);
+            if (onDone != null) Core.app.post(onDone);
             return;
         }
-        arc.struct.Seq<Runnable> pend = pendingDownloads.get(hash);
+        arc.struct.Seq<DownloadWaiter> pend = pendingDownloads.get(hash);
         if (pend != null) {
-            pend.add(onDone);
-            return; // 已在下载中，去重：只登记回调，不重复发起请求
+            pend.add(new DownloadWaiter(onDone, onFail));
+            return; // 已在下载中，去重：同时登记成功与失败回调，不重复发起请求
         }
         pend = new arc.struct.Seq<>();
-        pend.add(onDone);
+        pend.add(new DownloadWaiter(onDone, onFail));
         pendingDownloads.put(hash, pend);
         Log.info("[SiliconMusic] downloading " + url);
         downloadCapped(url,
                 bytes -> Core.app.post(() -> {
                     boolean ok = MusicPlayer.writeCacheBytes(hash, bytes);
-                    arc.struct.Seq<Runnable> done = pendingDownloads.remove(hash);
+                    arc.struct.Seq<DownloadWaiter> waiters = pendingDownloads.remove(hash);
                     if (ok) {
-                        if (done != null) {
-                            for (Runnable r : done) r.run();
+                        if (waiters != null) {
+                            for (DownloadWaiter w : waiters) {
+                                if (w.onDone != null) w.onDone.run();
+                            }
                         }
                         // 弹窗开着则刷新曲目行（时长/大小立即落位，无需重开弹窗）
                         silicon.ui.MusicPlayerDialog.refreshIfOpen();
                     } else {
                         Log.warn("[SiliconMusic] cache write failed: " + url);
-                        if (onFail != null) onFail.accept("cache write failed");
+                        if (waiters != null) {
+                            for (DownloadWaiter w : waiters) {
+                                if (w.onFail != null) w.onFail.accept("cache write failed");
+                            }
+                        }
                     }
                 }),
                 err -> {
                     Log.info("[SiliconMusic] download fail: " + err + " (" + url + ")");
                     Core.app.post(() -> {
-                        pendingDownloads.remove(hash);
-                        if (onFail != null) onFail.accept(err);
+                        arc.struct.Seq<DownloadWaiter> waiters = pendingDownloads.remove(hash);
+                        if (waiters != null) {
+                            for (DownloadWaiter w : waiters) {
+                                if (w.onFail != null) w.onFail.accept(err);
+                            }
+                        }
                     });
                 });
     }
@@ -677,8 +734,20 @@ public class MusicNetwork {
             String host = new java.net.URL(url).getHost();
             if (host == null || host.isEmpty()) return false;
             String h = host.toLowerCase();
-            if (h.equals("localhost") || h.endsWith(".local") || h.equals("::1") || h.equals("[::1]")) return false;
-            if (h.startsWith("127.") || h.startsWith("10.") || h.startsWith("192.168.") || h.startsWith("169.254.")) return false;
+            if (h.startsWith("[") && h.endsWith("]")) h = h.substring(1, h.length() - 1);
+            if (h.equals("localhost") || h.endsWith(".local") || h.equals("::1") || h.equals("::") || h.equals("0.0.0.0")) return false;
+            if (h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("::ffff:")) return false;
+            if (h.startsWith("0.") || h.startsWith("127.") || h.startsWith("10.") || h.startsWith("192.168.") || h.startsWith("169.254.")) return false;
+            if (h.startsWith("100.")) {
+                int dot = h.indexOf('.', 4);
+                if (dot > 4) {
+                    try {
+                        int second = Integer.parseInt(h.substring(4, dot));
+                        if (second >= 64 && second <= 127) return false;
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
             if (h.startsWith("172.")) {
                 int dot = h.indexOf('.', 4);
                 if (dot > 4) {
@@ -708,7 +777,7 @@ public class MusicNetwork {
             if (!isValidHash(hash)) return;
             if (chunks <= 0 || chunks > MAX_CHUNK_COUNT) return;
             if ((long) chunks * CHUNK_SIZE > MAX_SHARE_BYTES) return;
-            ownerHash.put(owner, hash);
+            putOwnerHash(owner, hash);
             String safeExt = sanitizeExt(ext);
             if (safeExt != null) MusicPlayer.registerHashExt(hash, safeExt);
             if (MusicPlayer.hasCache(hash)) return; // 已有缓存，无需接收分块
@@ -768,6 +837,7 @@ public class MusicNetwork {
             if (!isValidHash(hash)) return;
             // 闸门 2：分块数由对方提供，直接用于分配数组会是 OOM 入口（如 0x7FFFFFFF）
             if (chunkCount <= 0 || chunkCount > MAX_CHUNK_COUNT) return;
+            if ((long) chunkCount * CHUNK_SIZE > MAX_SHARE_BYTES) return;
             int dataLen = payload.length - HEADER_LEN;
             if (dataLen <= 0) return;
             // 闸门 3：已有缓存不接受任何覆盖（防用同 hash 替换本机已缓存音频）
@@ -775,38 +845,53 @@ public class MusicNetwork {
 
             ChunkRecv r = recvByHash(hash);
             if (r == null) {
+                // 并发接收上限同样拦住乱序到达（未收到 meta）的分块，避免绕过 onMeta 的 MAX_CONCURRENT_RECV
+                if (recv.size >= MAX_CONCURRENT_RECV) {
+                    Log.info("[SiliconMusic] drop chunk " + hash + ": concurrent receive limit (" + recv.size + ")");
+                    return;
+                }
                 // 未收到 meta（乱序）：按头部信息重建
                 r = new ChunkRecv();
                 r.hash = hash;
                 r.chunkCount = chunkCount;
                 r.total = -1;
                 r.received = new boolean[chunkCount];
+                r.lastAt = System.currentTimeMillis();
                 recv.put(hash, r);
             } else if (r.received == null || r.received.length != chunkCount) {
                 return; // 与已声明的块数不一致 → 放弃，防用错块数把文件拼坏
             }
             if (idx < 0 || idx >= r.received.length || r.received[idx]) return;
+            // 非末块必须满 CHUNK_SIZE，防止错位稀疏写入破坏音频
+            if (idx < r.received.length - 1 && dataLen != CHUNK_SIZE) return;
             // 闸门 4：单曲累计字节上限（防无限刷盘）
-            if (r.bytes + dataLen > MAX_SHARE_BYTES) {
+            long writeOffset = (long) idx * CHUNK_SIZE;
+            if (r.bytes + dataLen > MAX_SHARE_BYTES || writeOffset + dataLen > MAX_SHARE_BYTES) {
                 recvRemoveByHash(hash);
                 try { MusicPlayer.stagingFile(hash).delete(); } catch (Exception ignored) {}
                 Log.info("[SiliconMusic] drop oversized share " + hash + " (> " + MAX_SHARE_BYTES + " bytes)");
                 return;
             }
 
-            // 追加写暂存文件：reliable 包有序，按到达顺序 append；未收齐前不视为正式缓存
+            // 按块偏移随机写入暂存文件：即使分块乱序到达也不会因 idx==0 晚到而截断丢块
             Fi staging = MusicPlayer.stagingFile(hash);
             staging.parent().mkdirs();
-            if (idx == 0 || !staging.exists()) staging.write(false).close(); // 首块/不存在时截断，避免旧残留
-            try (java.io.OutputStream out = staging.write(true)) {
-                out.write(payload, HEADER_LEN, dataLen);
+            try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(staging.file(), "rw")) {
+                if (r.receivedCount == 0) raf.setLength(0L); // 首到达块清空旧残留
+                raf.seek(writeOffset);
+                raf.write(payload, HEADER_LEN, dataLen);
+                if (writeOffset + dataLen > r.maxEnd) r.maxEnd = writeOffset + dataLen;
             }
             r.received[idx] = true;
             r.receivedCount++;
             r.bytes += dataLen;
+            r.lastAt = System.currentTimeMillis();
 
             if (r.receivedCount >= r.received.length) {
-                // 收齐 → 把暂存文件 moveTo 转正式缓存，再尝试按 owner 播放
+                // 收齐 → 截断至精确末尾再转正式缓存，避免稀疏/残留字节
+                try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(staging.file(), "rw")) {
+                    raf.setLength(r.maxEnd);
+                } catch (Exception ignored) {}
                 recvRemoveByHash(hash);
                 MusicPlayer.finalizeCache(hash, r.ext);
                 // 弹窗开着则刷新曲目行（本地文件共享收齐后时长/大小立即落位）
@@ -829,6 +914,11 @@ public class MusicNetwork {
             if (hash.equals(e.value.hash)) return e.value;
         }
         return null;
+    }
+
+    /** 供 MusicPlayer 异步转码回调核验：该远端玩家当前是否仍在播该 hash（未切歌、未停止、未离线） */
+    static boolean isOwnerPlayingHash(String owner, String hash) {
+        return owner != null && hash != null && hash.equals(ownerHash.get(owner));
     }
 
     private static String ownerOfHash(String hash) {
@@ -862,8 +952,8 @@ public class MusicNetwork {
             float x = Float.parseFloat(parts[2]);
             float y = Float.parseFloat(parts[3]);
             if (isSelf(owner)) return;
-            ownerHash.put(owner, hash);
-            ownerPos.put(owner, new float[]{x, y});
+            putOwnerHash(owner, hash);
+            putOwnerPos(owner, x, y);
             MusicPlayer.updateRemotePosition(owner, x, y);
         } catch (Exception ignored) {
         }
@@ -954,8 +1044,20 @@ public class MusicNetwork {
         int receivedCount;
         /** 已接收字节数（用于单曲上限，防无限刷盘） */
         long bytes;
+        /** 写入最大结束偏移（精确截断用） */
+        long maxEnd;
         /** 最近一次收到分块的时刻（毫秒）；用于静默超时清理（.part 不参与 LRU 淘汰） */
         long lastAt;
+    }
+
+    private static class DownloadWaiter {
+        final Runnable onDone;
+        final java.util.function.Consumer<String> onFail;
+
+        DownloadWaiter(Runnable onDone, java.util.function.Consumer<String> onFail) {
+            this.onDone = onDone;
+            this.onFail = onFail;
+        }
     }
 
     /** 是否正在下载该 hash 的 URL 曲目（供 UI 显示“下载中”） */

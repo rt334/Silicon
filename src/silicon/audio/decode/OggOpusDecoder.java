@@ -9,17 +9,12 @@ import java.io.IOException;
 import java.util.function.IntConsumer;
 
 /**
- * Ogg Opus 解码：vorbis-java 解 Ogg 容器 + Concentus 解 Opus 帧（纯 Java，跨平台）。
- * <p>
- * Opus 解码输出**固定 48kHz**（与原始采样率无关，OpusHead 里的输入率只是提示），
- * 因此产物统一写成 48kHz WAV；OpusHead 的 preSkip 需要丢弃，否则开头会有几十毫秒偏移。
- * <p>
- * SoLoud 不认识 opus（也无法处理非 ASCII 路径），所以与 mp3/flac/m4a 一样走
- * “解码成 WAV 再播”，拖动即采样级精确。
+ * Ogg Opus 解码：vorbis-java 解 Ogg 容器 + Concentus 解 Opus 帧 → 16bit PCM WAV（48kHz）。
  */
 public class OggOpusDecoder implements PcmDecoder {
-    /** Opus 解码固定输出率 */
     private static final int OPUS_RATE = 48000;
+    /** Opus 单包最大时长 120ms = 5760 样本/声道 */
+    private static final int MAX_FRAME_SAMPLES_PER_CH = 5760;
 
     @Override
     public boolean accepts(String fileName, byte[] head) {
@@ -33,24 +28,36 @@ public class OggOpusDecoder implements PcmDecoder {
 
     @Override
     public long decodeToWav(File src, File outWav, IntConsumer onPercent) throws Exception {
+        float estDuration = onPercent != null ? TrackProbe.oggDuration(src) : -1f;
+        long totalEstFrames = estDuration > 0f ? (long) (estDuration * OPUS_RATE) : 0L;
+        int lastPercent = -1;
+
         try (OpusFile file = new OpusFile(src)) {
             OpusInfo info = file.getInfo();
             int channels = Math.max(1, info == null ? 2 : info.getNumChannels());
+            if (channels > 2) {
+                throw new IOException("unsupported multichannel opus (" + channels + "ch)");
+            }
             int preSkip = info == null ? 0 : Math.max(0, info.getPreSkip());
+            int outputGainQ8 = info == null ? 0 : info.getOutputGain();
+            double gainScale = outputGainQ8 == 0 ? 1.0 : Math.pow(10.0, outputGainQ8 / (20.0 * 256.0));
+
             io.github.jaredmdobson.concentus.OpusDecoder decoder =
                     new io.github.jaredmdobson.concentus.OpusDecoder(OPUS_RATE, channels);
 
-            WavWriter wav = new WavWriter(outWav, OPUS_RATE, channels);
-            // 每包最多 120ms → 5760 样本/声道
-            short[] pcm = new short[5760 * channels];
+            short[] pcm = new short[MAX_FRAME_SAMPLES_PER_CH * channels];
             long frames = 0;
             long skipped = 0;
-            try {
+            try (WavWriter wav = new WavWriter(outWav, OPUS_RATE, channels)) {
                 OpusAudioData packet;
                 while ((packet = file.getNextAudioPacket()) != null) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw new IOException("interrupted");
+                    }
                     byte[] data = packet.getData();
                     if (data == null || data.length == 0) continue;
-                    int n = decoder.decode(data, 0, data.length, pcm, 0, pcm.length, false);
+                    // Concentus frame_size 定义为「每声道最大样本数」，不是 pcm.length
+                    int n = decoder.decode(data, 0, data.length, pcm, 0, MAX_FRAME_SAMPLES_PER_CH, false);
                     int start = 0;
                     if (skipped < preSkip) {
                         int sk = (int) Math.min(preSkip - skipped, n);
@@ -59,12 +66,27 @@ public class OggOpusDecoder implements PcmDecoder {
                         n -= sk;
                     }
                     if (n > 0) {
-                        wav.writeSamples(pcm, start * channels, n * channels);
+                        int sampleOff = start * channels;
+                        int sampleLen = n * channels;
+                        if (outputGainQ8 != 0) {
+                            for (int i = sampleOff, end = sampleOff + sampleLen; i < end; i++) {
+                                long scaled = Math.round(pcm[i] * gainScale);
+                                if (scaled > Short.MAX_VALUE) scaled = Short.MAX_VALUE;
+                                else if (scaled < Short.MIN_VALUE) scaled = Short.MIN_VALUE;
+                                pcm[i] = (short) scaled;
+                            }
+                        }
+                        wav.writeSamples(pcm, sampleOff, sampleLen);
                         frames += n;
+                        if (onPercent != null && totalEstFrames > 0L) {
+                            int p = (int) Math.min(100L, frames * 100L / totalEstFrames);
+                            if (p != lastPercent) {
+                                lastPercent = p;
+                                onPercent.accept(p);
+                            }
+                        }
                     }
                 }
-            } finally {
-                wav.close();
             }
             if (frames <= 0) throw new IOException("no opus frames decoded");
             return frames;

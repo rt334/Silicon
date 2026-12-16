@@ -90,15 +90,25 @@ tasks.register('jarAndroid') {
     doLast {
         if (!sdkRoot || !new File(sdkRoot).exists()) throw new GradleException("No valid Android SDK found. Ensure that ANDROID_HOME is set to your Android SDK directory.")
 
-        def platformRoot = new File("$sdkRoot/platforms/").listFiles().sort().reverse().find { f -> new File(f, "android.jar").exists() }
+        def platformsDir = new File("$sdkRoot/platforms/")
+        def platformDirs = platformsDir.listFiles()
+        def platformRoot = platformDirs ? platformDirs
+                .findAll { f -> new File(f, "android.jar").exists() }
+                .sort { a, b ->
+                    def na = (a.name =~ /(\d+)/)
+                    def nb = (b.name =~ /(\d+)/)
+                    int ia = na.find() ? na.group(1).toInteger() : -1
+                    int ib = nb.find() ? nb.group(1).toInteger() : -1
+                    return ib <=> ia
+                }
+                .find() : null
 
         if (!platformRoot) throw new GradleException("No android.jar found. Ensure that you have an Android platform installed.")
 
-        //collect dependencies needed for desugaring
-        // Use ProcessBuilder with an argument list instead of string concatenation so that
-        // paths containing spaces (e.g. ANDROID_HOME with "Program Files" on Windows) are
-        // not split into multiple arguments.
-        def classpathDeps = configurations.compileClasspath.asList() + configurations.runtimeClasspath.asList()
+        // 仅把 compileOnly（即 Mindustry/Arc）作为 D8 --classpath，不把未过滤的 runtimeClasspath 塞回去，
+        // 避免 Desktop.jar 中若误排除某个运行期类时被 D8 静默掩盖而在真机上 NoClassDefFoundError。
+        def runtimeSet = configurations.runtimeClasspath.files
+        def classpathDeps = configurations.compileClasspath.files.findAll { !runtimeSet.contains(it) }
 
         // dex 化改用独立 R8 8.3.37，不再用 build-tools 34.0.0 的 d8（R8 8.2.2-dev）。
         // 背景：旧 d8 开启 desugaring 时会在 classpath 含 java.lang.Record 的情况下
@@ -142,37 +152,30 @@ tasks.register('jarAndroid') {
             throw new GradleException("d8 dexing failed with exit code ${process.exitValue()}")
         }
 
-        // 产物自检：classes.dex 不得残留 $$ExternalSyntheticThrowRTE* 占位方法，
+        // 产物自检：所有 classes*.dex 均不得残留 $$ExternalSyntheticThrowRTE* 占位方法，
         // 否则模块必在安卓真机加载时抛 "Instruction is unrepresentable in DEX"。
         def androidJar = new File(project.projectDir, "build/libs/${projectName}Android.jar")
         def zf = new ZipFile(androidJar)
         try {
-            def entry = zf.getEntry("classes.dex")
-            if (entry == null) throw new GradleException("classes.dex missing in ${androidJar.path}")
-            def dex = new byte[(int) entry.size]
-            def ins = zf.getInputStream(entry)
-            try {
-                int off = 0
-                while (off < dex.length) {
-                    int r = ins.read(dex, off, dex.length - off)
-                    if (r < 0) break
-                    off += r
-                }
-            } finally { ins.close() }
+            def dexEntries = zf.entries().toList().findAll { it.name ==~ /classes\d*\.dex/ }
+            if (dexEntries.isEmpty()) throw new GradleException("classes.dex missing in ${androidJar.path}")
             def marker = "ExternalSyntheticThrowRTE".getBytes("ISO-8859-1")
-            boolean found = false
-            int i = 0
-            while (!found && i <= dex.length - marker.length) {
-                boolean match = true
-                for (int j = 0; j < marker.length; j++) {
-                    if (dex[i + j] != marker[j]) { match = false; break }
+            for (def entry : dexEntries) {
+                def dex = zf.getInputStream(entry).withCloseable { ins -> ins.readAllBytes() }
+                boolean found = false
+                int i = 0
+                while (!found && i <= dex.length - marker.length) {
+                    boolean match = true
+                    for (int j = 0; j < marker.length; j++) {
+                        if (dex[i + j] != marker[j]) { match = false; break }
+                    }
+                    if (match) found = true
+                    i++
                 }
-                if (match) found = true
-                i++
-            }
-            if (found) {
-                throw new GradleException("classes.dex contains ExternalSyntheticThrowRTE placeholders (" +
-                        "un-desugared invoke-dynamic). Desugaring must stay enabled — do not re-add --no-desugaring.")
+                if (found) {
+                    throw new GradleException("${entry.name} contains ExternalSyntheticThrowRTE placeholders (" +
+                            "un-desugared invoke-dynamic). Desugaring must stay enabled — do not re-add --no-desugaring.")
+                }
             }
         } finally { zf.close() }
     }
@@ -203,13 +206,15 @@ jar{
     exclude "META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA", "META-INF/INDEX.LIST"
     exclude "META-INF/services/**"
     exclude "javazoom/jl/player/**", "javazoom/jl/converter/**", "javazoom/jl/decoder/DecoderTest*"
-    exclude "org/jflac/sound/**"
-    // jaad 中依赖 javax.sound / java.awt 的类（SPI 播放器、封面/视频盒）：我们只用其 AAC 解码核心
+    exclude "org/jflac/sound/**", "org/jflac/apps/**", "org/jflac/util/WavWriter.class"
+    exclude "org/gagravarr/**/tools/**"
+    // jaad 中仅使用 net/sourceforge/jaad/aac/** 解码核心；MP4/ADTS 由 silicon.audio.decode 自研解封装器处理，
+    // 整包排除 mp4/adts/spi 与 CLI 入口，避免保留悬空引用（Artwork/VideoMediaHeaderBox）及无关字节码。
     exclude "net/sourceforge/jaad/spi/**"
+    exclude "net/sourceforge/jaad/mp4/**"
+    exclude "net/sourceforge/jaad/adts/**"
     exclude "net/sourceforge/jaad/Play.class", "net/sourceforge/jaad/Radio.class"
-    exclude "net/sourceforge/jaad/mp4/api/Artwork.class"
-    exclude "net/sourceforge/jaad/mp4/boxes/impl/VideoMediaHeaderBox.class"
-    exclude "net/sourceforge/jaad/mp4/boxes/impl/ArtworkBox*"
+    exclude "net/sourceforge/jaad/Main*", "net/sourceforge/jaad/MP4Info*"
 }
 
 tasks.register('deploy', Jar) {
@@ -218,6 +223,7 @@ tasks.register('deploy', Jar) {
     dependsOn jar
     archiveFileName = "${projectName}-${modVersion}-${gameVersion}.jar"
     destinationDirectory = file("build/libs")
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 
     from { [zipTree("build/libs/${projectName}Desktop.jar"), zipTree("build/libs/${projectName}Android.jar")] }
 
