@@ -203,37 +203,50 @@ public class UpdateChecker {
             // 所有源（直连 + 全部 CDN）均失败
             downloading = false;
             downloadFailed = true;
-            onError.run();
+            if (onError != null) Core.app.post(onError);
             return;
         }
         String url = index == 0 ? downloadUrl : CDN_PREFIXES[index - 1] + downloadUrl;
         Http.get(url, res -> {
             byte[] data = res.getResult();
+            // 校验是否为合法 ZIP/JAR 魔数（PK\x03\x04）：防 CDN 返回 HTML 错误页时误删现有模组
+            if (data == null || data.length < 4
+                    || (data[0] & 0xFF) != 0x50 || (data[1] & 0xFF) != 0x4B
+                    || (data[2] & 0xFF) != 0x03 || (data[3] & 0xFF) != 0x04) {
+                SiliconLog.info("Invalid jar payload from source, trying next: " + url);
+                downloadFrom(index + 1, onDone, onError);
+                return;
+            }
             boolean ok = false;
+            var part = Vars.modDirectory.child("Silicon.jar.part");
             try {
-                // 只删除本模组的 jar：精确名 Silicon.jar，或 release 资产命名（Silicon-<版本>.jar），
-                // 避免误删其他文件名含 silicon 的模组
-                for (var f : Vars.modDirectory.list()) {
-                    String n = f.name().toLowerCase();
-                    if (f.extEquals("jar") && (n.equals("silicon.jar") || n.startsWith("silicon-"))) {
-                        f.delete();
+                // 先写入临时文件并核验长度，再删除旧 jar 并原子替换，防止写盘失败导致模组被清空
+                part.writeBytes(data);
+                if (part.length() == data.length) {
+                    for (var f : Vars.modDirectory.list()) {
+                        String n = f.name().toLowerCase();
+                        if (f.extEquals("jar") && (n.equals("silicon.jar") || n.startsWith("silicon-"))) {
+                            f.delete();
+                        }
                     }
+                    var target = Vars.modDirectory.child("Silicon.jar");
+                    part.moveTo(target);
+                    ok = target.exists() && target.length() == data.length;
+                } else {
+                    part.delete();
                 }
-                // 写入新 jar，并校验落盘字节数
-                var target = Vars.modDirectory.child("Silicon.jar");
-                target.writeBytes(data);
-                ok = target.length() == data.length;
             } catch (Exception ignored) {
+                try { if (part.exists()) part.delete(); } catch (Exception ignored2) {}
             }
             if (ok) {
                 downloading = false;
                 downloadDone = true;
-                onDone.run();
+                if (onDone != null) Core.app.post(onDone);
             } else {
                 // 写入失败（磁盘问题）：重试其他源无意义，直接失败
                 downloading = false;
                 downloadFailed = true;
-                onError.run();
+                if (onError != null) Core.app.post(onError);
             }
         }, err -> {
             // 网络失败：继续尝试下一个源（CDN 加速）
@@ -311,10 +324,12 @@ public class UpdateChecker {
         // 整个弹窗（标题、正文、空白背景）均可拖动，仅按钮区域保留点击交互
         addDrag(popup, popup);
 
-        // 保持在最上层：每次渲染前若不在 root 最上层则移到末尾
+        // 保持在最上层（仅让位于 infoPopup，避免两个弹窗每帧互相抢顶）
         popup.update(() -> {
-            if (Core.scene.root.getChildren().peek() != popup) {
-                Core.scene.root.addChild(popup);
+            if (Core.scene == null || Core.scene.root.getChildren().isEmpty()) return;
+            Element top = Core.scene.root.getChildren().peek();
+            if (top != popup && top != infoPopup) {
+                popup.toFront();
             }
         });
         popup.pack();
@@ -399,10 +414,11 @@ public class UpdateChecker {
                 if (infoPopup == popup) infoPopup = null;
             }).size(120f, 40f));
             addDrag(popup, popup);
-            // 保持在最上层：每次渲染前若不在 root 最上层则移到末尾
+            // 保持在最上层（高于更新弹窗）
             popup.update(() -> {
+                if (Core.scene == null || Core.scene.root.getChildren().isEmpty()) return;
                 if (Core.scene.root.getChildren().peek() != popup) {
-                    Core.scene.root.addChild(popup);
+                    popup.toFront();
                 }
             });
             popup.pack();
@@ -413,17 +429,22 @@ public class UpdateChecker {
     }
 
     static void restartGame() {
-        try {
-            String javaBin = System.getProperty("java.home") + File.separator + "bin" + File.separator + "java";
-            File jar = new File(mindustry.Vars.class.getProtectionDomain().getCodeSource().getLocation().toURI());
-            new Thread(() -> {
-                try {
-                    Thread.sleep(2000L); // 等当前进程退出后再启动
-                    Runtime.getRuntime().exec(new String[]{javaBin, "-jar", jar.getAbsolutePath()});
-                } catch (Exception ignored) {
+        if (!Core.app.isMobile()) {
+            try {
+                boolean isWin = System.getProperty("os.name", "").toLowerCase().contains("win");
+                String javaBin = System.getProperty("java.home") + File.separator + "bin" + File.separator + (isWin ? "java.exe" : "java");
+                File jar = new File(mindustry.Vars.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+                if (jar.isFile() && jar.getName().toLowerCase().endsWith(".jar")) {
+                    new Thread(() -> {
+                        try {
+                            Thread.sleep(2000L); // 等当前进程退出后再启动
+                            Runtime.getRuntime().exec(new String[]{javaBin, "-jar", jar.getAbsolutePath()});
+                        } catch (Exception ignored) {
+                        }
+                    }).start();
                 }
-            }).start();
-        } catch (Exception ignored) {
+            } catch (Exception ignored) {
+            }
         }
         Core.app.exit();
     }

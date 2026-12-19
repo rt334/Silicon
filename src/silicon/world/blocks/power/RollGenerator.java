@@ -44,6 +44,7 @@ public class RollGenerator extends PowerGenerator {
     public float warmupSpeed = 0.1f;
 
     private static final Seq<Building> emptySeq = new Seq<>(0);
+    private static final Color EFFECT_COLOR = Color.valueOf("f8c266");
 
 
     /**
@@ -116,13 +117,25 @@ public class RollGenerator extends PowerGenerator {
          */
         @Override
         public void updateTile() {
-            if (!enabled) return;
+            if (!enabled) {
+                currentPowerProduction = 0f;
+                warmupProgress = 0f;
+                return;
+            }
+            if (power == null || power.graph == null) {
+                currentPowerProduction = 0f;
+                return;
+            }
             int i = 0;
             for (Building b : team.data().buildingTypes.get(block, emptySeq)) {
                 if (b.block instanceof RollGenerator && power.graph.all.contains(b)) i++;
             }
             for (Building b : team.data().buildingTypes.get(powerVoid, emptySeq)) {
-                if (b.block instanceof PowerVoid && power.graph.all.contains(b)) return;
+                if (b.block instanceof PowerVoid && power.graph.all.contains(b)) {
+                    currentPowerProduction = 0f;
+                    warmupProgress = 0f;
+                    return;
+                }
             }
             if (Float.isNaN(currentPowerProduction)) {
                 lastCurrentPowerProduction = 0f;
@@ -208,7 +221,7 @@ public class RollGenerator extends PowerGenerator {
 
             // Draw generation effect
             if (enabled && currentPowerProduction > 0) {
-                Draw.color(Color.valueOf("f8c266"));
+                Draw.color(EFFECT_COLOR);
                 Lines.stroke(0.8f);
                 Lines.circle(x, y, 3f + Mathf.absin(Time.time, 10f, 1f));
                 Draw.reset();
@@ -220,7 +233,7 @@ public class RollGenerator extends PowerGenerator {
          */
         @Override
         public void onProximityUpdate() {
-            power.status = 1;
+            if (power != null) power.status = 1;
             super.onProximityUpdate();
         }
 
@@ -231,8 +244,8 @@ public class RollGenerator extends PowerGenerator {
          */
         @Override
         public double sense(LAccess sensor) {
-            if (sensor == LAccess.powerNetStored) return power.graph.getBatteryStored();
-            if (sensor == LAccess.powerNetCapacity) return power.graph.getBatteryCapacity();
+            if (sensor == LAccess.powerNetStored) return power != null && power.graph != null ? power.graph.getBatteryStored() : 0;
+            if (sensor == LAccess.powerNetCapacity) return power != null && power.graph != null ? power.graph.getBatteryCapacity() : 0;
             return super.sense(sensor);
         }
 

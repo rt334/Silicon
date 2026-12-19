@@ -99,14 +99,6 @@ public class MineConverter extends FrameBlock {
         if (netServer != null) registerServerHandler();
         if (netClient != null) registerClientHandler();
 
-        // client side: ask the server for the current world costs right after every world
-        // load (this also covers the case where the server's broadcast raced ahead of us)
-        Events.on(EventType.ClientLoadEvent.class, e -> {
-            if (net.client()) {
-                Call.serverBinaryPacketReliable(costsRequestPacket, new byte[0]);
-            }
-        });
-
         // players joining mid-game need the current costs immediately
         Events.on(EventType.PlayerJoin.class, e -> {
             if (net.server()) sendCostsTo(e.player);
@@ -138,6 +130,9 @@ public class MineConverter extends FrameBlock {
             countWorldCosts();
             broadcastCosts();
             setStats();
+        } else if (net.client()) {
+            // Ask the server for authoritative costs after world load (covers broadcast races).
+            Call.serverBinaryPacketReliable(costsRequestPacket, new byte[0]);
         }
     }
 
@@ -448,9 +443,9 @@ public class MineConverter extends FrameBlock {
             consumeProgress = read.f();
             warmup = read.f();
             short craftId = read.s();
-            craft = craftId >= 0 ? content.items().get(craftId) : null;
+            craft = craftId >= 0 && craftId < content.items().size ? content.items().get(craftId) : null;
             short consumeId = read.s();
-            consume = consumeId >= 0 ? content.items().get(consumeId) : null;
+            consume = consumeId >= 0 && consumeId < content.items().size ? content.items().get(consumeId) : null;
         }
     }
 }

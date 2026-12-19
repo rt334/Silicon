@@ -55,6 +55,11 @@ public class AacDecoder implements PcmDecoder {
         long frames = 0;
         int lastPercent = -1;
         int total = a.frameOffsets.length;
+        final int maxConsecutiveErrors = 32;
+        int consecutiveErrors = 0;
+        byte[] pendingFirstPcm = null;
+        int pendingFirstRate = 0;
+        int pendingFirstCh = 0;
         Throwable primary = null;
         try (RandomAccessFile raf = new RandomAccessFile(src, "r")) {
             long fileLen = raf.length();
@@ -69,18 +74,39 @@ public class AacDecoder implements PcmDecoder {
                 byte[] frame = new byte[size];
                 raf.seek(off);
                 raf.readFully(frame);
-                decoder.decodeFrame(frame, sb);
+                try {
+                    decoder.decodeFrame(frame, sb);
+                    consecutiveErrors = 0;
+                } catch (Exception frameErr) {
+                    consecutiveErrors++;
+                    if (consecutiveErrors > maxConsecutiveErrors) throw frameErr;
+                    continue;
+                }
                 byte[] pcm = sb.getData();
-                // 延迟到首帧产出非空 PCM 后再建 WavWriter，避免 HE-AAC SBR/PS 预热帧锁定错误的半速采样率/声道数
+                // 缓冲第 1 帧 PCM 到第 2 帧确认稳态采样率/声道数，避免 HE-AAC SBR/PS 在第 1 帧用半速参数锁定 WAV 头
                 if (pcm != null && pcm.length > 0) {
                     int rate = sb.getSampleRate() > 0 ? sb.getSampleRate() : a.sampleRate;
                     int ch = sb.getChannels() > 0 ? sb.getChannels() : a.channels;
                     if (wav == null) {
                         if (rate <= 0 || ch <= 0) throw new IOException("bad AAC stream info");
-                        wav = new WavWriter(outWav, rate, ch);
+                        if (pendingFirstPcm == null) {
+                            pendingFirstPcm = pcm.clone();
+                            pendingFirstRate = rate;
+                            pendingFirstCh = ch;
+                        } else {
+                            wav = new WavWriter(outWav, rate, ch);
+                            if (rate == pendingFirstRate && ch == pendingFirstCh) {
+                                wav.writeBytes(pendingFirstPcm, 0, pendingFirstPcm.length);
+                                frames += pendingFirstPcm.length / (2L * Math.max(1, wav.channels()));
+                            }
+                            pendingFirstPcm = null;
+                            wav.writeBytes(pcm, 0, pcm.length);
+                            frames += pcm.length / (2L * Math.max(1, wav.channels()));
+                        }
+                    } else {
+                        wav.writeBytes(pcm, 0, pcm.length);
+                        frames += pcm.length / (2L * Math.max(1, wav.channels()));
                     }
-                    wav.writeBytes(pcm, 0, pcm.length);
-                    frames += pcm.length / (2L * Math.max(1, wav.channels()));
                 }
                 if (onPercent != null) {
                     int p = (int) ((i + 1L) * 100L / total);
@@ -89,6 +115,11 @@ public class AacDecoder implements PcmDecoder {
                         onPercent.accept(p);
                     }
                 }
+            }
+            if (wav == null && pendingFirstPcm != null && pendingFirstRate > 0 && pendingFirstCh > 0) {
+                wav = new WavWriter(outWav, pendingFirstRate, pendingFirstCh);
+                wav.writeBytes(pendingFirstPcm, 0, pendingFirstPcm.length);
+                frames += pendingFirstPcm.length / (2L * Math.max(1, wav.channels()));
             }
         } catch (Throwable t) {
             primary = t;

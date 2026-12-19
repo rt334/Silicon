@@ -315,8 +315,8 @@ public class MessageSystem {
     public void tickLifecycle() {
         for (int i = data.size - 1; i >= 0; i--) {
             Message m = data.get(i);
-            if (m.type == MessageType.PERSISTENT || m.ttl < 0) continue;
-            if (Time.time - m.addedAt >= m.ttl) removeAt(i);
+            if (m.type == MessageType.PERSISTENT || m.ttl <= 0f) continue;
+            if (Time.time - m.addedAt >= m.ttl * 60f) removeAt(i);
         }
     }
 

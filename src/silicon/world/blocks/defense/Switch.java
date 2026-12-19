@@ -52,7 +52,10 @@ public class Switch extends Block {
     @Override
     public void drawDefaultPlanRegion(BuildPlan plan, Eachable<BuildPlan> list){
         int trns = size / 2 + 1;
-        Building front = Vars.world.build(plan.tile().x + Geometry.d4(plan.rotation).x * trns, plan.tile().y + Geometry.d4(plan.rotation).y * trns);
+        Tile planTile = plan.tile();
+        Building front = planTile != null
+            ? Vars.world.build(planTile.x + Geometry.d4(plan.rotation).x * trns, planTile.y + Geometry.d4(plan.rotation).y * trns)
+            : null;
         float a = Draw.getColorAlpha();
         Draw.rect(front != null && front.enabled ? state[1] : state[0], plan.drawx(), plan.drawy(), !rotate || !rotateDraw ? 0 : plan.rotation * 90 + 90);
         if(plan.worldContext && player != null && teamRegion != null && teamRegion.found()){

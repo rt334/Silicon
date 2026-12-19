@@ -115,8 +115,9 @@ public class Junction extends LiquidJunction {
          */
         @Override
         public void handleItem(Building source, Item item) {
+            if (source == null) return;
             int relative = source.relativeTo(tile);
-            buffer.accept(relative, item);
+            if (relative != -1) buffer.accept(relative, item);
         }
 
         /**
@@ -127,6 +128,7 @@ public class Junction extends LiquidJunction {
          */
         @Override
         public boolean acceptItem(Building source, Item item) {
+            if (source == null) return false;
             int relative = source.relativeTo(tile);
 
             if (relative == -1 || !buffer.accepts(relative)) return false;

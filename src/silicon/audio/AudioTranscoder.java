@@ -410,8 +410,26 @@ public class AudioTranscoder {
                 java.io.File forwardWav;
                 if (src.name() != null && src.name().toLowerCase(java.util.Locale.ROOT).endsWith(".wav")
                         && WavDownsampler.durationSeconds(src.file()) > 0f) {
-                    forwardWav = src.file();
+                    if (src.length() > budgetBytes) {
+                        if (fwdTmp.exists()) fwdTmp.delete();
+                        WavDownsampler.Result shrink = WavDownsampler.shrinkToCopy(src.file(), fwdTmp.file(), budgetBytes);
+                        if (shrink.changed && fwdTmp.exists() && fwdTmp.length() > 44) {
+                            Log.info("[Music] reverse source wav shrunk hash=" + hash + " " + shrink.text);
+                            if (fwdOut.exists()) fwdOut.delete();
+                            fwdTmp.moveTo(fwdOut);
+                            forwardWav = fwdOut.file();
+                        } else {
+                            if (fwdTmp.exists()) fwdTmp.delete();
+                            forwardWav = src.file();
+                        }
+                    } else {
+                        forwardWav = src.file();
+                    }
                 } else if (fwdOut.exists() && fwdOut.length() > 44) {
+                    if (fwdOut.length() > budgetBytes && !MusicPlayer.isHashInUse(hash) && shouldTryShrink(hash, budgetBytes)) {
+                        WavDownsampler.Result shrink = WavDownsampler.shrinkIfNeeded(fwdOut.file(), budgetBytes);
+                        Log.info("[Music] reverse cached fwd wav shrunk hash=" + hash + " " + shrink.text);
+                    }
                     forwardWav = fwdOut.file();
                 } else {
                     decodeToWavBlocking(src, hash, revKey, fwdTmp, fwdOut, budgetBytes, configuredFfmpeg, pGen, gen);
@@ -435,6 +453,16 @@ public class AudioTranscoder {
                 }
                 if (!ok || !revTmp.exists() || revTmp.length() <= 44) {
                     throw new IllegalStateException("empty reversed wav");
+                }
+                if (revTmp.length() > budgetBytes) {
+                    WavDownsampler.Result shrink = WavDownsampler.shrinkIfNeeded(revTmp.file(), budgetBytes);
+                    if (shrink.changed) {
+                        Log.info("[Music] reverse wav shrunk hash=" + hash + " " + shrink.text);
+                    }
+                }
+                if (gen != cancelGen.get() || Thread.currentThread().isInterrupted()) {
+                    cleanupQuiet(revKey, gen, revTmp);
+                    return;
                 }
                 if (revOut.exists()) revOut.delete();
                 revTmp.moveTo(revOut);

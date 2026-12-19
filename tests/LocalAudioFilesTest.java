@@ -13,6 +13,7 @@ public class LocalAudioFilesTest {
         check(LocalAudioFiles.isSupportedAudioName("song.mp3"), "mp3 supported");
         check(LocalAudioFiles.isSupportedAudioName("TRACK.FLAC"), "FLAC uppercase supported");
         check(LocalAudioFiles.isSupportedAudioName("a.b.c.opus"), "multi-dot opus supported");
+        check(LocalAudioFiles.isSupportedAudioName("music.MP4"), "mp4 audio container supported");
         check(!LocalAudioFiles.isSupportedAudioName("readme.txt"), "txt rejected");
         check(!LocalAudioFiles.isSupportedAudioName(".mp3"), "dotfile without basename rejected");
         check(!LocalAudioFiles.isSupportedAudioName("noext"), "no extension rejected");

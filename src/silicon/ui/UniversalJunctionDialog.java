@@ -51,6 +51,9 @@ public class UniversalJunctionDialog extends BaseDialog {
     /** 四个输入方向的区域状态，供保存按钮一次性同步全部 */
     private final Seq<RegionState> allRegions = new Seq<>();
 
+    /** 当前拖拽中的浮动影子（关闭/重建弹窗时统一清理，防残留挂在根舞台上） */
+    private Table activeGhost;
+
     public UniversalJunctionDialog(String title) {
         this(title, Core.scene.getStyle(DialogStyle.class));
     }
@@ -60,13 +63,26 @@ public class UniversalJunctionDialog extends BaseDialog {
         row();
         add(buttons).growX().name("universal-junction");
         shown(this::setup);
+        hidden(this::clearActiveGhost);
     }
 
     public UniversalJunctionDialog() {
         this("@universal-junction.title");
     }
 
+    private void clearActiveGhost() {
+        if (activeGhost != null) {
+            activeGhost.remove();
+            activeGhost = null;
+        }
+    }
+
     public void setup() {
+        clearActiveGhost();
+        cont.clearChildren();
+        buttons.clearChildren();
+        allRegions.clear();
+        if (build == null) return;
         cont.table(grid -> {
             grid.margin(10f);
             for (int in = 0; in < 4; in++) {
@@ -182,8 +198,12 @@ public class UniversalJunctionDialog extends BaseDialog {
     }
 
     public void loadFromClipboard() {
+        if (build == null) return;
         try {
             build.applyConfig(Core.app.getClipboardText());
+            build.configure(build.weightsString());
+            setup();
+            invalidateHierarchy();
         } catch (Throwable e) {
             ui.showException(e);
         }
@@ -417,6 +437,7 @@ public class UniversalJunctionDialog extends BaseDialog {
                                     event.stageY - ghost.getHeight() / 2f);
                             Core.scene.root.addChild(ghost);
                             ghost.toFront();
+                            activeGhost = ghost;
                         } else {
                             ghost.setPosition(event.stageX - ghost.getWidth() / 2f,
                                     event.stageY - ghost.getHeight() / 2f);
@@ -428,6 +449,7 @@ public class UniversalJunctionDialog extends BaseDialog {
                         if (ghost == null) return; // 单击（未拖动）：不换位、无痕迹
                         float sx = event.stageX;
                         float sy = event.stageY;
+                        if (activeGhost == ghost) activeGhost = null;
                         ghost.remove();
                         ghost = null;
                         int srcIdx = slotBoxes.indexOf(SlotBox.this);
@@ -555,12 +577,14 @@ public class UniversalJunctionDialog extends BaseDialog {
             Core.scene.root.addChild(ghost);
             toFront();
             ghost.toFront();
+            activeGhost = ghost;
             visible = false;
             return true;
         }
 
         private void clearGhost() {
             if (ghost != null) {
+                if (activeGhost == ghost) activeGhost = null;
                 ghost.remove();
                 ghost = null;
             }

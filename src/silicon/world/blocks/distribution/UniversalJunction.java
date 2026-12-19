@@ -690,18 +690,29 @@ public class UniversalJunction extends Block {
             String[] parts = str.split(",");
             if (parts.length != 16 && parts.length != 20) return;
 
+            int[][] parsedWeights = new int[4][4];
+            int[] parsedDefault = new int[4];
+            try {
+                for (int i = 0; i < 4; i++) {
+                    for (int j = 0; j < 4; j++) {
+                        parsedWeights[i][j] = Mathf.clamp(Integer.parseInt(parts[i * 4 + j].trim()), 0, 4);
+                    }
+                }
+                if (parts.length == 20) {
+                    for (int j = 0; j < 4; j++) {
+                        parsedDefault[j] = Mathf.clamp(Integer.parseInt(parts[16 + j].trim()), 0, 4);
+                    }
+                } else {
+                    System.arraycopy(parsedWeights[0], 0, parsedDefault, 0, 4); // 旧格式：取第一行作全局默认
+                }
+            } catch (NumberFormatException ignored) {
+                return;
+            }
+
             for (int i = 0; i < 4; i++) {
-                for (int j = 0; j < 4; j++) {
-                    weights[i][j] = Mathf.clamp(Integer.parseInt(parts[i * 4 + j].trim()), 0, 4);
-                }
+                System.arraycopy(parsedWeights[i], 0, weights[i], 0, 4);
             }
-            if (parts.length == 20) {
-                for (int j = 0; j < 4; j++) {
-                    defaultRow[j] = Mathf.clamp(Integer.parseInt(parts[16 + j].trim()), 0, 4);
-                }
-            } else {
-                defaultRow = weights[0].clone(); // 旧格式：取第一行作全局默认
-            }
+            System.arraycopy(parsedDefault, 0, defaultRow, 0, 4);
 
             // 配置变更后重置路由瞬态状态，避免沿用旧配置的降级/轮询状态
             for (int i = 0; i < 4; i++) {

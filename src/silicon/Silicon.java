@@ -99,6 +99,7 @@ public class Silicon extends Mod {
             SignalSource.markDirty();
             SignalRelay.markDirty();
             MusicNetwork.reset();
+            Vars.pause = new Vars.Pause("", true);
             // PowerProtector 无全局静态状态，数据随存档保存，无需重置
         });
 
@@ -138,8 +139,10 @@ public class Silicon extends Mod {
         });
 
         Events.on(EventType.ClientLoadEvent.class, e -> {
-            ui.settings.addCategory("@settings.silicon.meta.category.name",
-                    new TextureRegionDrawable(new TextureRegion(Silicon.MOD.iconTexture)), st -> {
+            arc.scene.style.Drawable catIcon = (Silicon.MOD != null && Silicon.MOD.iconTexture != null)
+                    ? new TextureRegionDrawable(new TextureRegion(Silicon.MOD.iconTexture))
+                    : mindustry.gen.Icon.settings;
+            ui.settings.addCategory("@settings.silicon.meta.category.name", catIcon, st -> {
 
                 // —— 方块搜索 ——
                 addSection(st, "setting.silicon.group.blocksearch");
@@ -232,75 +235,38 @@ public class Silicon extends Mod {
             ui.hudGroup.addChild(messagePanel);
         });
 
+        Events.on(EventType.ServerLoadEvent.class, e -> registerPauseServerHandlers());
+
         Events.on(EventType.ClientLoadEvent.class, e -> {
             // 启动时从持久化设置恢复调试开关（checkPref 的变更回调只在用户手动切换时触发，
             // 不初始化的话每次启动都要重新关闭再打开才生效）
             silicon.world.blocks.distribution.ItemTransferHub.debugFlows = Core.settings.getBool("hubDebugLog", false);
-            if (netServer != null) {
-                netServer.addPacketHandler("pause", (p, time) -> {
-                    if (p.admin || p.name.equals(state.map.author())) {
-                        state.set(state.isPaused() ? GameState.State.playing : GameState.State.paused);
-                        Call.clientPacketReliable(p.con, "paused", time);
-                        SiliconLog.info(p.name + " pause");
-                        return;
-                    }
-
-                    if (Vars.pauseMode == 0) return;
-
-                    if (Vars.pauseMode == 1) {
-                        state.set(state.isPaused() ? GameState.State.playing : GameState.State.paused);
-                        Call.clientPacketReliable(p.con, "paused", time);
-                        SiliconLog.info(p.name + " pause");
-                        return;
-                    }
-
-                    if (Vars.pauseMode == 2 && Vars.pauseWhitelist.contains(p.name)) {
-                        state.set(state.isPaused() ? GameState.State.playing : GameState.State.paused);
-                        Call.clientPacketReliable(p.con, "paused", time);
-                        SiliconLog.info(p.name + " pause");
-                    }
-                });
-
-                netServer.addPacketHandler("pause-setmode", (p, data) -> {
-                    if (!p.admin && !p.name.equals(state.map.author())) return;
-                    try {
-                        Vars.pauseMode = Integer.parseInt(data.trim());
-                        if (Vars.pauseMode < 0 || Vars.pauseMode > 2) Vars.pauseMode = 0;
-                    } catch (NumberFormatException ignored) {}
-                });
-
-                netServer.addPacketHandler("pause-grant", (p, data) -> {
-                    if (!p.admin && !p.name.equals(state.map.author())) return;
-                    String target = data.trim();
-                    if (target.isEmpty()) return;
-                    if (!Vars.pauseWhitelist.contains(target)) {
-                        Vars.pauseWhitelist.add(target);
-                    }
-                });
-
-                netServer.addPacketHandler("pause-revoke", (p, data) -> {
-                    if (!p.admin && !p.name.equals(state.map.author())) return;
-                    String target = data.trim();
-                    Vars.pauseWhitelist.remove(target);
+            registerPauseServerHandlers();
+            if (netClient != null) {
+                netClient.addPacketHandler("paused", (s) -> {
+                    Vars.pause.complete = true;
                 });
             }
-
-            netClient.addPacketHandler("paused", (s) -> {
-                Vars.pause.complete = true;
-            });
         });
 
         Events.run(EventType.Trigger.update, () -> {
             if (!state.isGame()) return;
             if (net.client() && Core.settings.getBool("pauseRequest", true)) {
-                if (Core.input.keyTap(Binding.pause)) {
+                if (!isTypingInUi() && Core.input.keyTap(Binding.pause)) {
                     String time = String.valueOf((long) Time.time);
                     Call.serverPacketReliable("pause", time);
-                    Vars.pause = new Vars.Pause(time);
-                } else if (!Vars.pause.complete && Time.time - Float.parseFloat(Vars.pause.time) > 60f) {
-                    String time = String.valueOf((long) Time.time);
-                    Call.serverPacketReliable("pause", time);
-                    Vars.pause = new Vars.Pause(time);
+                    Vars.pause = new Vars.Pause(time, false, 0);
+                } else if (!Vars.pause.complete && Vars.pause.retries < 2) {
+                    try {
+                        float sentAt = Float.parseFloat(Vars.pause.time);
+                        if (Time.time - sentAt > 60f) {
+                            String time = String.valueOf((long) Time.time);
+                            Call.serverPacketReliable("pause", time);
+                            Vars.pause = new Vars.Pause(time, false, Vars.pause.retries + 1);
+                        }
+                    } catch (NumberFormatException ignored) {
+                        Vars.pause.complete = true;
+                    }
                 }
             }
         });
@@ -315,11 +281,75 @@ public class Silicon extends Mod {
         // 默认 I 键切换面板展开/收起（可在按键设置中重绑定，仅游戏内生效）
         Events.run(EventType.Trigger.update, () -> {
             if (!state.isGame()) return;
+            if (isTypingInUi()) return;
             if (messagePanel != null && keyToggleMessagePanel != null
                 && Core.input.keyTap(keyToggleMessagePanel)) {
                 messagePanel.toggle();
             }
         });
+    }
+
+    private static boolean pauseServerRegistered = false;
+
+    private static void registerPauseServerHandlers() {
+        if (pauseServerRegistered || netServer == null) return;
+        pauseServerRegistered = true;
+        netServer.addPacketHandler("pause", (p, time) -> {
+            if (p == null) return;
+            if (p.admin || p.name.equals(state.map.author())) {
+                state.set(state.isPaused() ? GameState.State.playing : GameState.State.paused);
+                Call.clientPacketReliable(p.con, "paused", time);
+                SiliconLog.info(p.name + " pause");
+                return;
+            }
+
+            if (Vars.pauseMode == 0) return;
+
+            if (Vars.pauseMode == 1) {
+                state.set(state.isPaused() ? GameState.State.playing : GameState.State.paused);
+                Call.clientPacketReliable(p.con, "paused", time);
+                SiliconLog.info(p.name + " pause");
+                return;
+            }
+
+            if (Vars.pauseMode == 2 && Vars.pauseWhitelist.contains(p.name)) {
+                state.set(state.isPaused() ? GameState.State.playing : GameState.State.paused);
+                Call.clientPacketReliable(p.con, "paused", time);
+                SiliconLog.info(p.name + " pause");
+            }
+        });
+
+        netServer.addPacketHandler("pause-setmode", (p, data) -> {
+            if (p == null || data == null) return;
+            if (!p.admin && !p.name.equals(state.map.author())) return;
+            try {
+                Vars.pauseMode = Integer.parseInt(data.trim());
+                if (Vars.pauseMode < 0 || Vars.pauseMode > 2) Vars.pauseMode = 0;
+            } catch (NumberFormatException ignored) {}
+        });
+
+        netServer.addPacketHandler("pause-grant", (p, data) -> {
+            if (p == null || data == null) return;
+            if (!p.admin && !p.name.equals(state.map.author())) return;
+            String target = data.trim();
+            if (target.isEmpty()) return;
+            if (!Vars.pauseWhitelist.contains(target)) {
+                Vars.pauseWhitelist.add(target);
+            }
+        });
+
+        netServer.addPacketHandler("pause-revoke", (p, data) -> {
+            if (p == null || data == null) return;
+            if (!p.admin && !p.name.equals(state.map.author())) return;
+            String target = data.trim();
+            Vars.pauseWhitelist.remove(target);
+        });
+    }
+
+    /** 当前是否处于文本框输入或聊天输入中（避免打字误触发快捷键） */
+    private static boolean isTypingInUi() {
+        if (Core.scene != null && Core.scene.getKeyboardFocus() instanceof TextField) return true;
+        return ui != null && ui.chatfrag != null && ui.chatfrag.shown();
     }
 
     /** 音乐播放器快捷键（默认 f9） */
@@ -383,12 +413,12 @@ public class Silicon extends Mod {
             case "on":
                 if (!isHost) return;
                 Vars.pauseMode = 1;
-                Call.infoMessage(p.con, "[accent]Pause mode: Admins only");
+                Call.infoMessage(p.con, "[accent]Pause mode: All players");
                 break;
             case "off":
                 if (!isHost) return;
                 Vars.pauseMode = 0;
-                Call.infoMessage(p.con, "[accent]Pause mode: Off");
+                Call.infoMessage(p.con, "[accent]Pause mode: Admins only");
                 break;
             case "custom":
                 if (!isHost) return;

@@ -44,6 +44,15 @@ public class MusicNetwork {
     private static final String MSG_META = "mp-meta";
     private static final String MSG_CHUNK = "mp-chunk";
     private static final String MSG_POS = "mp-pos";
+    private static final String MSG_ALBUM = "mp-album";
+    private static final int MAX_ALBUM_PACKET_BYTES = MusicAlbumShare.MAX_BINARY_BYTES + 512;
+    private static final int MAX_RECEIVED_ALBUMS = 20;
+    private static final long ALBUM_SHARE_COOLDOWN_MS = 2000L;
+
+    /** 本局/联机中收到来自其他玩家分享的专辑（按最近到达倒序，上限 MAX_RECEIVED_ALBUMS） */
+    private static final arc.struct.Seq<MusicAlbumShare.SharedAlbum> receivedAlbums = new arc.struct.Seq<>();
+    /** 服务端：玩家 key → 上次转发 mp-album 的时间戳（毫秒），防刷屏 */
+    private static final ObjectMap<String, Long> albumRelayCooldown = new ObjectMap<>();
 
     /** ownerUuid → 其本地路径曲目分块接收状态 */
     private static final ObjectMap<String, ChunkRecv> recv = new ObjectMap<>();
@@ -128,11 +137,18 @@ public class MusicNetwork {
             if (uuid == null || uuid.isEmpty()) return;
             ownerPos.remove(uuid);
             String inFlight = ownerHash.remove(uuid); // 防离开玩家的在途下载/分块收齐后仍按旧挂账建立声源
-            if (inFlight != null) recv.remove(inFlight); // recv 按 hash 建键（此前误用 uuid，等于没清）
+            if (inFlight != null) {
+                ChunkRecv r = recvByHash(inFlight);
+                if (r != null && (r.sender == null || uuid.equals(r.sender)) && !hasOtherOwnerForHash(inFlight)) {
+                    recvRemoveByHash(inFlight);
+                    try { MusicPlayer.stagingFile(inFlight).delete(); } catch (Exception ignored) {}
+                }
+            }
             // 服务端转发层的账也要清（否则长寿命服务器上按 uuid 无界累积）
             relayHash.remove(uuid);
             relayQuota.remove(uuid);
             relayQuota.remove("s:" + uuid);
+            albumRelayCooldown.remove(uuid);
             MusicPlayer.stopRemoteVoice(uuid);
         });
 
@@ -151,6 +167,7 @@ public class MusicNetwork {
         nc.addPacketHandler(MSG_META, MusicNetwork::onMeta);
         nc.addPacketHandler(MSG_POS, MusicNetwork::onPos);
         nc.addBinaryPacketHandler(MSG_CHUNK, MusicNetwork::onChunk);
+        nc.addBinaryPacketHandler(MSG_ALBUM, MusicNetwork::onAlbumPacket);
     }
 
     private static boolean serverRegistered = false;
@@ -226,6 +243,18 @@ public class MusicNetwork {
             }
             if (!allowRelay(key, bytes.length)) return; // 速率上限
             Call.clientBinaryPacketReliable(MSG_CHUNK, bytes);
+        });
+        netServer.addBinaryPacketHandler(MSG_ALBUM, (p, bytes) -> {
+            if (p == null || bytes == null || bytes.length == 0 || bytes.length > MAX_ALBUM_PACKET_BYTES) return;
+            String key = playerKey(p);
+            // 信任边界：信封头声明的 owner 必须等于发送者本人，且载荷必须能通过协议校验
+            if (!verifyAlbumEnvelopeForRelay(bytes, key)) return;
+            long now = System.currentTimeMillis();
+            Long last = albumRelayCooldown.get(key);
+            if (last != null && now - last < ALBUM_SHARE_COOLDOWN_MS) return;
+            if (!allowRelay(key, bytes.length)) return;
+            albumRelayCooldown.put(key, now);
+            Call.clientBinaryPacketReliable(MSG_ALBUM, bytes);
         });
     }
 
@@ -473,6 +502,7 @@ public class MusicNetwork {
             }
         } catch (IOException e) {
             Log.info("[SiliconMusic] chunk read fail: " + e.getMessage());
+            closePending();
         }
     }
 
@@ -670,21 +700,43 @@ public class MusicNetwork {
      * 「超大 URL」就能让每个开着模组的客户端 OOM。这里用 {@link java.net.HttpURLConnection} 边读边限长，
      * 超限立即中断；并拒绝本机/内网地址字面量（防 SSRF）。全程在后台线程，回调由调用方 post 回主线程。
      */
+    private static final int MAX_REDIRECTS = 5;
+
     private static void downloadCapped(String url, java.util.function.Consumer<byte[]> ok, java.util.function.Consumer<String> fail) {
         Thread t = new Thread(() -> {
             java.net.HttpURLConnection c = null;
             try {
-                if (!isPublicHttpUrl(url)) {
-                    fail.accept("blocked address");
-                    return;
+                String currentUrl = url;
+                int code = -1;
+                for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+                    if (!isPublicHttpUrl(currentUrl)) {
+                        fail.accept("blocked address");
+                        return;
+                    }
+                    c = (java.net.HttpURLConnection) new java.net.URL(currentUrl).openConnection();
+                    c.setConnectTimeout(8000);
+                    c.setReadTimeout(15000);
+                    c.setInstanceFollowRedirects(false); // 手动逐跳跟随，每跳重新校验公网地址防 302 SSRF 绕过
+                    c.setRequestProperty("User-Agent", "Silicon-music/1.0");
+                    code = c.getResponseCode();
+                    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                        String loc = c.getHeaderField("Location");
+                        c.disconnect();
+                        c = null;
+                        if (loc == null || loc.trim().isEmpty()) {
+                            fail.accept("HTTP " + code + " without Location");
+                            return;
+                        }
+                        if (hop == MAX_REDIRECTS) {
+                            fail.accept("too many redirects");
+                            return;
+                        }
+                        currentUrl = new java.net.URL(new java.net.URL(currentUrl), loc.trim()).toString();
+                        continue;
+                    }
+                    break;
                 }
-                c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
-                c.setConnectTimeout(8000);
-                c.setReadTimeout(15000);
-                c.setInstanceFollowRedirects(false); // 不跟随跳转：否则可借 302 绕到内网
-                c.setRequestProperty("User-Agent", "Silicon-music/1.0");
-                int code = c.getResponseCode();
-                if (code < 200 || code >= 300) {
+                if (c == null || code < 200 || code >= 300) {
                     fail.accept("HTTP " + code);
                     return;
                 }
@@ -793,6 +845,7 @@ public class MusicNetwork {
             // 建接收缓冲与缓存文件（先写占位）
             ChunkRecv r = new ChunkRecv();
             r.hash = hash;
+            r.sender = owner;
             r.ext = safeExt;
             r.chunkCount = chunks;
             r.received = new boolean[chunks];
@@ -921,6 +974,14 @@ public class MusicNetwork {
         return owner != null && hash != null && hash.equals(ownerHash.get(owner));
     }
 
+    private static boolean hasOtherOwnerForHash(String hash) {
+        for (ObjectMap.Entries<String, String> it = ownerHash.entries().iterator(); it.hasNext(); ) {
+            ObjectMap.Entry<String, String> e = it.next();
+            if (hash.equals(e.value)) return true;
+        }
+        return false;
+    }
+
     private static String ownerOfHash(String hash) {
         for (ObjectMap.Entries<String, String> it = ownerHash.entries().iterator(); it.hasNext(); ) {
             ObjectMap.Entry<String, String> e = it.next();
@@ -929,7 +990,7 @@ public class MusicNetwork {
         String fallback = null;
         for (ObjectMap.Entries<String, ChunkRecv> it = recv.entries().iterator(); it.hasNext(); ) {
             ObjectMap.Entry<String, ChunkRecv> e = it.next();
-            if (e.value != null && hash.equals(e.value.hash)) { fallback = e.key; break; }
+            if (e.value != null && hash.equals(e.value.hash)) { fallback = e.value.sender != null ? e.value.sender : e.key; break; }
         }
         return fallback;
     }
@@ -957,6 +1018,142 @@ public class MusicNetwork {
             MusicPlayer.updateRemotePosition(owner, x, y);
         } catch (Exception ignored) {
         }
+    }
+
+    // ------------------------------------------------------------------
+    // 专辑联机分享（mp-album）
+    // ------------------------------------------------------------------
+
+    /**
+     * 将本机自建专辑广播给同局其他玩家。
+     * 仅发送专辑名称与脱敏后的曲目引用（绝不携带本地磁盘目录路径），接收端本地缺少对应音乐时会灰显。
+     *
+     * @return true 表示已成功发出；false 表示未联机、未开启共享或专辑为空/超限
+     */
+    public static boolean shareAlbum(String albumName) {
+        if (net == null || !net.active()) return false;
+        if (!MusicPlayer.canShare()) return false;
+        MusicAlbumShare.SharedAlbum sa = MusicPlayer.buildSharedAlbum(albumName);
+        if (sa == null || sa.tracks.isEmpty()) return false;
+        byte[] albumBytes = MusicAlbumShare.encodeBinary(sa);
+        if (albumBytes == null || albumBytes.length == 0) return false;
+        String owner = ownerKey();
+        String senderName = senderDisplayName();
+        try {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(albumBytes.length + 128);
+            DataOutputStream dos = new DataOutputStream(bos);
+            dos.writeUTF(owner);
+            dos.writeUTF(senderName);
+            dos.writeInt(albumBytes.length);
+            dos.write(albumBytes);
+            dos.flush();
+            byte[] packet = bos.toByteArray();
+            if (packet.length > MAX_ALBUM_PACKET_BYTES) return false;
+            broadcastBinary(MSG_ALBUM, packet);
+            Log.info("[SiliconMusic] shared album '" + sa.name + "' (" + sa.tracks.size() + " tracks, " + packet.length + "B)");
+            return true;
+        } catch (Exception e) {
+            Log.info("[SiliconMusic] shareAlbum fail: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /** 服务端中转前的完整性与发送者绑定校验：防止冒名与畸形包放大 */
+    private static boolean verifyAlbumEnvelopeForRelay(byte[] packet, String expectedOwner) {
+        if (packet == null || expectedOwner == null) return false;
+        try (DataInputStream dis = new DataInputStream(new ByteArrayInputStream(packet))) {
+            String owner = dis.readUTF();
+            if (!expectedOwner.equals(owner)) return false;
+            String sender = dis.readUTF();
+            if (sender.length() > 96) return false;
+            int len = dis.readInt();
+            if (len <= 0 || len > MusicAlbumShare.MAX_BINARY_BYTES || len > dis.available()) return false;
+            byte[] albumBytes = new byte[len];
+            dis.readFully(albumBytes);
+            MusicAlbumShare.SharedAlbum decoded = MusicAlbumShare.decodeBinary(albumBytes);
+            return decoded != null && !decoded.tracks.isEmpty();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 客户端接收其他玩家分享的专辑 */
+    private static void onAlbumPacket(byte[] packet) {
+        if (!MusicPlayer.canReceive()) return;
+        if (packet == null || packet.length == 0 || packet.length > MAX_ALBUM_PACKET_BYTES) return;
+        try (DataInputStream dis = new DataInputStream(new ByteArrayInputStream(packet))) {
+            String owner = dis.readUTF();
+            if (owner == null || isSelf(owner)) return;
+            String rawSender = dis.readUTF();
+            int len = dis.readInt();
+            if (len <= 0 || len > MusicAlbumShare.MAX_BINARY_BYTES || len > dis.available()) return;
+            byte[] albumBytes = new byte[len];
+            dis.readFully(albumBytes);
+            MusicAlbumShare.SharedAlbum sa = MusicAlbumShare.decodeBinary(albumBytes);
+            if (sa == null || sa.tracks.isEmpty()) return;
+
+            String sender = MusicAlbumShare.sanitizeText(stripColorTags(rawSender), 48);
+            if (sender.isEmpty()) sender = "Player";
+            sa.sender = sender;
+            sa.receivedAtMs = System.currentTimeMillis();
+
+            final MusicAlbumShare.SharedAlbum entry = sa;
+            Core.app.post(() -> {
+                // 同发送者同名专辑覆盖旧条目并置顶
+                for (int i = receivedAlbums.size - 1; i >= 0; i--) {
+                    MusicAlbumShare.SharedAlbum old = receivedAlbums.get(i);
+                    if (old != null && entry.sender.equals(old.sender) && entry.name.equals(old.name)) {
+                        receivedAlbums.remove(i);
+                    }
+                }
+                receivedAlbums.insert(0, entry);
+                while (receivedAlbums.size > MAX_RECEIVED_ALBUMS) {
+                    receivedAlbums.pop();
+                }
+                try {
+                    if (mindustry.Vars.ui != null && mindustry.Vars.ui.hudfrag != null) {
+                        String msg = Core.bundle.format("musicplayer.albumSharedToast",
+                                entry.sender, entry.name, entry.tracks.size());
+                        mindustry.Vars.ui.hudfrag.showToast(msg);
+                    }
+                } catch (Throwable ignored) {}
+                silicon.ui.MusicPlayerDialog.refreshIfOpen();
+            });
+        } catch (Exception e) {
+            Log.info("[SiliconMusic] onAlbumPacket err: " + e.getMessage());
+        }
+    }
+
+    /** 返回当前收到的联机分享专辑列表（只读快照） */
+    public static arc.struct.Seq<MusicAlbumShare.SharedAlbum> receivedAlbums() {
+        return new arc.struct.Seq<>(receivedAlbums);
+    }
+
+    public static int receivedAlbumCount() {
+        return receivedAlbums.size;
+    }
+
+    public static boolean removeReceivedAlbum(int index) {
+        if (index < 0 || index >= receivedAlbums.size) return false;
+        receivedAlbums.remove(index);
+        return true;
+    }
+
+    public static void clearReceivedAlbums() {
+        receivedAlbums.clear();
+    }
+
+    private static String senderDisplayName() {
+        Player p = mindustry.Vars.player;
+        String raw = p == null ? null : p.name;
+        String clean = MusicAlbumShare.sanitizeText(stripColorTags(raw), 48);
+        return clean.isEmpty() ? "Player" : clean;
+    }
+
+    /** 剥离 Arc 颜色标签（如 [accent]、[#ff0000]），避免收件箱名字注入格式 */
+    private static String stripColorTags(String s) {
+        if (s == null || s.isEmpty()) return "";
+        return arc.util.Strings.stripColors(s);
     }
 
     // ------------------------------------------------------------------
@@ -1037,6 +1234,7 @@ public class MusicNetwork {
 
     private static class ChunkRecv {
         String hash;
+        String sender;
         String ext;
         int chunkCount;
         int total;
@@ -1092,8 +1290,10 @@ public class MusicNetwork {
         ownerHash.clear();
         ownerPos.clear();
         pendingDownloads.clear();
+        albumRelayCooldown.clear();
         closePending();
         MusicPlayer.clearRemoteVoices();
+        AudioTranscoder.cancelAll();
         MusicPlayer.cleanupStagingFiles();
         // 本机仍在播放时，切换地图后重广播当前曲目，避免新地图玩家失去该声源
         MusicPlayer.reBroadcastIfPlaying();

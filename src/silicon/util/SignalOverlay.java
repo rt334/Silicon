@@ -76,7 +76,9 @@ public class SignalOverlay {
         if (player == null) return;
         Team team = player.team();
         boolean toggleMode = Core.settings.getBool("signal.hkey.toggle", true);
-        boolean hold = Core.input.keyDown(KeyCode.h);
+        boolean typing = (Core.scene != null && Core.scene.getKeyboardFocus() instanceof arc.scene.ui.TextField)
+                || (Vars.ui != null && Vars.ui.chatfrag != null && Vars.ui.chatfrag.shown());
+        boolean hold = !typing && Core.input.keyDown(KeyCode.h);
         // 无论设置开关如何，按住 H 始终显示信号强度
         if (toggleMode) {
             // 切换模式：按一下 H 翻转切换状态（按住优先显示）
@@ -159,8 +161,8 @@ public class SignalOverlay {
         float radiusPx = SignalSource.RADIUS * 8f;
         // 数字模式透明度（0~100，设置项）
         float digitAlpha = Core.settings.getInt("signal.digitAlpha", 80) / 100f;
-        // 保存字体原始颜色与比例，绘制后恢复（try-finally 保证异常时也恢复，避免污染全局字体状态）
-        Color oldFontColor = Fonts.def.getColor();
+        // 保存字体原始颜色拷贝与比例，绘制后恢复（getColor 返回的是可变实例，必须 cpy() 才不会被 setColor 覆写）
+        Color oldFontColor = Fonts.def.getColor().cpy();
         float oldScale = Fonts.def.getData().scaleX;
         Fonts.def.getData().setScale(0.2f);
         float radiusSq = radiusPx * radiusPx;

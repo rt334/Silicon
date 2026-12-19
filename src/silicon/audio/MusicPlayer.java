@@ -48,17 +48,21 @@ public class MusicPlayer {
     private static final String CFG_LAST = "musicplayer.lastIndex";
     private static final String CFG_ALBUMS = "musicplayer.albums";
     private static final String CFG_ALBUM = "musicplayer.album";
+    private static final String CFG_PLAYLIST = "musicplayer.playlist";
     private static final String CFG_SPEED = "musicplayer.speed";
     private static final String CFG_AB_A = "musicplayer.ab.a";
     private static final String CFG_AB_B = "musicplayer.ab.b";
     private static final String CFG_REVERSE = "musicplayer.reverse";
+
+    /** 特殊作用域标识：当前按「播放列表」队列播放（与自建专辑名隔离） */
+    public static final String PLAYLIST_SCOPE = "__silicon_playlist__";
 
     private static final String[] INTERNAL_KEYS = {
         "game1","game2","game3","game4","game5","game6","game7","game8","game9",
         "boss1","boss2","fine","editor","menu","land","launch"
     };
 
-    private static final Pattern EXT_WHITELIST = Pattern.compile("(?i)\\.(ogg|mp3|wav|flac|m4a|wma|aac|opus)$");
+    private static final Pattern EXT_WHITELIST = Pattern.compile("(?i)\\.(ogg|mp3|wav|flac|m4a|mp4|wma|aac|opus)$");
     /** Soloud 内置解码器可解码的格式（stb_vorbis=ogg / dr_mp3=mp3 / stb_wav=wav）。flac/m4a/wma/aac/opus 只能做字节共享，不能在本机解码播放（会原生崩溃） */
     private static final Pattern DECODABLE_EXT = Pattern.compile("(?i)\\.(ogg|mp3|wav|flac)$");
     /** 时长探测的文件大小上限（字节）：超过则跳过 Music.create 解码读取，避免大文件解码卡顿/占用过多内存 */
@@ -185,15 +189,34 @@ public class MusicPlayer {
     }
 
     /** 该文件是否需要先转码才能「播放 + 拖动精确」。
-     *  wav 本身即采样级可 seek；ogg 在 SoLoud 里流式 seek 表现正常，二者直接播。
-     *  其余（mp3/flac/m4a/aac/wma…）统一转 WAV：mp3 流式 seek 会跳错、flac 会归零、
-     *  其它格式 SoLoud 根本没有解码器。 */
+     *  wav 本身即采样级可 seek；ogg（仅 Vorbis）在 SoLoud 里流式 seek 表现正常，二者直接播。
+     *  .ogg 封装的 Opus（头含 "OpusHead"）SoLoud 的 stb_vorbis 无法解码，必须走内置 Opus 解码器转码。
+     *  其余（mp3/flac/m4a/mp4/aac/wma/opus…）统一转 WAV。 */
     public static boolean needsTranscode(Fi file) {
         if (file == null) return false;
         String p = file.absolutePath();
         if (p == null) return false;
         String low = p.toLowerCase();
-        return !(low.endsWith(".wav") || low.endsWith(".ogg"));
+        if (low.endsWith(".wav")) return false;
+        if (low.endsWith(".ogg")) return isOggOpus(file);
+        return true;
+    }
+
+    /** 检查 .ogg 容器内封装的是否为 Opus 码流（文件头含 "OpusHead" 标记） */
+    private static boolean isOggOpus(Fi file) {
+        if (file == null || !file.exists()) return false;
+        try (InputStream in = file.read()) {
+            byte[] head = new byte[64];
+            int n = in.read(head);
+            if (n < 36 || !startsWith(head, "OggS")) return false;
+            if (startsWith(head, 28, "OpusHead")) return true;
+            for (int i = 4; i + 8 <= n; i++) {
+                if (startsWith(head, i, "OpusHead")) return true;
+            }
+            return false;
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     /** 缓存池上限：超过即按最后修改时间淘汰「未被任何曲目引用」的文件（原先只增不减） */
@@ -215,7 +238,8 @@ public class MusicPlayer {
             for (Fi d : scan) {
                 for (Fi f : d.list()) {
                     if (f == null || f.isDirectory()) continue;
-                    if ("part".equalsIgnoreCase(f.extension())) continue;
+                    String ext = f.extension();
+                    if ("part".equalsIgnoreCase(ext) || "sig".equalsIgnoreCase(ext)) continue;
                     files.add(f);
                     total += f.length();
                 }
@@ -284,13 +308,72 @@ public class MusicPlayer {
     public static class Album {
         public String name;
         public Seq<String> hashes = new Seq<>();
+        /** 分享专辑中本地暂无对应音频文件的曲目元数据（列表里显示灰色；本地一旦拥有匹配音频即自动关联点亮） */
+        public Seq<MusicAlbumShare.TrackRef> refs = new Seq<>();
+        /** 分享来源（如分享者玩家名）；本地自建专辑为 null */
+        public String sharedBy;
+
         public Album() {}
         public Album(String name) { this.name = name.length() > MAX_ALBUM_NAME_LENGTH ? name.substring(0, MAX_ALBUM_NAME_LENGTH) : name; }
+
+        public MusicAlbumShare.TrackRef findRef(String hash) {
+            if (hash == null || refs == null) return null;
+            for (MusicAlbumShare.TrackRef r : refs) {
+                if (r != null && hash.equals(r.hash)) return r;
+            }
+            return null;
+        }
+
+        public void putRef(MusicAlbumShare.TrackRef ref) {
+            if (ref == null || ref.hash == null) return;
+            if (refs == null) refs = new Seq<>();
+            removeRef(ref.hash);
+            refs.add(ref);
+        }
+
+        public void removeRef(String hash) {
+            if (hash == null || refs == null) return;
+            for (int i = refs.size - 1; i >= 0; i--) {
+                MusicAlbumShare.TrackRef r = refs.get(i);
+                if (r == null || hash.equals(r.hash)) refs.remove(i);
+            }
+        }
+    }
+
+    /** 专辑一键加入播放列表结果 */
+    public static class EnqueueResult {
+        public final int added;
+        public final int alreadyInPlaylist;
+        public final int missing;
+
+        public EnqueueResult(int added, int alreadyInPlaylist, int missing) {
+            this.added = added;
+            this.alreadyInPlaylist = alreadyInPlaylist;
+            this.missing = missing;
+        }
+    }
+
+    /** 导入分享专辑结果 */
+    public static class ImportAlbumResult {
+        public final String albumName;
+        public final int available;
+        public final int missing;
+
+        public ImportAlbumResult(String albumName, int available, int missing) {
+            this.albumName = albumName;
+            this.available = available;
+            this.missing = missing;
+        }
     }
 
     private static final Seq<Album> albums = new Seq<>();
-    /** 当前激活的专辑名（null = 全部曲目）；决定「上一首/下一首」在专辑内切换并限定循环范围 */
+    /** 播放列表队列（按加入顺序存曲目 cacheHash） */
+    private static final Seq<String> playlist = new Seq<>();
+    /** 当前激活的作用域（null = 全部曲目，PLAYLIST_SCOPE = 播放列表，其它 = 专辑名） */
     private static String activeAlbum = null;
+    /** 本地可用性短 TTL 缓存，避免列表高频渲染反复 stat 磁盘 */
+    private static final ObjectMap<String, long[]> localAvailCache = new ObjectMap<>();
+    private static final long LOCAL_AVAIL_TTL_MS = 3000L;
 
     private static long nowMs() {
         return System.currentTimeMillis();
@@ -313,6 +396,14 @@ public class MusicPlayer {
     private static long cachedTrackLenAtMs = 0L;
     /** 已解析文件绝对路径 → 时长（秒）缓存，避免反复用 Music.create 读取耗时 */
     private static final ObjectMap<String, Float> lengthCache = new ObjectMap<>();
+    /** 曲目 hash → 本地文件大小（字节）缓存，供 UI 列表非阻塞渲染 */
+    private static final ObjectMap<String, Long> sizeCache = new ObjectMap<>();
+    /** 正在后台探测文件大小的曲目 hash 集合（避免重复排队） */
+    private static final arc.struct.ObjectSet<String> sizePending = new arc.struct.ObjectSet<>();
+    /** 正在后台准备 ASCII 缓存副本的曲目 hash 集合（用于 isStarting 显示与去重） */
+    private static final arc.struct.ObjectSet<String> copyPending = new arc.struct.ObjectSet<>();
+    /** 播放代际编号：每次切歌/停播/暂停/切换倒放自增，防止过期异步任务回调劫持当前播放 */
+    private static int playbackGen = 0;
     /** 转码失败的曲目 hash：避免每次播放都重试（直接退回原生播放或提示） */
     private static final arc.struct.ObjectSet<String> transcodeFailed = new arc.struct.ObjectSet<>();
     /** 倒序 WAV 生成失败的曲目 hash：该曲回退到低频 seek 倒放，不反复重试 */
@@ -357,16 +448,33 @@ public class MusicPlayer {
 
     /** 把倒序 WAV 声源原始进度 rawPos 映射为歌曲正向逻辑时间（len → 0） */
     public static float reverseToLogical(float rawPos, float len) {
+        return reverseToLogical(rawPos, len, false);
+    }
+
+    /** 把倒序 WAV 声源原始进度 rawPos 映射为歌曲正向逻辑时间；单曲循环且 rawPos > len 时按 len 取模回绕 */
+    public static float reverseToLogical(float rawPos, float len, boolean looping) {
         if (Float.isNaN(rawPos) || Float.isInfinite(rawPos)) return 0f;
         if (Float.isNaN(len) || Float.isInfinite(len) || len <= 0f) return Math.max(0f, rawPos);
-        return clamp(len - rawPos, 0f, len);
+        float p = rawPos;
+        if (looping && p > len) {
+            p = p % len;
+            if (p < 0f) p += len;
+        }
+        return clamp(len - p, 0f, len);
     }
 
     /** 把歌曲正向逻辑时间 logicalPos 映射为倒序 WAV 声源原始 seek 位置（0 → len-0.05） */
     public static float logicalToReverse(float logicalPos, float len) {
+        return logicalToReverse(logicalPos, len, 1f);
+    }
+
+    /** 把歌曲正向逻辑时间映射为倒序 WAV 声源原始 seek 位置，按播放倍速留出安全尾部余量避免高速直接触发 EOF */
+    public static float logicalToReverse(float logicalPos, float len, float rate) {
         if (Float.isNaN(logicalPos) || Float.isInfinite(logicalPos)) return 0f;
         if (Float.isNaN(len) || Float.isInfinite(len) || len <= 0f) return Math.max(0f, logicalPos);
-        return clamp(len - logicalPos, 0f, Math.max(0f, len - 0.05f));
+        float effRate = (Float.isNaN(rate) || Float.isInfinite(rate) || rate < 1f) ? 1f : rate;
+        float margin = clamp(0.05f * effRate, 0.05f, Math.min(0.5f, len * 0.25f));
+        return clamp(len - logicalPos, 0f, Math.max(0f, len - margin));
     }
 
     /** 当前倒序流的有效总时长（秒） */
@@ -474,10 +582,12 @@ public class MusicPlayer {
         reverse = Core.settings.getBool(CFG_REVERSE, false);
         loadTracks();
         loadAlbums();
+        loadPlaylist();
         String alb = Core.settings.getString(CFG_ALBUM, "");
         activeAlbum = (alb == null || alb.isEmpty()) ? null : alb;
         // 持久化专辑若已被删除则回退到全部，避免悬浮条显示幽灵专辑名且 next/prev 失效
-        if (activeAlbum != null && !existsAlbum(activeAlbum)) activeAlbum = null;
+        if (activeAlbum != null && !PLAYLIST_SCOPE.equals(activeAlbum) && !existsAlbum(activeAlbum)) activeAlbum = null;
+        if (PLAYLIST_SCOPE.equals(activeAlbum) && playlist.size == 0) activeAlbum = null;
         // current 越界（含空库 tracks.size==0）时回退到 -1，避免 currentTrack/trackLength/resume 越界崩溃
         if (current < -1 || current >= tracks.size) {
             current = -1;
@@ -507,6 +617,14 @@ public class MusicPlayer {
                         Seq<String> clean = new Seq<>();
                         for (String h : a.hashes) if (h != null && !h.isEmpty()) clean.add(h);
                         a.hashes = clean;
+                        Seq<MusicAlbumShare.TrackRef> cleanRefs = new Seq<>();
+                        if (a.refs != null) {
+                            for (MusicAlbumShare.TrackRef r : a.refs) {
+                                MusicAlbumShare.TrackRef valid = MusicAlbumShare.validateRef(r);
+                                if (valid != null) cleanRefs.add(valid);
+                            }
+                        }
+                        a.refs = cleanRefs;
                         albums.add(a);
                     }
                 }
@@ -518,6 +636,29 @@ public class MusicPlayer {
 
     private static void saveAlbums() {
         Core.settings.put(CFG_ALBUMS, json.toJson(albums, Album[].class, Album.class));
+    }
+
+    private static void loadPlaylist() {
+        playlist.clear();
+        String raw = Core.settings.getString(CFG_PLAYLIST, "");
+        if (raw != null && !raw.isEmpty()) {
+            try {
+                String[] arr = json.fromJson(String[].class, raw);
+                if (arr != null) {
+                    for (String h : arr) {
+                        if (h != null && !h.isEmpty() && !playlist.contains(h) && indexOfHash(h) >= 0) {
+                            playlist.add(h);
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                playlist.clear();
+            }
+        }
+    }
+
+    private static void savePlaylist() {
+        Core.settings.put(CFG_PLAYLIST, json.toJson(playlist, String[].class, String.class));
     }
 
     private static void loadTracks() {
@@ -616,13 +757,55 @@ public class MusicPlayer {
         }
     }
 
-    /** 按专辑名把某曲目 hash 移出专辑（供多选弹窗「取消勾选即移除」用） */
+    /** 按专辑名查找专辑对象 */
+    public static Album findAlbum(String name) {
+        if (name == null) return null;
+        for (Album a : albums) {
+            if (a != null && name.equals(a.name)) return a;
+        }
+        return null;
+    }
+
+    /** 创建自建专辑并一次性写入初始曲目（去重、不重复刷盘），返回专辑对象（非法或重名时返回已有专辑或 null） */
+    public static Album createAlbumWithTracks(String name, Iterable<String> initialHashes) {
+        if (name == null || name.trim().isEmpty()) return null;
+        String n = MusicAlbumShare.sanitizeText(name, MAX_ALBUM_NAME_LENGTH);
+        if (n.isEmpty() || PLAYLIST_SCOPE.equals(n)) return null;
+        Album target = null;
+        for (Album a : albums) {
+            if (a != null && a.name != null && a.name.equalsIgnoreCase(n)) {
+                target = a;
+                break;
+            }
+        }
+        if (target == null) {
+            target = new Album(n);
+            albums.add(target);
+        }
+        if (target.hashes == null) target.hashes = new Seq<>();
+        if (initialHashes != null) {
+            for (String h : initialHashes) {
+                if (h != null && !h.isEmpty() && !target.hashes.contains(h)) {
+                    target.hashes.add(h);
+                }
+            }
+        }
+        saveAlbums();
+        shuffleDirty = true;
+        return target;
+    }
+
+    /** 按专辑名把某曲目 hash 移出专辑（含同步清理灰色占位 ref） */
     public static void removeTrackHashFromAlbum(String albumName, String hash) {
         if (albumName == null || albumName.trim().isEmpty() || hash == null || hash.isEmpty()) return;
         boolean changed = false;
         for (Album a : albums) {
             if (a == null || !albumName.equals(a.name) || a.hashes == null) continue;
             while (a.hashes.remove(hash)) changed = true;
+            if (a.findRef(hash) != null) {
+                a.removeRef(hash);
+                changed = true;
+            }
         }
         if (changed) {
             saveAlbums();
@@ -636,13 +819,423 @@ public class MusicPlayer {
         String h = tracks.get(trackIndex).cacheHash;
         boolean changed = false;
         while (a.hashes.remove(h)) changed = true;
+        if (a.findRef(h) != null) {
+            a.removeRef(h);
+            changed = true;
+        }
         if (changed) {
             saveAlbums();
             shuffleDirty = true;
         }
     }
 
-    /** 当前激活专辑名（null = 全部曲目） */
+    // ------------------------------------------------------------------
+    // 播放列表（独立队列：支持多选加入、专辑一键加入、排序与移除）
+    // ------------------------------------------------------------------
+
+    /** 当前播放列表中的所有曲目 hash（按加入顺序） */
+    public static Seq<String> playlist() {
+        return playlist;
+    }
+
+    /** 当前播放作用域是否为「播放列表」 */
+    public static boolean isPlaylistScope() {
+        return PLAYLIST_SCOPE.equals(activeAlbum);
+    }
+
+    public static boolean isInPlaylist(String hash) {
+        return hash != null && !hash.isEmpty() && playlist.contains(hash);
+    }
+
+    /** 单曲加入播放列表（去重），返回是否新增 */
+    public static boolean addToPlaylist(String hash) {
+        if (hash == null || hash.isEmpty()) return false;
+        java.util.List<String> one = java.util.Collections.singletonList(hash);
+        return addToPlaylist(one) > 0;
+    }
+
+    /** 多选歌曲批量加入播放列表（保持顺序、自动去重、跳过曲库中不存在的条目），返回本次新增数量 */
+    public static int addToPlaylist(Iterable<String> hashes) {
+        if (hashes == null) return 0;
+        java.util.List<String> valid = new java.util.ArrayList<>();
+        for (String h : hashes) {
+            if (h == null || h.isEmpty()) continue;
+            MusicTrack t = trackByHash(h);
+            if (t != null && isTrackAvailableLocally(t)) {
+                valid.add(h);
+            }
+        }
+        if (valid.isEmpty()) return 0;
+        java.util.ArrayList<String> cur = new java.util.ArrayList<>(playlist.size);
+        for (int i = 0; i < playlist.size; i++) cur.add(playlist.get(i));
+        int added = MusicAlbumShare.mergeUnique(cur, valid);
+        if (added > 0) {
+            playlist.clear();
+            for (String h : cur) playlist.add(h);
+            savePlaylist();
+            shuffleDirty = true;
+        }
+        return added;
+    }
+
+    /** 从播放列表移除指定曲目（不影响曲库与专辑） */
+    public static boolean removeFromPlaylist(String hash) {
+        if (hash == null || hash.isEmpty()) return false;
+        boolean changed = false;
+        while (playlist.remove(hash)) changed = true;
+        if (changed) {
+            savePlaylist();
+            if (playlist.size == 0 && PLAYLIST_SCOPE.equals(activeAlbum)) {
+                activeAlbum = null;
+                Core.settings.put(CFG_ALBUM, "");
+            }
+            shuffleDirty = true;
+        }
+        return changed;
+    }
+
+    /** 按播放列表位置移除一项 */
+    public static void removeFromPlaylistAt(int idx) {
+        if (idx < 0 || idx >= playlist.size) return;
+        playlist.remove(idx);
+        savePlaylist();
+        if (playlist.size == 0 && PLAYLIST_SCOPE.equals(activeAlbum)) {
+            activeAlbum = null;
+            Core.settings.put(CFG_ALBUM, "");
+        }
+        shuffleDirty = true;
+    }
+
+    /** 调整播放列表中曲目顺序（上移/下移） */
+    public static boolean movePlaylistItem(int from, int to) {
+        if (from < 0 || to < 0 || from >= playlist.size || to >= playlist.size || from == to) return false;
+        String item = playlist.remove(from);
+        playlist.insert(to, item);
+        savePlaylist();
+        shuffleDirty = true;
+        return true;
+    }
+
+    /** 清空播放列表 */
+    public static void clearPlaylist() {
+        if (playlist.size == 0) return;
+        playlist.clear();
+        savePlaylist();
+        if (PLAYLIST_SCOPE.equals(activeAlbum)) {
+            activeAlbum = null;
+            Core.settings.put(CFG_ALBUM, "");
+        }
+        shuffleDirty = true;
+    }
+
+    /** 切换到播放列表作用域（正在播放时不打断当前曲目；若当前未播且 startIfIdle 为 true，自动起播列表首曲） */
+    public static void activatePlaylist(boolean startIfIdle) {
+        if (playlist.size == 0) return;
+        activeAlbum = PLAYLIST_SCOPE;
+        Core.settings.put(CFG_ALBUM, PLAYLIST_SCOPE);
+        shuffleDirty = true;
+        if (startIfIdle && !playing && !isStarting()) {
+            int first = firstTrackOfAlbum(PLAYLIST_SCOPE);
+            if (first >= 0) play(first);
+        }
+    }
+
+    /** 一键将整个专辑内本地可用的曲目按顺序加入播放列表，并激活播放列表作用域 */
+    public static EnqueueResult addAlbumToPlaylist(String albumName, boolean startIfIdle) {
+        Album a = findAlbum(albumName);
+        if (a == null || a.hashes == null || a.hashes.size == 0) {
+            return new EnqueueResult(0, 0, 0);
+        }
+        reconcileAlbumRefs(a);
+        java.util.List<String> toAdd = new java.util.ArrayList<>();
+        int already = 0;
+        int missing = 0;
+        for (int i = 0; i < a.hashes.size; i++) {
+            String h = a.hashes.get(i);
+            MusicTrack t = trackByHash(h);
+            if (t == null || !isTrackAvailableLocally(t)) {
+                missing++;
+                continue;
+            }
+            if (playlist.contains(h)) {
+                already++;
+            } else {
+                toAdd.add(h);
+            }
+        }
+        int added = addToPlaylist(toAdd);
+        if (added > 0 || already > 0) {
+            activatePlaylist(startIfIdle);
+        }
+        return new EnqueueResult(added, already, missing);
+    }
+
+    // ------------------------------------------------------------------
+    // 本地可用性判定、跨机匹配与分享专辑导入/导出
+    // ------------------------------------------------------------------
+
+    /** 刷新指定 hash 的本地可用性缓存（新增曲目/缓存落盘后调用） */
+    public static void invalidateAvailabilityCache(String hash) {
+        if (hash == null) localAvailCache.clear();
+        else localAvailCache.remove(hash);
+    }
+
+    /** 判断某曲目在当前设备本地是否可用（LOCAL 缺失文件或无缓存返回 false，UI 显示为灰色） */
+    public static boolean isTrackAvailableLocally(MusicTrack t) {
+        if (t == null) return false;
+        if (t.isInternal()) {
+            return internalExists(t.source);
+        }
+        if (t.isUrl()) {
+            return (t.source != null && MusicAlbumShare.isHttpUrl(t.source)) || hasCache(t.cacheHash);
+        }
+        if (t.isLocal()) {
+            String key = t.cacheHash != null ? t.cacheHash : t.source;
+            long now = nowMs();
+            if (key != null) {
+                long[] cached = localAvailCache.get(key);
+                if (cached != null && now - cached[1] < LOCAL_AVAIL_TTL_MS) {
+                    return cached[0] != 0L;
+                }
+            }
+            boolean ok = false;
+            try {
+                Fi orig = originalLocalFile(t);
+                if (orig != null && orig.exists() && !orig.isDirectory()) {
+                    ok = true;
+                } else if (hasCache(t.cacheHash)) {
+                    ok = true;
+                }
+            } catch (Exception ignored) {
+                ok = false;
+            }
+            if (key != null) {
+                if (localAvailCache.size > 512) localAvailCache.clear();
+                localAvailCache.put(key, new long[]{ok ? 1L : 0L, now});
+            }
+            return ok;
+        }
+        return false;
+    }
+
+    /** 判断分享专辑里的某条 TrackRef 在本机是否已有对应可用音频（用于预览/灰显） */
+    public static boolean isRefAvailableLocally(MusicAlbumShare.TrackRef ref) {
+        if (ref == null) return false;
+        if (ref.type == MusicTrack.INTERNAL) return internalExists(ref.source);
+        if (ref.type == MusicTrack.URL) {
+            return MusicAlbumShare.isHttpUrl(ref.source) || hasCache(ref.hash);
+        }
+        if (ref.type == MusicTrack.LOCAL) {
+            return matchLocalTrack(ref) != null || hasCache(ref.hash);
+        }
+        return false;
+    }
+
+    /** 尝试将一条分享曲目元数据匹配到本机曲库中的可用曲目（支持同 hash 或本地同名文件匹配） */
+    public static MusicTrack matchLocalTrack(MusicAlbumShare.TrackRef ref) {
+        if (ref == null) return null;
+        if (ref.type == MusicTrack.INTERNAL) {
+            if (!internalExists(ref.source)) return null;
+            return trackByHash("int-" + ref.source);
+        }
+        if (ref.type == MusicTrack.URL) {
+            MusicTrack byHash = trackByHash(ref.hash);
+            if (byHash != null) return byHash;
+            String expected = hashOf(ref.source);
+            return expected == null ? null : trackByHash(expected);
+        }
+        if (ref.type == MusicTrack.LOCAL) {
+            MusicTrack byHash = trackByHash(ref.hash);
+            if (byHash != null && isTrackAvailableLocally(byHash)) return byHash;
+            for (int i = 0; i < tracks.size; i++) {
+                MusicTrack cand = tracks.get(i);
+                if (cand == null || !cand.isLocal()) continue;
+                if (!isTrackAvailableLocally(cand)) continue;
+                if (MusicAlbumShare.matchesLocalFileName(ref, cand.source, cand.name)) {
+                    return cand;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** 对单个专辑内的缺失引用尝试重新匹配本机曲库：一旦本地导入或缓存了匹配文件，自动转亮可播 */
+    public static boolean reconcileAlbumRefs(Album a) {
+        if (a == null || a.refs == null || a.refs.size == 0) return false;
+        boolean changed = false;
+        for (int i = a.refs.size - 1; i >= 0; i--) {
+            MusicAlbumShare.TrackRef ref = a.refs.get(i);
+            if (ref == null) {
+                a.refs.remove(i);
+                changed = true;
+                continue;
+            }
+            MusicTrack matched = matchLocalTrack(ref);
+            if (matched == null && ref.type == MusicTrack.LOCAL && hasCache(ref.hash)) {
+                matched = registerCachedLocalTrack(ref);
+            }
+            if (matched != null) {
+                int idx = a.hashes.indexOf(ref.hash);
+                if (idx >= 0) {
+                    if (a.hashes.contains(matched.cacheHash) && !matched.cacheHash.equals(ref.hash)) {
+                        a.hashes.remove(idx);
+                    } else {
+                        a.hashes.set(idx, matched.cacheHash);
+                    }
+                } else if (!a.hashes.contains(matched.cacheHash)) {
+                    a.hashes.add(matched.cacheHash);
+                }
+                a.refs.remove(i);
+                changed = true;
+            }
+        }
+        if (changed) {
+            saveAlbums();
+            shuffleDirty = true;
+        }
+        return changed;
+    }
+
+    /** 对全部专辑执行一次缺失引用自动匹配（导入本地新歌/缓存收齐时触发） */
+    public static void reconcileAllAlbumRefs() {
+        for (int i = 0; i < albums.size; i++) {
+            reconcileAlbumRefs(albums.get(i));
+        }
+    }
+
+    /** 若共享的本地曲目恰好在本地 cache/music/ 中已有完整缓存（例如曾联机听过），为其建立可播曲库条目 */
+    private static MusicTrack registerCachedLocalTrack(MusicAlbumShare.TrackRef ref) {
+        if (ref == null || !hasCache(ref.hash)) return null;
+        MusicTrack existed = trackByHash(ref.hash);
+        if (existed != null) return existed;
+        if (tracks.size >= MAX_TRACKS) return null;
+        String displayName = (ref.name != null && !ref.name.isEmpty()) ? ref.name : ref.fileName;
+        if (displayName == null || displayName.isEmpty()) displayName = ref.hash;
+        if (displayName.length() > MAX_TRACK_NAME_LENGTH) displayName = displayName.substring(0, MAX_TRACK_NAME_LENGTH);
+        MusicTrack t = new MusicTrack(MusicTrack.LOCAL, displayName, ref.fileName == null ? "" : ref.fileName,
+                ref.hash, "musicplayer.type.local");
+        tracks.add(t);
+        saveTracks();
+        invalidateAvailabilityCache(ref.hash);
+        shuffleDirty = true;
+        return t;
+    }
+
+    /** 将指定专辑打包为可分享的 SharedAlbum 快照（不含发送者本地目录路径） */
+    public static MusicAlbumShare.SharedAlbum buildSharedAlbum(String albumName) {
+        Album a = findAlbum(albumName);
+        if (a == null) return null;
+        java.util.List<MusicAlbumShare.TrackRef> list = new java.util.ArrayList<>();
+        if (a.hashes != null) {
+            for (int i = 0; i < a.hashes.size; i++) {
+                String h = a.hashes.get(i);
+                MusicTrack t = trackByHash(h);
+                MusicAlbumShare.TrackRef ref = t != null ? MusicAlbumShare.TrackRef.fromTrack(t) : a.findRef(h);
+                if (ref != null) list.add(ref);
+            }
+        }
+        MusicAlbumShare.SharedAlbum sa = new MusicAlbumShare.SharedAlbum(a.name, list);
+        if (player != null && player.name != null && !player.name.isEmpty()) {
+            sa.sender = MusicAlbumShare.sanitizeText(Strings.stripColors(player.name), 32);
+        }
+        return sa;
+    }
+
+    /** 将指定专辑编码为剪贴板分享码 */
+    public static String encodeAlbumShareCode(String albumName) {
+        MusicAlbumShare.SharedAlbum sa = buildSharedAlbum(albumName);
+        return sa == null ? null : MusicAlbumShare.encodeCode(sa);
+    }
+
+    /** 生成不与现有专辑冲突的唯一专辑名（超出上限自动截断） */
+    public static String uniqueAlbumName(String desired) {
+        String base = MusicAlbumShare.sanitizeText(desired, MAX_ALBUM_NAME_LENGTH);
+        if (base.isEmpty() || PLAYLIST_SCOPE.equals(base)) base = "Album";
+        if (!existsAlbumIgnoreCase(base)) return base;
+        for (int n = 2; n <= 99; n++) {
+            String suffix = " (" + n + ")";
+            int maxBase = Math.max(1, MAX_ALBUM_NAME_LENGTH - suffix.length());
+            String cand = (base.length() > maxBase ? base.substring(0, maxBase) : base) + suffix;
+            if (!existsAlbumIgnoreCase(cand)) return cand;
+        }
+        return base;
+    }
+
+    private static boolean existsAlbumIgnoreCase(String name) {
+        if (name == null) return false;
+        for (Album a : albums) {
+            if (a != null && a.name != null && a.name.equalsIgnoreCase(name)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * 导入他人分享的专辑到本地专辑列表：
+     * - 内置曲目若当前游戏存在即关联；
+     * - URL 曲目校验 hash 绑定后加入曲库（点击播放时按需下载）；
+     * - 本地曲目优先匹配本机已有同名/同 hash 文件或本地缓存；本机无此音频时保留为灰色缺失条目（放入 album.refs）。
+     */
+    public static ImportAlbumResult importSharedAlbum(MusicAlbumShare.SharedAlbum shared, String customName) {
+        if (shared == null) return null;
+        String finalName = uniqueAlbumName(customName != null && !customName.trim().isEmpty() ? customName : shared.name);
+        Album album = new Album(finalName);
+        album.sharedBy = shared.sender;
+        int avail = 0;
+        int missing = 0;
+        if (shared.tracks != null) {
+            for (MusicAlbumShare.TrackRef rawRef : shared.tracks) {
+                MusicAlbumShare.TrackRef ref = MusicAlbumShare.validateRef(rawRef);
+                if (ref == null) continue;
+                if (ref.type == MusicTrack.INTERNAL) {
+                    if (internalExists(ref.source)) {
+                        String h = "int-" + ref.source;
+                        if (indexOfHash(h) < 0 && tracks.size < MAX_TRACKS) {
+                            tracks.add(new MusicTrack(MusicTrack.INTERNAL, ref.source, ref.source, h, "musicplayer.type.internal"));
+                            saveTracks();
+                        }
+                        if (!album.hashes.contains(h)) album.hashes.add(h);
+                        avail++;
+                    } else {
+                        if (!album.hashes.contains(ref.hash)) album.hashes.add(ref.hash);
+                        album.putRef(ref);
+                        missing++;
+                    }
+                } else if (ref.type == MusicTrack.URL) {
+                    String expected = hashOf(ref.source);
+                    if (expected != null && expected.equalsIgnoreCase(ref.hash)) {
+                        MusicTrack added = addTrack(MusicTrack.URL, ref.source, ref.name);
+                        if (added != null) {
+                            if (!album.hashes.contains(added.cacheHash)) album.hashes.add(added.cacheHash);
+                            avail++;
+                            continue;
+                        }
+                    }
+                    if (!album.hashes.contains(ref.hash)) album.hashes.add(ref.hash);
+                    album.putRef(ref);
+                    missing++;
+                } else if (ref.type == MusicTrack.LOCAL) {
+                    MusicTrack matched = matchLocalTrack(ref);
+                    if (matched == null && hasCache(ref.hash)) {
+                        matched = registerCachedLocalTrack(ref);
+                    }
+                    if (matched != null) {
+                        if (!album.hashes.contains(matched.cacheHash)) album.hashes.add(matched.cacheHash);
+                        avail++;
+                    } else {
+                        if (!album.hashes.contains(ref.hash)) album.hashes.add(ref.hash);
+                        album.putRef(ref);
+                        missing++;
+                    }
+                }
+            }
+        }
+        albums.add(album);
+        saveAlbums();
+        shuffleDirty = true;
+        return new ImportAlbumResult(finalName, avail, missing);
+    }
+
+    /** 当前激活作用域（null = 全部曲目，PLAYLIST_SCOPE = 播放列表，其它 = 专辑名） */
     public static String activeAlbum() {
         return activeAlbum;
     }
@@ -651,21 +1244,35 @@ public class MusicPlayer {
         activeAlbum = (name == null || name.isEmpty()) ? null : name;
         Core.settings.put(CFG_ALBUM, activeAlbum == null ? "" : activeAlbum);
         shuffleDirty = true; // 作用域变化 → 随机播放顺序需重建
-        // 当前曲目不再属于激活专辑 → 跳到该专辑第一首（若有），否则停止
+        // 当前曲目不再属于激活作用域 → 跳到该作用域第一首可用曲（若有），否则停止
         MusicTrack cur = currentTrack();
-        if (activeAlbum != null && cur != null && !albumContainsByName(activeAlbum, cur.cacheHash)) {
+        if (activeAlbum != null && cur != null && !scopeContainsHash(activeAlbum, cur.cacheHash)) {
             int first = firstTrackOfAlbum(activeAlbum);
             if (first >= 0) play(first);
             else stop();
         }
     }
 
-    /** 指定专辑内曲目当前顺序（按曲目库序）的索引列表 */
+    /** 指定作用域内**本地可用**曲目的索引列表：播放列表与专辑均严格保持其内部排列顺序，自动跳过本地缺失曲目 */
     public static int[] albumTrackIndices(String albumName) {
         Seq<Integer> out = new Seq<>();
-        for (int i = 0; i < tracks.size; i++) {
-            if (albumName != null && !albumContainsByName(albumName, tracks.get(i).cacheHash)) continue;
-            out.add(i);
+        if (albumName == null) {
+            for (int i = 0; i < tracks.size; i++) {
+                if (isTrackAvailableLocally(tracks.get(i))) out.add(i);
+            }
+        } else if (PLAYLIST_SCOPE.equals(albumName)) {
+            for (int i = 0; i < playlist.size; i++) {
+                int idx = indexOfHash(playlist.get(i));
+                if (idx >= 0 && isTrackAvailableLocally(tracks.get(idx))) out.add(idx);
+            }
+        } else {
+            Album a = findAlbum(albumName);
+            if (a != null && a.hashes != null) {
+                for (int i = 0; i < a.hashes.size; i++) {
+                    int idx = indexOfHash(a.hashes.get(i));
+                    if (idx >= 0 && isTrackAvailableLocally(tracks.get(idx))) out.add(idx);
+                }
+            }
         }
         int[] res = new int[out.size];
         for (int i = 0; i < out.size; i++) res[i] = out.get(i);
@@ -677,6 +1284,12 @@ public class MusicPlayer {
         return ind.length > 0 ? ind[0] : -1;
     }
 
+    private static boolean scopeContainsHash(String scopeName, String hash) {
+        if (scopeName == null || hash == null) return true;
+        if (PLAYLIST_SCOPE.equals(scopeName)) return playlist.contains(hash);
+        return albumContainsByName(scopeName, hash);
+    }
+
     private static boolean albumContainsByName(String albumName, String hash) {
         for (Album a : albums) {
             if (!albumName.equals(a.name)) continue;
@@ -685,7 +1298,7 @@ public class MusicPlayer {
         return false;
     }
 
-    /** 激活专辑的首/末曲索引；null 专辑（全部曲目）返还 true */
+    /** 激活作用域的曲目索引列表；null（全部曲目）返回 null（仍按全库切换） */
     private static int[] currentScope() {
         if (activeAlbum == null) return null;
         return albumTrackIndices(activeAlbum);
@@ -777,7 +1390,8 @@ public class MusicPlayer {
             silicon.ui.MusicPlayerDialog.syncPlayButtonNow();
         } catch (Throwable ignored) {
         }
-        if (player == null) return;
+        // 主菜单（player == null）时本模组同样支持本地播放：tickLocal 与 refreshVolumes 均已安全处理 player==null，
+        // 不得因 player==null 提前返回，否则主菜单下无法自动切歌、无法应用延迟 seek、A-B 循环与音量更新也会失效。
         // 注意：不再用 enabled 门控整个 update —— enabled 关时本地仍可正常播放（见 setEnabled 注释），
         // 本机声源推进/暂停/倒放/音量刷新必须始终运行；enabled 只影响网络的收发（canReceive/canShare）。
         // 音乐独立于游戏暂停（Fix 9）：声源已挂 musicBus，ESC 暂停仅暂停 soundBus 不影响音乐，
@@ -1036,6 +1650,8 @@ public class MusicPlayer {
         pausedPosition = 0f;
         pausedLength = -1f;
         clearAb();
+        playbackGen++;
+        AudioTranscoder.cancelAll();
         stopLocal();
         int nextPos;
         if (loopMode == LOOP_SHUFFLE) {
@@ -1290,6 +1906,10 @@ public class MusicPlayer {
                 type == MusicTrack.URL ? "musicplayer.type.url" : "musicplayer.type.local");
         tracks.add(t);
         saveTracks();
+        invalidateAvailabilityCache(hash);
+        if (type == MusicTrack.LOCAL) {
+            reconcileAllAlbumRefs();
+        }
         shuffleDirty = true; // 曲目库变化 → 随机播放顺序需重建
         return t;
     }
@@ -1334,13 +1954,24 @@ public class MusicPlayer {
         if (current >= tracks.size) current = -1;
         Core.settings.put(CFG_LAST, current);
         saveTracks();
-        // 同步清理专辑中对该曲目的全部引用，避免重复残留或孤悬 hash
+        invalidateAvailabilityCache(hash);
+        // 同步清理专辑与播放列表中对该曲目的全部引用，避免重复残留或孤悬 hash
         for (Album a : albums) {
             if (a != null && a.hashes != null) {
                 while (a.hashes.remove(hash)) {}
+                a.removeRef(hash);
             }
         }
         saveAlbums();
+        boolean plChanged = false;
+        while (playlist.remove(hash)) plChanged = true;
+        if (plChanged) {
+            savePlaylist();
+            if (playlist.size == 0 && PLAYLIST_SCOPE.equals(activeAlbum)) {
+                activeAlbum = null;
+                Core.settings.put(CFG_ALBUM, "");
+            }
+        }
         shuffleDirty = true; // 曲目库变化 → 随机播放顺序需重建
     }
 
@@ -1365,7 +1996,7 @@ public class MusicPlayer {
         // 点击语义也随之在 pause/resume 之间正确翻转。
         if (pausedByUser) return false;
         MusicTrack t = currentTrack();
-        return t != null && AudioTranscoder.isTranscoding(t.cacheHash);
+        return t != null && (AudioTranscoder.isTranscoding(t.cacheHash) || copyPending.contains(t.cacheHash));
     }
 
     public static int currentVoiceId() {
@@ -1389,6 +2020,8 @@ public class MusicPlayer {
             transcodeFailed.remove(re.cacheHash);
             reverseFailed.remove(re.cacheHash);
         }
+        playbackGen++;
+        AudioTranscoder.cancelAll();
         stopLocal();
         wasPlayingBeforePause = false;
         resumeGraceUntilMs = 0L;
@@ -1402,8 +2035,9 @@ public class MusicPlayer {
         if (current >= 0) play(current);
     }
 
-    /** 异步回调（下载/转码/降采样完成）统一重入起播：按 hash 校验当前曲目未被切走或删除 */
-    private static void resumeAsyncPlaybackByHash(String hash) {
+    /** 异步回调（下载/转码/降采样/拷贝完成）统一重入起播：按 hash 与代际编号校验当前曲目未被切走或取消 */
+    private static void resumeAsyncPlaybackByHash(String hash, int expectedGen) {
+        if (expectedGen != playbackGen) return;
         MusicTrack cur = currentTrack();
         if (cur == null || !hash.equals(cur.cacheHash) || playing || pausedByUser) return;
         int idx = indexOfHash(hash);
@@ -1424,6 +2058,7 @@ public class MusicPlayer {
         if (index < 0 || index >= tracks.size) return;
         MusicTrack t = tracks.get(index);
         if (t == null) return;
+        final int gen = playbackGen;
         // 新声源重置 seek 可靠性判定、倒序流标记与当前时长热缓存
         seekUnreliable = false;
         streamSeekBroken = false;
@@ -1433,8 +2068,10 @@ public class MusicPlayer {
         seekVerifyTarget = -1f;
         seekVerifyFails = 0;
         cachedTrackLenKey = null;
+        if (t.isLocal()) {
+            invalidateStaleLocalCache(t);
+        }
         Fi file = resolveToPlayableFile(t);
-        // 超 64MB 本地大文件 localAsciiCopy 会返回 null；此时回退到原始文件走转码或 ASCII 流式播放，不再直接报错
         if ((file == null || !file.exists()) && t.isLocal()) {
             Fi orig = originalLocalFile(t);
             if (orig != null && orig.exists()) file = orig;
@@ -1442,7 +2079,7 @@ public class MusicPlayer {
         if (file == null || !file.exists()) {
             if (t.isUrl()) {
                 final String hash = t.cacheHash;
-                MusicNetwork.fetchLocalThenPlay(t, () -> resumeAsyncPlaybackByHash(hash));
+                MusicNetwork.fetchLocalThenPlay(t, () -> resumeAsyncPlaybackByHash(hash, gen));
                 return;
             }
             SiliconLog.log("Cannot resolve " + t.name + " to a local file");
@@ -1482,11 +2119,11 @@ public class MusicPlayer {
                         if (reversedWav(hash) == null) {
                             reverseFailed.add(hash);
                         }
-                        resumeAsyncPlaybackByHash(hash);
+                        resumeAsyncPlaybackByHash(hash, gen);
                     }, msg -> {
                         Log.warn("[Music] reverse wav failed hash=" + hash + " : " + msg);
                         reverseFailed.add(hash);
-                        resumeAsyncPlaybackByHash(hash);
+                        resumeAsyncPlaybackByHash(hash, gen);
                     });
                     return;
                 }
@@ -1503,7 +2140,7 @@ public class MusicPlayer {
                             && AudioTranscoder.shouldTryShrink(t.cacheHash, budget)) {
                         Log.info("[Music] cached wav over limit, shrinking before playback: " + wav.name());
                         final String hash = t.cacheHash;
-                        AudioTranscoder.request(file, hash, () -> resumeAsyncPlaybackByHash(hash), null);
+                        AudioTranscoder.request(file, hash, () -> resumeAsyncPlaybackByHash(hash, gen), null);
                         return;
                     }
                     file = wav;
@@ -1526,13 +2163,13 @@ public class MusicPlayer {
                             toast("musicplayer.transcodeFail", t.name);
                             return;
                         }
-                        resumeAsyncPlaybackByHash(hash);
+                        resumeAsyncPlaybackByHash(hash, gen);
                     }, msg -> {
                         Log.warn("[Music] transcode failed hash=" + hash + " : " + msg);
                         transcodeFailed.add(hash);
                         if (isNativePlayable(srcFile.absolutePath()) && isAsciiPath(srcFile.absolutePath())) {
                             Log.info("[Music] fallback to native playback for " + srcFile.name());
-                            resumeAsyncPlaybackByHash(hash);
+                            resumeAsyncPlaybackByHash(hash, gen);
                         } else {
                             toast("musicplayer.transcodeFail", t.name);
                         }
@@ -1540,6 +2177,16 @@ public class MusicPlayer {
                     return;
                 } else {
                     Log.warn("[Music] no decoder available for " + file.name());
+                }
+            }
+            // 本地原生直播（如 wav/ogg）若原始路径含非 ASCII 字符，在后台线程准备 ASCII 缓存副本，避免阻塞渲染线程
+            if (t.isLocal() && !isAsciiPath(file.absolutePath())) {
+                Fi cached = cacheFileOf(t);
+                if (cached != null && cached.exists() && isAsciiPath(cached.absolutePath())) {
+                    file = cached;
+                } else {
+                    scheduleLocalAsciiCopy(t, file, () -> resumeAsyncPlaybackByHash(t.cacheHash, gen));
+                    return;
                 }
             }
             // 转码已确认失败：对 flac 这类 SoLoud 根本不能播的格式，别再掉进全量加载（会白读整个文件再报错）
@@ -1670,12 +2317,14 @@ public class MusicPlayer {
         // 原先直接 return，而点击方是 if (isPlaying()) pause(); else resume(); —— 结果是这一下反而又触发 resume()。
         if (!playing) {
             if (isStarting()) {
+                playbackGen++;
                 pausedByUser = true;
                 wasPlayingBeforePause = true;
                 Log.info("[Music] pause requested during start (will not auto-play when ready)");
             }
             return;
         }
+        playbackGen++;
         // 记录「暂停前确实在播放」，供 resume 延长慢速外部声源的加载确认窗口
         wasPlayingBeforePause = true;
         if (localVoiceId >= 0) pausedPosition = currentTime();
@@ -1693,6 +2342,7 @@ public class MusicPlayer {
 
     public static void resume() {
         if (playing) return;
+        playbackGen++;
         pausedByUser = false;
         // 从未选曲时优先从当前激活专辑首曲开始，无激活专辑则从全部第 0 首开始
         if (current < 0 && tracks.size > 0) {
@@ -1764,6 +2414,7 @@ public class MusicPlayer {
 
     /** 公开停止：停止本地、取消在途转码并广播给其他玩家 */
     public static void stop() {
+        playbackGen++;
         pausedPosition = 0f;
         pausedLength = -1f;
         pendingAsyncResumePos = -1f;
@@ -1905,7 +2556,7 @@ public class MusicPlayer {
         if (localVoiceId >= 0) {
             float p = SoloudBridge.getPosition(localVoiceId);
             if (Float.isNaN(p) || Float.isInfinite(p)) return pausedPosition > 0f ? pausedPosition : 0f;
-            if (playingReversedStream) return reverseToLogical(p, effectiveReversedLen());
+            if (playingReversedStream) return reverseToLogical(p, effectiveReversedLen(), loopMode == LOOP_ONE);
             return Math.max(0f, p);
         }
         // 播放器暂停后 localVoiceId=-1，返回保存的进度
@@ -2104,6 +2755,42 @@ public class MusicPlayer {
         return true;
     }
 
+    /** 列表用：只取已缓存的文件大小，绝不在渲染线程做磁盘 I/O 或解压内置音频；未命中时异步探测并刷新列表 */
+    public static long trackSizeCached(MusicTrack t) {
+        if (t == null) return -1L;
+        String key = t.cacheHash != null ? t.cacheHash : t.source;
+        if (key == null || key.isEmpty()) return -1L;
+        Long cached = sizeCache.get(key);
+        if (cached != null) return cached;
+        scheduleSizeProbe(t, key);
+        return -1L;
+    }
+
+    private static void scheduleSizeProbe(MusicTrack t, String key) {
+        if (sizePending.contains(key)) return;
+        sizePending.add(key);
+        probePool.submit(() -> {
+            long sz = -1L;
+            try {
+                sz = trackSizeOf(t);
+            } catch (Throwable ignored) {
+            } finally {
+                final long finalSize = sz;
+                Core.app.post(() -> {
+                    sizePending.remove(key);
+                    try {
+                        if (finalSize > 0L) {
+                            if (sizeCache.size > 512) sizeCache.clear();
+                            sizeCache.put(key, finalSize);
+                            silicon.ui.MusicPlayerDialog.refreshIfOpen();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                });
+            }
+        });
+    }
+
     /** 指定曲目本地文件大小（字节）；不可用时返回 -1。本地曲目直接读原始文件，不触发缓存拷贝 */
     public static long trackSizeOf(MusicTrack t) {
         if (t == null) return -1L;
@@ -2168,7 +2855,7 @@ public class MusicPlayer {
         if (reverse) lastReversePos = Math.max(0f, seconds);
         if (localVoiceId >= 0) {
             if (Core.audio.isPlaying(localVoiceId) && nowMs() - lastBlipMs >= VOICE_SEEK_GUARD_MS) {
-                float rawTarget = playingReversedStream ? logicalToReverse(seconds, effectiveReversedLen()) : seconds;
+                float rawTarget = playingReversedStream ? logicalToReverse(seconds, effectiveReversedLen(), pitch * speed) : seconds;
                 SoloudBridge.seek(localVoiceId, rawTarget);
                 if (!reverse) scheduleSeekVerify(seconds);
             } else {
@@ -2265,6 +2952,8 @@ public class MusicPlayer {
         reverse = !reverse;
         Core.settings.put(CFG_REVERSE, reverse);
         if (wasActive && current >= 0 && current < tracks.size) {
+            playbackGen++;
+            AudioTranscoder.cancelAll();
             pendingAsyncResumePos = curLogical > 0.05f ? curLogical : -1f;
             stopLocal();
             beginPlayback(current);
@@ -2308,7 +2997,7 @@ public class MusicPlayer {
     // 曲目解析为可播放 Fi（本地缓存优先复用）
     // ------------------------------------------------------------------
 
-    /** 解析为可播放的本地 Fi：内置→jar 内 music/；URL/LOCAL→命中缓存用缓存，否则返回 null 由网络层补齐 */
+    /** 解析为可播放的本地 Fi：内置→jar 内 music/；URL/LOCAL→优先已缓存文件，本地曲目无缓存时直接返回原始源文件（不做渲染线程整文件拷贝） */
     public static Fi resolveToPlayableFile(MusicTrack t) {
         if (t == null) return null;
         if (t.isInternal()) {
@@ -2318,20 +3007,73 @@ public class MusicPlayer {
         Fi cached = cacheFileOf(t);
         if (cached != null && cached.exists()) return cached;
         if (t.isLocal()) {
-            Fi src = null;
-            Fi abs = Core.files.absolute(t.source);
-            if (abs.exists()) src = abs;
-            else {
-                Fi loc = Core.files.local(t.source);
-                if (loc.exists()) src = loc;
-            }
-            if (src == null) return null;
-            // Soloud 原生 fopen 无法读取含中文/非 ASCII 字符的路径（Windows fopen 用 ANSI 编码），
-            // 也依赖扩展名解码。统一把本地文件复制到 ASCII 安全的缓存路径 <hash>.<真实ext> 后再播放。
-            Fi safe = localAsciiCopy(t, src);
-            return safe; // 不再 fallback 到 src（非 ASCII 路径），由播放端 isAsciiPath 守卫兜底
+            return originalLocalFile(t);
         }
         return null; // URL 未缓存由网络层下载
+    }
+
+    /** 校验本地源文件指纹（大小 + 修改时间）：同路径被用户覆盖更新时自动失效旧的缓存副本与转码/倒序 WAV */
+    private static void invalidateStaleLocalCache(MusicTrack t) {
+        if (t == null || !t.isLocal() || t.cacheHash == null || t.cacheHash.isEmpty()) return;
+        Fi orig = originalLocalFile(t);
+        if (orig == null || !orig.exists()) return;
+        try {
+            String sig = orig.length() + ":" + orig.lastModified();
+            Fi sigFile = wavCacheFile(t.cacheHash + ".sig");
+            boolean stale = false;
+            if (sigFile.exists()) {
+                String oldSig = sigFile.readString().trim();
+                if (!sig.equals(oldSig)) stale = true;
+            } else {
+                Fi cached = cacheFileOf(t);
+                if (cached != null && cached.exists() && cached.length() != orig.length()) {
+                    stale = true;
+                }
+            }
+            if (stale) {
+                Log.info("[Music] local file modified, invalidating stale cache for " + t.name + " (" + t.cacheHash + ")");
+                try { wavCacheFile(t.cacheHash + ".wav").delete(); } catch (Exception ignored) {}
+                try { wavCacheFile(t.cacheHash + ".rev.wav").delete(); } catch (Exception ignored) {}
+                evictHashVariants(t.cacheHash, null);
+                hashExt.remove(t.cacheHash);
+                lengthCache.remove(orig.absolutePath());
+                sizeCache.remove(t.cacheHash);
+                transcodeFailed.remove(t.cacheHash);
+                reverseFailed.remove(t.cacheHash);
+            }
+            if (stale || !sigFile.exists()) {
+                sigFile.parent().mkdirs();
+                sigFile.writeString(sig, false);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** 后台线程将非 ASCII 本地文件复制到 ASCII 缓存路径，完成后在主线程回调 onReady */
+    private static void scheduleLocalAsciiCopy(MusicTrack t, Fi src, Runnable onReady) {
+        if (t == null || src == null || t.cacheHash == null) return;
+        final String hash = t.cacheHash;
+        if (copyPending.contains(hash)) return;
+        copyPending.add(hash);
+        probePool.submit(() -> {
+            Fi copied = null;
+            try {
+                copied = localAsciiCopy(t, src);
+            } catch (Throwable ignored) {
+            } finally {
+                final Fi result = copied;
+                Core.app.post(() -> {
+                    copyPending.remove(hash);
+                    if (result != null && result.exists()) {
+                        sizeCache.remove(hash);
+                        if (onReady != null) onReady.run();
+                    } else {
+                        SiliconLog.log("Cannot prepare ASCII cache copy for " + t.name);
+                        toast("musicplayer.cannotPlay", t.name);
+                    }
+                });
+            }
+        });
     }
 
     /** 把本地文件内容复制到 ASCII 安全的缓存路径（<hash>.<真实ext>），供 Soloud 流式读取；失败返回 null */
@@ -2474,6 +3216,9 @@ public class MusicPlayer {
             Fi finalFile = cacheFileForHash(hash, e);
             staging.moveTo(finalFile);
             hashExt.put(hash, e);
+            sizeCache.remove(hash);
+            invalidateAvailabilityCache(hash);
+            reconcileAllAlbumRefs();
             enforceCacheBudget(); // 收下一个文件后按预算淘汰旧缓存，避免无限占盘
             return finalFile.exists();
         } catch (Exception ex) {
@@ -2558,6 +3303,7 @@ public class MusicPlayer {
             if (e.equals(".wav")) return ".wav";
             if (e.equals(".flac")) return ".flac";
             if (e.equals(".m4a")) return ".m4a";
+            if (e.equals(".mp4")) return ".mp4";
             if (e.equals(".wma")) return ".wma";
             if (e.equals(".aac")) return ".aac";
             if (e.equals(".opus")) return ".opus";
@@ -2584,6 +3330,9 @@ public class MusicPlayer {
                 out.write(data);
             }
             hashExt.put(hash, e);
+            sizeCache.remove(hash);
+            invalidateAvailabilityCache(hash);
+            reconcileAllAlbumRefs();
             // 写完立即按预算淘汰：此前 enforceCacheBudget() 只在「分块收齐」路径调用，
             // URL 下载这条主要的增长来源完全不受 512MB/512 文件预算约束（对端可控 → 磁盘可被刷满）。
             enforceCacheBudget();
@@ -2634,6 +3383,7 @@ public class MusicPlayer {
             audioOff = 10 + size + footer;
             if (audioOff >= head.length) return null;
         }
+        if (startsWith(head, audioOff, "fLaC")) return ".flac";
         if (isAdtsFrameAt(head, audioOff)) return ".aac";
         if (findMpegFrame(head, audioOff)) return ".mp3";
         return null;
@@ -2755,10 +3505,6 @@ public class MusicPlayer {
         }
         Sound snd = null;
         try {
-            if (!isAsciiPath(file.absolutePath())) {
-                SiliconLog.log("Block remote play of non-ASCII path: " + file.name());
-                return;
-            }
             // 若该 hash 正在转码/降采样中，不得抢先打开正在被覆盖的 WAV 文件，挂回调等待完成
             if (AudioTranscoder.isTranscoding(hash)) {
                 final String rh = hash;
@@ -2780,6 +3526,19 @@ public class MusicPlayer {
                 AudioTranscoder.request(file, hash,
                         () -> { if (MusicNetwork.isOwnerPlayingHash(ownerUuid, rh)) playRemoteVoice(ownerUuid, rh, ox, oy); },
                         msg -> transcodeFailed.add(rh));
+                return;
+            }
+            if (!isAsciiPath(file.absolutePath())) {
+                if (t != null && t.isLocal()) {
+                    final String rh = hash;
+                    final float ox = ownerX;
+                    final float oy = ownerY;
+                    scheduleLocalAsciiCopy(t, file, () -> {
+                        if (MusicNetwork.isOwnerPlayingHash(ownerUuid, rh)) playRemoteVoice(ownerUuid, rh, ox, oy);
+                    });
+                    return;
+                }
+                SiliconLog.log("Block remote play of non-ASCII path: " + file.name());
                 return;
             }
             // 转码已确认失败：对 flac 这类 SoLoud 根本不能播的格式，别再掉进全量加载（会白读整个文件再报错）。

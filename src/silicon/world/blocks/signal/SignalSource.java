@@ -87,10 +87,12 @@ public class SignalSource extends Block {
         }
     }
 
+    private static final Seq<SignalSourceBuild> EMPTY_SOURCES = new Seq<>(0);
+
     /** 收集某队伍的所有信号源（走缓存） */
     public static Seq<SignalSourceBuild> allSources(Team team) {
         rebuildCache();
-        return sourceCache.get(team, new Seq<>());
+        return sourceCache.get(team, EMPTY_SOURCES);
     }
 
     /** 生成一个未被使用的 4 字符信号名（大写字母 A-Z + 数字 0-9） */

@@ -47,7 +47,7 @@ public final class WavReverser {
 
         try (RandomAccessFile raf = new RandomAccessFile(srcWav, "r");
              OutputStream out = new BufferedOutputStream(new FileOutputStream(dstWav), 1 << 18)) {
-            writePcmHeader(out, h.rate, h.channels, h.bits, alignedDataSize);
+            writeWavHeader(out, h.isFloat ? 3 : 1, h.rate, h.channels, h.bits, alignedDataSize);
 
             long remaining = alignedDataSize;
             long written = 0L;
@@ -92,7 +92,7 @@ public final class WavReverser {
         }
     }
 
-    private static void writePcmHeader(OutputStream out, int sampleRate, int channels, int bitsPerSample, long dataSize) throws IOException {
+    private static void writeWavHeader(OutputStream out, int formatTag, int sampleRate, int channels, int bitsPerSample, long dataSize) throws IOException {
         byte[] hdr = new byte[44];
         int byteRate = sampleRate * channels * (bitsPerSample / 8);
         int blockAlign = channels * (bitsPerSample / 8);
@@ -104,7 +104,7 @@ public final class WavReverser {
         hdr[8] = 'W'; hdr[9] = 'A'; hdr[10] = 'V'; hdr[11] = 'E';
         hdr[12] = 'f'; hdr[13] = 'm'; hdr[14] = 't'; hdr[15] = ' ';
         putIntLE(hdr, 16, 16);
-        putShortLE(hdr, 20, 1); // PCM
+        putShortLE(hdr, 20, formatTag); // 1=PCM, 3=IEEE Float
         putShortLE(hdr, 22, channels);
         putIntLE(hdr, 24, sampleRate);
         putIntLE(hdr, 28, byteRate);

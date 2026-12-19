@@ -20,6 +20,7 @@ import mindustry.gen.Icon;
 import mindustry.graphics.Pal;
 import mindustry.ui.Styles;
 import mindustry.ui.dialogs.BaseDialog;
+import silicon.audio.MusicAlbumShare;
 import silicon.audio.MusicNetwork;
 import silicon.audio.MusicPlayer;
 import silicon.audio.MusicTrack;
@@ -39,8 +40,13 @@ public class MusicPlayerDialog extends BaseDialog {
     private static final float BTN_H = 34f;
 
     private Table trackTable;
+    private Table scopeActionBar;
+    private Table batchBar;
     private arc.scene.ui.Label countLbl;
     private int lastCountTotal = -1;
+    private int lastCurrentIndex = -2;
+    private int lastPlaylistSize = -1;
+    private int lastReceivedAlbums = -1;
     /** 主播放/暂停按钮的引用：供 MusicPlayer 每帧推送刷新（元素自身 update 不可靠，见 MusicBar.syncNow 注释） */
     private ImageButton ppBtn;
 
@@ -52,9 +58,37 @@ public class MusicPlayerDialog extends BaseDialog {
         if (d == null || d.ppBtn == null || !d.isShown() || d.getScene() != Core.scene) return;
         MusicBar.applyPlayIcon(d.ppBtn);
     }
-    /** 当前专辑筛选（null = 全部曲目） */
+    /** 当前视图作用域（null = 全部曲目，MusicPlayer.PLAYLIST_SCOPE = 播放列表，其它 = 自定义专辑名） */
     private String filterAlbum = null;
     private String filterText = "";
+    /** 列表多选模式及已勾选的曲目 hash 集合（保持勾选顺序） */
+    private boolean multiSelectMode = false;
+    private final LinkedHashSet<String> multiSelected = new LinkedHashSet<>();
+    /** 当前曲目列表中可见且本地可用的曲目 hash（供“全选”使用） */
+    private final Seq<String> visibleSelectableHashes = new Seq<>();
+
+    private boolean isViewingPlaylist() {
+        return MusicPlayer.PLAYLIST_SCOPE.equals(filterAlbum);
+    }
+
+    private boolean isViewingCustomAlbum() {
+        return filterAlbum != null && !MusicPlayer.PLAYLIST_SCOPE.equals(filterAlbum);
+    }
+
+    private void exitMultiSelect() {
+        multiSelectMode = false;
+        multiSelected.clear();
+    }
+
+    private static void showToast(String msg) {
+        if (msg == null || msg.isEmpty()) return;
+        try {
+            if (mindustry.Vars.ui != null && mindustry.Vars.ui.hudfrag != null) {
+                mindustry.Vars.ui.hudfrag.showToast(msg);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
 
     /**
      * 弹窗内文字按钮的**统一格式**：flatBordert + 默认字号（不加 setFontScale）+ 关换行/省略号。
@@ -86,9 +120,10 @@ public class MusicPlayerDialog extends BaseDialog {
         instance.show();
     }
 
-    /** 下载完成/分块收齐后刷新曲目信息（时长/大小）显示：弹窗开着则重建曲目行，无需重开弹窗 */
+    /** 下载完成/分块收齐/收到分享专辑后刷新显示：弹窗开着则重建操作栏与曲目行，无需重开弹窗 */
     public static void refreshIfOpen() {
         if (instance != null && instance.isShown() && instance.getScene() == Core.scene) {
+            instance.rebuildScopeActionBar();
             instance.rebuildRows();
         }
     }
@@ -174,11 +209,20 @@ public class MusicPlayerDialog extends BaseDialog {
             seek.background(Styles.grayPanelDark);
             seek.margin(4f, 8f, 4f, 8f);
             seek.defaults().left();
-            final arc.scene.ui.Label time = new arc.scene.ui.Label("0:00 / --:--", Styles.outlineLabel);
+            final arc.scene.ui.Label time = new arc.scene.ui.Label("0:00 / --:--", Styles.outlineLabel) {
+                @Override
+                public float getPrefWidth() {
+                    return Math.max(Scl.scl(156f), super.getPrefWidth());
+                }
+
+                @Override
+                public float getMinWidth() {
+                    return getPrefWidth();
+                }
+            };
             time.setColor(Color.white);
-            // 时间标签固定宽度（arc Cell.width 钳制 min/max）：m:ss 每秒变化字宽不同，若随内容伸缩，
-            // 同行的进度条每秒被挤压/回弹（「进度条抖动」根因之一），且 setText 触发整表重排。
-            seek.add(time).width(120f).left();
+            // 最小宽 156dp（稳定容纳 m:ss / m:ss 与「解码中 100%」不每秒跳宽），超长时长可按真实字宽扩展防裁切
+            seek.add(time).left();
             Slider seekBar = new MusicBar.AbSlider();
             seekBar.setDisabled(true);
             final boolean[] userSeek = {false};
@@ -236,8 +280,9 @@ public class MusicPlayerDialog extends BaseDialog {
         cont.table(ctrl -> {
             ctrl.button(Icon.leftOpen, Styles.flati, MusicPlayer::prev)
                     .growX().height(48f).padRight(2f);
-            ctrl.button(Icon.leftSmall, Styles.flati, () -> MusicPlayer.seekRelative(-10f))
-                    .growX().height(48f).pad(2f);
+            ImageButton rewindBtn = ctrl.button(Icon.leftSmall, Styles.flati, () -> MusicPlayer.seekRelative(-10f))
+                    .growX().height(48f).pad(2f).get();
+            rewindBtn.update(() -> rewindBtn.setDisabled(!MusicBar.canSeekNow()));
             ImageButton pp = new ImageButton(MusicPlayer.isPlaying() ? Icon.pause : Icon.play, MusicBar.playStyle(Styles.flati));
             ppBtn = pp; // 供 MusicPlayer 每帧推送刷新（见 syncPlayButtonNow）
             pp.resizeImage(26f);
@@ -246,15 +291,19 @@ public class MusicPlayerDialog extends BaseDialog {
             pp.update(() -> MusicBar.applyPlayIcon(pp));
             pp.clicked(this::togglePlay);
             ctrl.add(pp).growX().height(48f).pad(2f);
-            ctrl.button(Icon.rightSmall, Styles.flati, () -> MusicPlayer.seekRelative(10f))
-                    .growX().height(48f).pad(2f);
+            ImageButton forwardBtn = ctrl.button(Icon.rightSmall, Styles.flati, () -> MusicPlayer.seekRelative(10f))
+                    .growX().height(48f).pad(2f).get();
+            forwardBtn.update(() -> forwardBtn.setDisabled(!MusicBar.canSeekNow()));
             ctrl.button(Icon.rightOpen, Styles.flati, MusicPlayer::next)
                     .growX().height(48f).padLeft(2f);
         }).growX().padTop(2f).row();
 
-        // —— 专辑筛选栏 ——
+        // —— 专辑 / 播放列表筛选栏 ——
         // 专辑多时（8~10 个以上）横排放不下：整行会越推越宽、把弹窗挤出屏幕。
         // 这里把这一行放进**横向可滚动**的 ScrollPane（纵向禁用），专辑再多也只是横向滚动。
+        if (isViewingCustomAlbum() && MusicPlayer.findAlbum(filterAlbum) == null) {
+            filterAlbum = null;
+        }
         Table albumsRow = new Table();
         {
             Table albumsFilter = albumsRow;
@@ -263,8 +312,36 @@ public class MusicPlayerDialog extends BaseDialog {
             // 「全部曲目」按钮
             TextButton all = textBtn(Core.bundle.get("musicplayer.allAlbums"), null);
             all.update(() -> all.setColor(filterAlbum == null ? Pal.accent : Color.lightGray));
-            all.clicked(() -> { filterAlbum = null; rebuildRows(); });
+            all.clicked(() -> {
+                filterAlbum = null;
+                exitMultiSelect();
+                rebuildScopeActionBar();
+                rebuildBatchBar();
+                rebuildRows();
+            });
             albumsFilter.add(all).width(100f).height(BTN_H).pad(1f);
+
+            // 「播放列表 (N)」按钮
+            final int[] shownPlCount = {-1};
+            TextButton plBtn = textBtn(playlistTabLabel(), null);
+            plBtn.update(() -> {
+                plBtn.setColor(isViewingPlaylist() ? Pal.accent : Color.white);
+                int c = MusicPlayer.playlist().size;
+                if (c != shownPlCount[0]) {
+                    shownPlCount[0] = c;
+                    plBtn.setText(playlistTabLabel());
+                }
+            });
+            plBtn.clicked(() -> {
+                filterAlbum = MusicPlayer.PLAYLIST_SCOPE;
+                exitMultiSelect();
+                rebuildScopeActionBar();
+                rebuildBatchBar();
+                rebuildRows();
+            });
+            albumsFilter.add(plBtn).width(120f).height(BTN_H).pad(1f);
+
+            // 各自定义专辑标签
             Seq<MusicPlayer.Album> albums = MusicPlayer.albums();
             for (int i = 0; i < albums.size; i++) {
                 MusicPlayer.Album a = albums.get(i);
@@ -272,29 +349,29 @@ public class MusicPlayerDialog extends BaseDialog {
                 TextButton b = textBtn(MusicBar.escapeMarkup(a.name), null);
                 b.getLabel().setEllipsis(true); // 专辑名可能很长：这一处需要裁剪（唯一例外）
                 b.update(() -> b.setColor(name.equals(filterAlbum) ? Pal.accent : Color.white));
-                b.clicked(() -> { filterAlbum = name; rebuildRows(); });
+                b.clicked(() -> {
+                    filterAlbum = name;
+                    exitMultiSelect();
+                    rebuildScopeActionBar();
+                    rebuildBatchBar();
+                    rebuildRows();
+                });
                 albumsFilter.add(b).width(96f).height(BTN_H).pad(1f);
             }
-            // 删除当前筛选专辑按钮（仅 filterAlbum 非空时有效）
-            ImageButton delAlbum = new ImageButton(Icon.trash, Styles.cleari);
-            delAlbum.resizeImage(15f);
-            delAlbum.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(MusicBar.bundleOr("musicplayer.deleteAlbum", "Delete Album"))));
-            delAlbum.update(() -> delAlbum.setDisabled(filterAlbum == null));
-            delAlbum.clicked(this::deleteCurrentAlbum);
-            albumsFilter.add(delAlbum).size(30f).padLeft(6f);
         }
         ScrollPane albumScroll = new ScrollPane(albumsRow, Styles.defaultPane);
         albumScroll.setScrollingDisabled(false, true); // 允许横向滚动、禁止纵向
         albumScroll.setFadeScrollBars(false);
         cont.add(albumScroll).growX().height(BTN_H + 12f).padTop(6f).row();
-        // 新专辑按钮固定在这一行右端（不随专辑数左右移动）
-        cont.table(row -> {
-            row.add().growX();
-            ImageButton addAlbumBtn = new ImageButton(Icon.add, Styles.cleari);
-            addAlbumBtn.clicked(this::newAlbumDialog);
-            addAlbumBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(MusicBar.bundleOr("musicplayer.newAlbum", "New Album"))));
-            row.add(addAlbumBtn).size(30f).padLeft(4f);
-        }).growX().padTop(2f).row();
+
+        // —— 歌单 / 专辑上下文操作条（横向可滚，适配不同分辨率） ——
+        scopeActionBar = new Table();
+        scopeActionBar.left();
+        rebuildScopeActionBar();
+        ScrollPane actionScroll = new ScrollPane(scopeActionBar, Styles.defaultPane);
+        actionScroll.setScrollingDisabled(false, true);
+        actionScroll.setFadeScrollBars(true);
+        cont.add(actionScroll).growX().height(BTN_H + 10f).padTop(2f).row();
 
         // —— 音量 / 倍速（两个并排面板合为一行；2026-09-03 移除独立音高面板：Soloud 无独立音调控制、
         //    变速不变调需引入 ffmpeg，故只保留一个「倍速」控制，变速即变调，自然声学） ——
@@ -446,8 +523,19 @@ public class MusicPlayerDialog extends BaseDialog {
             more.table(row -> {
                 // 不再在前面放图标（用户要求去掉）：勾选框本身已够清楚，图标只占宽
                 CheckBox share = new CheckBox(Core.bundle.get("musicplayer.share"));
+                final boolean[] syncingShare = {false};
                 share.setChecked(MusicPlayer.isShareEnabled());
-                share.changed(() -> MusicPlayer.setShareEnabled(share.isChecked()));
+                share.update(() -> {
+                    boolean want = MusicPlayer.isShareEnabled();
+                    if (share.isChecked() != want) {
+                        syncingShare[0] = true;
+                        share.setChecked(want);
+                        syncingShare[0] = false;
+                    }
+                });
+                share.changed(() -> {
+                    if (!syncingShare[0]) MusicPlayer.setShareEnabled(share.isChecked());
+                });
                 row.add(share).left();
                 row.add(Core.bundle.get("musicplayer.shareHint")).color(Color.lightGray)
                         .fontScale(0.85f).padLeft(8f).left();
@@ -455,8 +543,19 @@ public class MusicPlayerDialog extends BaseDialog {
 
             more.table(row -> {
                 CheckBox enable = new CheckBox(Core.bundle.get("musicplayer.enable"));
+                final boolean[] syncingEnable = {false};
                 enable.setChecked(MusicPlayer.isEnabled());
-                enable.changed(() -> MusicPlayer.setEnabled(enable.isChecked()));
+                enable.update(() -> {
+                    boolean want = MusicPlayer.isEnabled();
+                    if (enable.isChecked() != want) {
+                        syncingEnable[0] = true;
+                        enable.setChecked(want);
+                        syncingEnable[0] = false;
+                    }
+                });
+                enable.changed(() -> {
+                    if (!syncingEnable[0]) MusicPlayer.setEnabled(enable.isChecked());
+                });
                 row.add(enable).left();
                 // 总开关的后果写清楚（关掉后悬浮条会隐藏），避免再次出现「条怎么不见了」
                 row.add(Core.bundle.get("musicplayer.enableHint")).color(Pal.accent)
@@ -504,9 +603,21 @@ public class MusicPlayerDialog extends BaseDialog {
             h.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).label(
                     () -> bundleFormat("musicplayer.totalCount", "{0} tracks total", MusicPlayer.tracks().size))));
         }).left().padBottom(2f).row();
+        // —— 多选批量操作条（仅 multiSelectMode 开启时填充内容） ——
+        batchBar = new Table();
+        rebuildBatchBar();
+        cont.add(batchBar).growX().padBottom(2f).row();
         countLbl.update(() -> {
             int curTotal = MusicPlayer.tracks().size;
-            if (curTotal != lastCountTotal) {
+            int curIdx = MusicPlayer.currentIndex();
+            int curPl = MusicPlayer.playlist().size;
+            int curRecv = MusicNetwork.receivedAlbumCount();
+            if (curRecv != lastReceivedAlbums) {
+                lastReceivedAlbums = curRecv;
+                rebuildScopeActionBar();
+            }
+            if (curTotal != lastCountTotal || curIdx != lastCurrentIndex || curPl != lastPlaylistSize) {
+                lastPlaylistSize = curPl;
                 rebuildRows();
             }
         });
@@ -633,9 +744,194 @@ public class MusicPlayerDialog extends BaseDialog {
         // 整窗重建既浪费又会造成按钮短暂重排（观感像闪一下）。
     }
 
+    private String playlistTabLabel() {
+        int n = MusicPlayer.playlist().size;
+        return MusicBar.bundleOr("musicplayer.playlist", "Playlist") + (n > 0 ? " (" + n + ")" : "");
+    }
+
+    /** 根据当前视图（全部曲目 / 播放列表 / 自定义专辑）重建上下文操作栏 */
+    private void rebuildScopeActionBar() {
+        if (scopeActionBar == null) return;
+        scopeActionBar.clearChildren();
+        scopeActionBar.left();
+        scopeActionBar.defaults().height(BTN_H).pad(2f);
+
+        if (isViewingPlaylist()) {
+            // 播放列表视图：多选加入 / 播放此列表 / 清空
+            scopeActionBar.add(textBtn(MusicBar.bundleOr("musicplayer.multiAddToPlaylist", "Multi-Add"),
+                    this::playlistPickTracksDialog)).padRight(2f);
+            scopeActionBar.add(textBtn(MusicBar.bundleOr("musicplayer.playPlaylist", "Play List"), () -> {
+                if (MusicPlayer.playlist().size == 0) {
+                    showToast(MusicBar.bundleOr("musicplayer.playlistEmpty", "Playlist is empty"));
+                    return;
+                }
+                if (!MusicPlayer.activatePlaylist(true)) {
+                    showToast(MusicBar.bundleOr("musicplayer.playlistNoPlayable", "No playable tracks in playlist"));
+                }
+                rebuildRows();
+            })).padRight(2f);
+            TextButton clearBtn = textBtn(MusicBar.bundleOr("musicplayer.clearPlaylist", "Clear"), this::clearPlaylistConfirm);
+            clearBtn.update(() -> clearBtn.setDisabled(MusicPlayer.playlist().size == 0));
+            scopeActionBar.add(clearBtn).padRight(6f);
+        } else if (isViewingCustomAlbum()) {
+            // 自定义专辑视图：一键加入播放列表 / 管理曲目 / 分享专辑 / 多选 / 删除专辑
+            TextButton oneClickBtn = textBtn(MusicBar.bundleOr("musicplayer.addAlbumToPlaylist", "Add Album to Playlist"),
+                    this::enqueueCurrentAlbumToPlaylist);
+            oneClickBtn.setColor(Pal.accent);
+            scopeActionBar.add(oneClickBtn).padRight(2f);
+            scopeActionBar.add(textBtn(MusicBar.bundleOr("musicplayer.manageTracks", "Tracks"),
+                    () -> albumPickTracksDialog(filterAlbum))).padRight(2f);
+            scopeActionBar.add(textBtn(MusicBar.bundleOr("musicplayer.shareAlbum", "Share"),
+                    () -> shareAlbumDialog(filterAlbum))).padRight(2f);
+            TextButton msBtn = textBtn(MusicBar.bundleOr("musicplayer.multiSelect", "Multi-Select"), () -> {
+                multiSelectMode = !multiSelectMode;
+                if (!multiSelectMode) multiSelected.clear();
+                rebuildScopeActionBar();
+                rebuildBatchBar();
+                rebuildRows();
+            });
+            msBtn.setColor(multiSelectMode ? Pal.accent : Color.white);
+            scopeActionBar.add(msBtn).padRight(2f);
+            TextButton delBtn = textBtn(MusicBar.bundleOr("musicplayer.deleteAlbum", "Delete Album"),
+                    this::deleteCurrentAlbum);
+            scopeActionBar.add(delBtn).padRight(6f);
+        } else {
+            // 全部曲目视图：多选加入播放列表
+            TextButton msBtn = textBtn(MusicBar.bundleOr("musicplayer.multiSelectToPlaylist", "Multi-Select"), () -> {
+                multiSelectMode = !multiSelectMode;
+                if (!multiSelectMode) multiSelected.clear();
+                rebuildScopeActionBar();
+                rebuildBatchBar();
+                rebuildRows();
+            });
+            msBtn.setColor(multiSelectMode ? Pal.accent : Color.white);
+            scopeActionBar.add(msBtn).padRight(6f);
+        }
+
+        // 右侧全局常驻入口：新建专辑 + 导入分享（含收到的联机分享角标）
+        scopeActionBar.add(textBtn(MusicBar.bundleOr("musicplayer.newAlbum", "New Album"),
+                this::newAlbumDialog)).padRight(2f);
+        int recvCount = MusicNetwork.receivedAlbumCount();
+        lastReceivedAlbums = recvCount;
+        String importLabel = recvCount > 0
+                ? bundleFormat("musicplayer.receivedSharesBtn", "Shared ({0})", recvCount)
+                : MusicBar.bundleOr("musicplayer.importShared", "Import Share");
+        TextButton importBtn = textBtn(importLabel, this::importSharedAlbumDialog);
+        if (recvCount > 0) importBtn.setColor(Pal.accent);
+        scopeActionBar.add(importBtn);
+    }
+
+    /** 重建多选批量操作栏（非多选态保持 0 高度不占空间） */
+    private void rebuildBatchBar() {
+        if (batchBar == null) return;
+        batchBar.clearChildren();
+        if (!multiSelectMode || isViewingPlaylist()) return;
+        batchBar.background(Styles.grayPanelDark);
+        batchBar.margin(4f, 6f, 4f, 6f);
+        batchBar.defaults().height(BTN_H - 2f).pad(2f);
+
+        arc.scene.ui.Label selLbl = new arc.scene.ui.Label(
+                bundleFormat("musicplayer.selectedCount", "Selected: {0}", multiSelected.size()),
+                Styles.outlineLabel);
+        selLbl.setColor(Pal.accent);
+        batchBar.add(selLbl).left().padRight(6f);
+
+        batchBar.add(textBtn(Core.bundle.get("musicplayer.selectAll"), () -> {
+            for (int i = 0; i < visibleSelectableHashes.size; i++) {
+                multiSelected.add(visibleSelectableHashes.get(i));
+            }
+            rebuildBatchBar();
+            rebuildRows();
+        }));
+        batchBar.add(textBtn(Core.bundle.get("musicplayer.selectNone"), () -> {
+            multiSelected.clear();
+            rebuildBatchBar();
+            rebuildRows();
+        }));
+        TextButton toPl = textBtn(MusicBar.bundleOr("musicplayer.addSelectedToPlaylist", "Add to Playlist"), () -> {
+            if (multiSelected.isEmpty()) {
+                showToast(MusicBar.bundleOr("musicplayer.selectAtLeastOne", "Select at least one track"));
+                return;
+            }
+            MusicPlayer.EnqueueResult res = MusicPlayer.addToPlaylist(multiSelected);
+            if (res.added > 0 || res.alreadyInPlaylist > 0) {
+                MusicPlayer.activatePlaylist(true);
+            }
+            showEnqueueToast(res);
+            exitMultiSelect();
+            rebuildScopeActionBar();
+            rebuildBatchBar();
+            rebuildRows();
+        });
+        toPl.setColor(Pal.accent);
+        batchBar.add(toPl);
+
+        batchBar.add(textBtn(MusicBar.bundleOr("musicplayer.addSelectedToAlbum", "Add to Album"), () -> {
+            if (multiSelected.isEmpty()) {
+                showToast(MusicBar.bundleOr("musicplayer.selectAtLeastOne", "Select at least one track"));
+                return;
+            }
+            batchAddToAlbumDialog();
+        }));
+
+        batchBar.add(textBtn(MusicBar.bundleOr("musicplayer.cancel", "Cancel"), () -> {
+            exitMultiSelect();
+            rebuildScopeActionBar();
+            rebuildBatchBar();
+            rebuildRows();
+        }));
+    }
+
+    private void showEnqueueToast(MusicPlayer.EnqueueResult res) {
+        if (res == null) return;
+        if (res.added > 0 && res.missing > 0) {
+            showToast(bundleFormat("musicplayer.enqueuePartial",
+                    "Added {0} to playlist ({1} missing skipped)", res.added, res.missing));
+        } else if (res.added > 0) {
+            showToast(bundleFormat("musicplayer.enqueueAdded",
+                    "Added {0} to playlist", res.added));
+        } else if (res.alreadyInPlaylist > 0) {
+            showToast(MusicBar.bundleOr("musicplayer.enqueueAllExists", "All available tracks are already in playlist"));
+        } else if (res.missing > 0) {
+            showToast(MusicBar.bundleOr("musicplayer.enqueueAllMissing", "All tracks are missing locally"));
+        } else {
+            showToast(MusicBar.bundleOr("musicplayer.albumEmpty", "No tracks in this album"));
+        }
+    }
+
+    /** 一键将当前自建专辑中的本地可用曲目按序加入播放列表 */
+    private void enqueueCurrentAlbumToPlaylist() {
+        if (!isViewingCustomAlbum()) return;
+        MusicPlayer.EnqueueResult res = MusicPlayer.addAlbumToPlaylist(filterAlbum, true);
+        showEnqueueToast(res);
+        rebuildScopeActionBar();
+        rebuildRows();
+    }
+
+    private void clearPlaylistConfirm() {
+        if (MusicPlayer.playlist().size == 0) return;
+        BaseDialog dlg = new BaseDialog(MusicBar.bundleOr("musicplayer.clearPlaylist", "Clear Playlist"));
+        dlg.cont.add(MusicBar.bundleOr("musicplayer.clearPlaylistConfirm", "Clear all tracks from playlist?")).pad(10f).row();
+        dlg.buttons.defaults().height(BTN_H).width(100f).pad(4f);
+        dlg.buttons.add(textBtn(Core.bundle.get("musicplayer.confirm"), () -> {
+            MusicPlayer.clearPlaylist();
+            dlg.hide();
+            rebuildScopeActionBar();
+            rebuildRows();
+        }));
+        dlg.buttons.add(textBtn(MusicBar.bundleOr("musicplayer.cancel", "Cancel"), dlg::hide));
+        dlg.closeOnBack();
+        dlg.show();
+    }
+
     private void updateCountLabel(int visible, int total, boolean filtered) {
-        lastCountTotal = total;
+        lastCountTotal = MusicPlayer.tracks().size;
+        lastPlaylistSize = MusicPlayer.playlist().size;
         if (countLbl == null) return;
+        if (isViewingPlaylist()) {
+            countLbl.setText("[gray]" + bundleFormat("musicplayer.playlistCount", "Playlist ({0})", visible) + "[]");
+            return;
+        }
         String txt = filtered
                 ? "[gray]" + bundleFormat("musicplayer.trackListFiltered", "Tracks ({0}/{1})", visible, total) + "[]"
                 : "[gray]" + bundleFormat("musicplayer.trackList", "Tracks ({0})", total) + "[]";
@@ -645,68 +941,169 @@ public class MusicPlayerDialog extends BaseDialog {
     private void rebuildRows() {
         if (trackTable == null) return;
         trackTable.clearChildren();
+        visibleSelectableHashes.clear();
         Seq<MusicTrack> tracks = MusicPlayer.tracks();
         int total = tracks.size;
         String ft = filterText == null ? "" : filterText.trim().toLowerCase();
-        boolean filtered = !ft.isEmpty() || filterAlbum != null;
+        int current = MusicPlayer.currentIndex();
+        lastCurrentIndex = current;
+        String currentHash = (current >= 0 && current < tracks.size) ? tracks.get(current).cacheHash : null;
+        float rowNameMaxPx = Math.max(Scl.scl(120f), Math.min(Scl.scl(340f), Core.graphics.getWidth() * 0.26f));
+
+        // 1) 播放列表视图（按歌单顺序展示，支持上下移与移出播放列表）
+        if (isViewingPlaylist()) {
+            Seq<String> pl = MusicPlayer.playlist();
+            int count = 0;
+            for (int pos = 0; pos < pl.size; pos++) {
+                final int rowPos = pos;
+                final String hash = pl.get(pos);
+                MusicTrack t = MusicPlayer.trackByHash(hash);
+                if (t == null) continue;
+                if (!ft.isEmpty() && (t.name == null || !t.name.toLowerCase().contains(ft))) continue;
+                count++;
+                boolean available = MusicPlayer.isTrackAvailableLocally(t);
+                boolean isCurrent = hash.equals(currentHash);
+                Table row = new Table();
+                if (isCurrent) row.background(Styles.grayPanel);
+                else if (count % 2 == 0) row.background(Styles.grayPanelDark);
+                row.defaults().pad(2f);
+
+                arc.scene.ui.Label idxLbl = new arc.scene.ui.Label((pos + 1) + ".", Styles.outlineLabel);
+                idxLbl.setColor(isCurrent ? Pal.accent : Color.gray);
+                row.add(idxLbl).width(28f).right().padRight(4f);
+
+                String safeName = MusicBar.escapeMarkup(t.name);
+                String missingTag = " [gray](" + MusicBar.bundleOr("musicplayer.missingLocal", "Missing locally") + ")[]";
+                String display = available
+                        ? (isCurrent ? "[accent]> " : "") + safeName + (isCurrent ? "[]" : "")
+                        : "[gray]" + safeName + "[]" + missingTag;
+                MusicBar.MarqueeLabel name = new MusicBar.MarqueeLabel(display, Styles.outlineLabel);
+                name.setColor(!available ? Color.gray : (isCurrent ? Pal.accent : Color.white));
+                name.maxPref = rowNameMaxPx;
+                final String missingName = t.name;
+                name.clicked(() -> {
+                    if (!MusicPlayer.isTrackAvailableLocally(t)) {
+                        showToast(bundleFormat("musicplayer.missingLocalToast", "Missing local audio: {0}", missingName));
+                        return;
+                    }
+                    int curIdx = MusicPlayer.indexOfHash(hash);
+                    if (curIdx >= 0) {
+                        MusicPlayer.setActiveAlbum(MusicPlayer.PLAYLIST_SCOPE);
+                        MusicPlayer.play(curIdx);
+                        rebuildRows();
+                    }
+                });
+                row.add(name).height(44f).growX().padRight(8f);
+
+                String typeLabel = (t.typeKey != null && !t.typeKey.isEmpty())
+                        ? MusicBar.bundleOr(t.typeKey, t.typeKey) : "?";
+                row.add("[gray](" + MusicBar.escapeMarkup(typeLabel) + ")[]")
+                        .width(80f).right().color(Color.gray);
+
+                arc.scene.ui.Label timeLbl = new arc.scene.ui.Label(available ? trackTimeText(t) : "--:--", Styles.outlineLabel);
+                timeLbl.setColor(available ? Color.gray : Color.darkGray);
+                row.add(timeLbl).width(56f).right();
+
+                ImageButton upBtn = new ImageButton(Icon.up, Styles.cleari);
+                upBtn.resizeImage(15f);
+                upBtn.setDisabled(pos == 0 || !ft.isEmpty());
+                upBtn.addListener(new Tooltip(tbl -> tbl.background(Styles.black6).margin(4f).add(MusicBar.bundleOr("musicplayer.moveUp", "Move Up"))));
+                upBtn.clicked(() -> {
+                    if (MusicPlayer.movePlaylistItem(rowPos, rowPos - 1)) rebuildRows();
+                });
+                row.add(upBtn).size(28f).padLeft(2f);
+
+                ImageButton downBtn = new ImageButton(Icon.down, Styles.cleari);
+                downBtn.resizeImage(15f);
+                downBtn.setDisabled(pos == pl.size - 1 || !ft.isEmpty());
+                downBtn.addListener(new Tooltip(tbl -> tbl.background(Styles.black6).margin(4f).add(MusicBar.bundleOr("musicplayer.moveDown", "Move Down"))));
+                downBtn.clicked(() -> {
+                    if (MusicPlayer.movePlaylistItem(rowPos, rowPos + 1)) rebuildRows();
+                });
+                row.add(downBtn).size(28f);
+
+                ImageButton remBtn = new ImageButton(Icon.cancel, Styles.cleari);
+                remBtn.resizeImage(16f);
+                remBtn.addListener(new Tooltip(tbl -> tbl.background(Styles.black6).margin(4f).add(MusicBar.bundleOr("musicplayer.removeFromPlaylist", "Remove from Playlist"))));
+                remBtn.clicked(() -> {
+                    MusicPlayer.removeFromPlaylistAt(rowPos);
+                    rebuildScopeActionBar();
+                    rebuildRows();
+                });
+                row.add(remBtn).size(32f).padLeft(2f);
+
+                trackTable.add(row).growX().row();
+            }
+            updateCountLabel(count, pl.size, !ft.isEmpty());
+            if (count == 0) {
+                String msg = !ft.isEmpty()
+                        ? bundleFormat("musicplayer.noMatch", "No match: {0}", MusicBar.escapeMarkup(ft))
+                        : MusicBar.bundleOr("musicplayer.playlistEmptyHint", "Playlist is empty. Multi-select tracks or add an album.");
+                trackTable.add(msg).color(Color.lightGray).pad(10f);
+            }
+            return;
+        }
+
+        // 2) 自定义专辑视图（支持保留并灰显分享专辑中本地缺失的曲目，自动重匹配新导入/缓存的本地音频）
+        if (isViewingCustomAlbum()) {
+            MusicPlayer.Album album = MusicPlayer.findAlbum(filterAlbum);
+            if (album == null) {
+                filterAlbum = null;
+                rebuildScopeActionBar();
+            } else {
+                MusicPlayer.reconcileAlbumRefs(album);
+                if (album.sharedBy != null && !album.sharedBy.isEmpty()) {
+                    arc.scene.ui.Label sharedLbl = new arc.scene.ui.Label(
+                            bundleFormat("musicplayer.sharedFromBanner", "Shared by {0}", MusicBar.escapeMarkup(album.sharedBy)),
+                            Styles.defaultLabel);
+                    sharedLbl.setColor(Color.lightGray);
+                    trackTable.add(sharedLbl).left().pad(4f, 6f, 4f, 6f).row();
+                }
+                int count = 0;
+                int missingCount = 0;
+                for (int i = 0; i < album.hashes.size; i++) {
+                    final String hash = album.hashes.get(i);
+                    MusicTrack t = MusicPlayer.trackByHash(hash);
+                    if (t != null) {
+                        if (!ft.isEmpty() && (t.name == null || !t.name.toLowerCase().contains(ft))) continue;
+                        count++;
+                        boolean available = MusicPlayer.isTrackAvailableLocally(t);
+                        if (!available) missingCount++;
+                        addLibraryTrackRow(t, hash, available, hash.equals(currentHash), count, rowNameMaxPx, true);
+                    } else {
+                        MusicAlbumShare.TrackRef ref = album.findRef(hash);
+                        String rawName = (ref != null && ref.name != null && !ref.name.isEmpty()) ? ref.name : hash;
+                        if (!ft.isEmpty() && !rawName.toLowerCase().contains(ft)) continue;
+                        count++;
+                        missingCount++;
+                        addMissingAlbumRefRow(album.name, hash, ref, rawName, count, rowNameMaxPx);
+                    }
+                }
+                updateCountLabel(count, album.hashes.size, !ft.isEmpty() || missingCount > 0);
+                if (count == 0) {
+                    String msg = !ft.isEmpty()
+                            ? bundleFormat("musicplayer.noMatch", "No match: {0}", MusicBar.escapeMarkup(ft))
+                            : Core.bundle.get("musicplayer.albumEmpty");
+                    trackTable.add(msg).color(Color.lightGray).pad(10f);
+                }
+                return;
+            }
+        }
+
+        // 3) 全部曲目视图
+        boolean filtered = !ft.isEmpty();
         if (total == 0) {
             updateCountLabel(0, 0, filtered);
             trackTable.add(Core.bundle.get("musicplayer.empty")).color(Color.lightGray).pad(10f);
             return;
         }
-        int current = MusicPlayer.currentIndex();
-        float rowNameMaxPx = Math.max(Scl.scl(120f), Math.min(Scl.scl(360f), Core.graphics.getWidth() * 0.28f));
-        // 过滤：仅显示当前激活专辑内的曲目（filterAlbum != null 时）
         int count = 0;
         for (int i = 0; i < tracks.size; i++) {
             MusicTrack t = tracks.get(i);
-            if (filterAlbum != null && !isInAlbum(filterAlbum, t.cacheHash)) continue;
             if (!ft.isEmpty() && (t.name == null || !t.name.toLowerCase().contains(ft))) continue;
             count++;
-            final String hash = t.cacheHash;
-            boolean isCurrent = current == i;
-            Table row = new Table();
-            if (isCurrent) row.background(Styles.grayPanel);
-            else if (count % 2 == 0) row.background(Styles.grayPanelDark);
-            row.defaults().pad(2f);
-            // 曲名（滚动循环显示 + 固定宽上限）→ 长名自动滚动、不撑宽按钮破坏对齐与行结构
-            String safeName = MusicBar.escapeMarkup(t.name);
-            MusicBar.MarqueeLabel name = new MusicBar.MarqueeLabel(
-                    (isCurrent ? "[accent]> " : "") + safeName + (isCurrent ? "[]" : ""), Styles.outlineLabel);
-            name.setColor(isCurrent ? Pal.accent : Color.white);
-            name.maxPref = rowNameMaxPx;
-            name.clicked(() -> {
-                int curIdx = MusicPlayer.indexOfHash(hash);
-                if (curIdx >= 0) {
-                    MusicPlayer.play(curIdx);
-                    rebuildRows();
-                }
-            });
-            row.add(name).height(44f).growX().padRight(10f);
-            // 类型标签独立固定宽列，右对齐 —— 与曲名分离，列宽稳定不致长名挤压
-            String typeLabel = (t.typeKey != null && !t.typeKey.isEmpty())
-                    ? MusicBar.bundleOr(t.typeKey, t.typeKey) : "?";
-            row.add("[gray](" + MusicBar.escapeMarkup(typeLabel) + ")[]")
-                    .width(88f).right().color(Color.gray);
-            // 音频信息：时长 / 文件大小分列固定宽右对齐，各行严格对齐
-            arc.scene.ui.Label timeLbl = new arc.scene.ui.Label(trackTimeText(t), Styles.outlineLabel);
-            timeLbl.setColor(Color.gray);
-            row.add(timeLbl).width(58f).right();
-            arc.scene.ui.Label sizeLbl = new arc.scene.ui.Label(trackSizeText(t), Styles.outlineLabel);
-            sizeLbl.setColor(Color.gray);
-            row.add(sizeLbl).width(66f).right().padLeft(6f);
-            // 专辑归属按钮：点击弹出「加入/移出专辑」菜单
-            ImageButton albumBtn = new ImageButton(Icon.folder, Styles.cleari);
-            albumBtn.resizeImage(16f);
-            albumBtn.addListener(new Tooltip(tbl -> tbl.background(Styles.black6).margin(4f).add(MusicBar.bundleOr("musicplayer.album", "Album"))));
-            albumBtn.clicked(() -> albumAssignDialog(hash));
-            row.add(albumBtn).size(32f).padLeft(4f);
-            ImageButton del = new ImageButton(Icon.trash, Styles.cleari);
-            del.resizeImage(18f);
-            del.addListener(new Tooltip(tbl -> tbl.background(Styles.black6).margin(4f).add(MusicBar.bundleOr("musicplayer.delete", "Delete"))));
-            del.clicked(() -> removeTrack(hash));
-            row.add(del).size(36f).padLeft(4f);
-            trackTable.add(row).growX().row();
+            boolean available = MusicPlayer.isTrackAvailableLocally(t);
+            addLibraryTrackRow(t, t.cacheHash, available, current == i, count, rowNameMaxPx, false);
         }
         updateCountLabel(count, total, filtered);
         if (count == 0) {
@@ -717,8 +1114,166 @@ public class MusicPlayerDialog extends BaseDialog {
         }
     }
 
+    /** 渲染一条曲库行（全部曲目或专辑内已存在曲库条目）；本地缺失时整体灰显并禁止播放 */
+    private void addLibraryTrackRow(MusicTrack t, String hash, boolean available, boolean isCurrent,
+                                    int rowIndex, float rowNameMaxPx, boolean inAlbumView) {
+        if (available) visibleSelectableHashes.add(hash);
+        Table row = new Table();
+        if (isCurrent && available) row.background(Styles.grayPanel);
+        else if (rowIndex % 2 == 0) row.background(Styles.grayPanelDark);
+        row.defaults().pad(2f);
+
+        if (multiSelectMode) {
+            CheckBox cb = new CheckBox("");
+            cb.setChecked(available && multiSelected.contains(hash));
+            cb.setDisabled(!available);
+            if (!available) cb.setColor(Color.gray);
+            cb.changed(() -> {
+                if (!available) {
+                    cb.setChecked(false);
+                    return;
+                }
+                if (cb.isChecked()) multiSelected.add(hash);
+                else multiSelected.remove(hash);
+                rebuildBatchBar();
+            });
+            row.add(cb).size(30f).padRight(2f);
+        }
+
+        String safeName = MusicBar.escapeMarkup(t.name);
+        String displayName;
+        if (!available) {
+            displayName = "[gray]" + safeName + " (" + MusicBar.bundleOr("musicplayer.missingLocal", "Missing locally") + ")[]";
+        } else {
+            displayName = (isCurrent ? "[accent]> " : "") + safeName + (isCurrent ? "[]" : "");
+        }
+        MusicBar.MarqueeLabel name = new MusicBar.MarqueeLabel(displayName, Styles.outlineLabel);
+        name.setColor(!available ? Color.gray : (isCurrent ? Pal.accent : Color.white));
+        name.maxPref = rowNameMaxPx;
+        name.clicked(() -> {
+            if (multiSelectMode) {
+                if (!available) {
+                    showToast(bundleFormat("musicplayer.missingLocalToast", "Missing local audio: {0}", t.name));
+                    return;
+                }
+                if (multiSelected.contains(hash)) multiSelected.remove(hash);
+                else multiSelected.add(hash);
+                rebuildBatchBar();
+                rebuildRows();
+                return;
+            }
+            if (!MusicPlayer.isTrackAvailableLocally(t)) {
+                showToast(bundleFormat("musicplayer.missingLocalToast", "Missing local audio: {0}", t.name));
+                return;
+            }
+            int curIdx = MusicPlayer.indexOfHash(hash);
+            if (curIdx >= 0) {
+                if (inAlbumView && isViewingCustomAlbum()) {
+                    MusicPlayer.setActiveAlbum(filterAlbum);
+                }
+                MusicPlayer.play(curIdx);
+                rebuildRows();
+            }
+        });
+        row.add(name).height(44f).growX().padRight(8f);
+
+        String typeLabel = (t.typeKey != null && !t.typeKey.isEmpty())
+                ? MusicBar.bundleOr(t.typeKey, t.typeKey) : "?";
+        row.add("[gray](" + MusicBar.escapeMarkup(typeLabel) + ")[]")
+                .width(82f).right().color(Color.gray);
+
+        arc.scene.ui.Label timeLbl = new arc.scene.ui.Label(available ? trackTimeText(t) : "--:--", Styles.outlineLabel);
+        timeLbl.setColor(available ? Color.gray : Color.darkGray);
+        row.add(timeLbl).width(56f).right();
+
+        arc.scene.ui.Label sizeLbl = new arc.scene.ui.Label(available ? trackSizeText(t) : "--", Styles.outlineLabel);
+        sizeLbl.setColor(available ? Color.gray : Color.darkGray);
+        row.add(sizeLbl).width(62f).right().padLeft(4f);
+
+        // 快捷加入/移出播放列表按钮
+        boolean inPl = MusicPlayer.isInPlaylist(hash);
+        ImageButton plToggle = new ImageButton(inPl ? Icon.list : Icon.add, Styles.cleari);
+        plToggle.resizeImage(15f);
+        plToggle.setDisabled(!available);
+        plToggle.getImage().setColor(!available ? Color.darkGray : (inPl ? Pal.accent : Color.lightGray));
+        plToggle.addListener(new Tooltip(tbl -> tbl.background(Styles.black6).margin(4f).add(
+                inPl ? MusicBar.bundleOr("musicplayer.removeFromPlaylist", "Remove from Playlist")
+                     : MusicBar.bundleOr("musicplayer.addToPlaylist", "Add to Playlist"))));
+        plToggle.clicked(() -> {
+            if (!available) return;
+            if (MusicPlayer.isInPlaylist(hash)) {
+                MusicPlayer.removeFromPlaylist(hash);
+            } else {
+                MusicPlayer.addToPlaylist(hash);
+            }
+            rebuildRows();
+        });
+        row.add(plToggle).size(30f).padLeft(4f);
+
+        // 专辑归属按钮：点击弹出「加入/移出专辑」菜单
+        ImageButton albumBtn = new ImageButton(Icon.folder, Styles.cleari);
+        albumBtn.resizeImage(16f);
+        albumBtn.addListener(new Tooltip(tbl -> tbl.background(Styles.black6).margin(4f).add(MusicBar.bundleOr("musicplayer.album", "Album"))));
+        albumBtn.clicked(() -> albumAssignDialog(hash));
+        row.add(albumBtn).size(30f).padLeft(2f);
+
+        ImageButton del = new ImageButton(Icon.trash, Styles.cleari);
+        del.resizeImage(17f);
+        del.addListener(new Tooltip(tbl -> tbl.background(Styles.black6).margin(4f).add(MusicBar.bundleOr("musicplayer.delete", "Delete"))));
+        del.clicked(() -> removeTrack(hash));
+        row.add(del).size(32f).padLeft(2f);
+
+        trackTable.add(row).growX().row();
+    }
+
+    /** 渲染分享专辑中“本地无此音乐”的灰色占位行（点击提示缺少的文件名，不可播放，可从专辑移出） */
+    private void addMissingAlbumRefRow(String albumName, String hash, MusicAlbumShare.TrackRef ref,
+                                       String rawName, int rowIndex, float rowNameMaxPx) {
+        Table row = new Table();
+        if (rowIndex % 2 == 0) row.background(Styles.grayPanelDark);
+        row.defaults().pad(2f);
+
+        if (multiSelectMode) {
+            row.add().size(30f).padRight(2f);
+        }
+
+        String safeName = MusicBar.escapeMarkup(rawName);
+        MusicBar.MarqueeLabel name = new MusicBar.MarqueeLabel("[gray]" + safeName + "[]", Styles.outlineLabel);
+        name.setColor(Color.gray);
+        name.maxPref = rowNameMaxPx;
+        final String hintFile = (ref != null && ref.fileName != null && !ref.fileName.isEmpty()) ? ref.fileName : rawName;
+        name.clicked(() -> showToast(bundleFormat("musicplayer.missingLocalToast", "Missing local audio: {0}", hintFile)));
+        row.add(name).height(44f).growX().padRight(8f);
+
+        String missingLabel = MusicBar.bundleOr("musicplayer.missingLocal", "Missing locally");
+        row.add("[gray](" + MusicBar.escapeMarkup(missingLabel) + ")[]")
+                .width(106f).right().color(Color.gray);
+
+        arc.scene.ui.Label timeLbl = new arc.scene.ui.Label("--:--", Styles.outlineLabel);
+        timeLbl.setColor(Color.darkGray);
+        row.add(timeLbl).width(56f).right();
+
+        arc.scene.ui.Label sizeLbl = new arc.scene.ui.Label("--", Styles.outlineLabel);
+        sizeLbl.setColor(Color.darkGray);
+        row.add(sizeLbl).width(62f).right().padLeft(4f);
+
+        ImageButton rem = new ImageButton(Icon.cancel, Styles.cleari);
+        rem.resizeImage(16f);
+        rem.getImage().setColor(Color.gray);
+        rem.addListener(new Tooltip(tbl -> tbl.background(Styles.black6).margin(4f).add(
+                MusicBar.bundleOr("musicplayer.removeFromAlbum", "Remove from Album"))));
+        rem.clicked(() -> {
+            MusicPlayer.removeTrackHashFromAlbum(albumName, hash);
+            rebuildRows();
+        });
+        row.add(rem).size(32f).padLeft(4f);
+
+        trackTable.add(row).growX().row();
+    }
+
     /** 判断某曲目 hash 是否属于指定专辑 */
     private static boolean isInAlbum(String albumName, String hash) {
+        if (albumName == null || MusicPlayer.PLAYLIST_SCOPE.equals(albumName)) return false;
         for (MusicPlayer.Album a : MusicPlayer.albums()) {
             if (albumName.equals(a.name) && a.hashes.contains(hash)) return true;
         }
@@ -743,7 +1298,13 @@ public class MusicPlayerDialog extends BaseDialog {
             MusicTrack t = snapshot.get(i);
             checked[i] = isInAlbum(albumName, t.cacheHash);
             final int idx = i;
-            CheckBox cb = new CheckBox(MusicBar.escapeMarkup(t.name == null ? "?" : t.name));
+            boolean avail = MusicPlayer.isTrackAvailableLocally(t);
+            String label = MusicBar.escapeMarkup(t.name == null ? "?" : t.name);
+            if (!avail) {
+                label = "[gray]" + label + " (" + MusicBar.bundleOr("musicplayer.missingLocal", "Missing locally") + ")[]";
+            }
+            CheckBox cb = new CheckBox(label);
+            if (!avail) cb.setColor(Color.gray);
             cb.setChecked(checked[i]);
             cb.changed(() -> checked[idx] = cb.isChecked());
             boxes.add(cb);
@@ -816,10 +1377,10 @@ public class MusicPlayerDialog extends BaseDialog {
         dlg.show();
     }
 
-    /** 删除当前正在筛选的专辑（仅 filterAlbum 非空时可删，带二次确认） */
+    /** 删除当前正在筛选的自定义专辑（带二次确认） */
     private void deleteCurrentAlbum() {
+        if (!isViewingCustomAlbum()) return;
         final String targetAlbum = filterAlbum;
-        if (targetAlbum == null) return;
         BaseDialog dlg = new BaseDialog(MusicBar.bundleOr("musicplayer.deleteAlbum", "Delete Album"));
         String q = bundleFormat("musicplayer.deleteAlbumConfirm",
                 "Delete album \"{0}\"?", MusicBar.escapeMarkup(targetAlbum));
@@ -834,6 +1395,7 @@ public class MusicPlayerDialog extends BaseDialog {
                 }
             }
             if (targetAlbum.equals(filterAlbum)) filterAlbum = null;
+            exitMultiSelect();
             dlg.hide();
             rebuild();
         }));
@@ -842,26 +1404,557 @@ public class MusicPlayerDialog extends BaseDialog {
         dlg.show();
     }
 
-    /** 新建专辑弹窗：输入名称创建 */
+    /** 新建自建专辑弹窗：输入名称并可直接多选初始曲目，支持“创建”或“创建并一键加入播放列表” */
     private void newAlbumDialog() {
         BaseDialog dlg = new BaseDialog(Core.bundle.get("musicplayer.newAlbum"));
-        TextField field = new TextField();
-        field.setMessageText(Core.bundle.get("musicplayer.albumName"));
-        dlg.cont.add(field).growX().pad(10f).row();
-        TextButton create = textBtn(Core.bundle.get("musicplayer.confirm"), null);
-        create.clicked(() -> {
-            String name = field.getText().trim();
-            if (name.length() > MusicPlayer.MAX_ALBUM_NAME_LENGTH) name = name.substring(0, MusicPlayer.MAX_ALBUM_NAME_LENGTH);
-            if (!name.isEmpty()) {
-                MusicPlayer.addAlbum(name);
-                filterAlbum = name;
-                rebuild();
+        final Seq<MusicTrack> snapshot = new Seq<>(MusicPlayer.tracks());
+        final LinkedHashSet<String> picked = new LinkedHashSet<>();
+        final String[] searchQ = {""};
+
+        float scl = Math.max(0.5f, Scl.scl(1f));
+        float paneW = Math.min(540f, Math.max(320f, Core.graphics.getWidth() / scl - 80f));
+
+        TextField nameField = new TextField();
+        nameField.setMessageText(Core.bundle.get("musicplayer.albumName"));
+        dlg.cont.add(nameField).width(paneW).height(BTN_H).pad(6f, 6f, 4f, 6f).row();
+
+        final arc.scene.ui.Label errLbl = new arc.scene.ui.Label(
+                MusicBar.bundleOr("musicplayer.albumNameEmpty", "Please enter an album name"), Styles.defaultLabel);
+        errLbl.setColor(Color.scarlet);
+        errLbl.visible = false;
+        nameField.changed(() -> errLbl.visible = false);
+        dlg.cont.add(errLbl).width(paneW).left().padBottom(2f).row();
+
+        TextField searchField = new TextField("");
+        searchField.setMessageText(MusicBar.bundleOr("musicplayer.search", "Search tracks"));
+        Table list = new Table();
+        list.top().left();
+        list.defaults().pad(2f).left();
+        final Seq<String> visibleHashes = new Seq<>();
+
+        final Runnable[] refresh = new Runnable[1];
+        refresh[0] = () -> {
+            list.clearChildren();
+            visibleHashes.clear();
+            String q = searchQ[0] == null ? "" : searchQ[0].trim().toLowerCase();
+            int shown = 0;
+            for (int i = 0; i < snapshot.size; i++) {
+                MusicTrack t = snapshot.get(i);
+                if (!q.isEmpty() && (t.name == null || !t.name.toLowerCase().contains(q))) continue;
+                shown++;
+                boolean avail = MusicPlayer.isTrackAvailableLocally(t);
+                final String h = t.cacheHash;
+                String label = MusicBar.escapeMarkup(t.name == null ? "?" : t.name);
+                if (!avail) {
+                    label = "[gray]" + label + " (" + MusicBar.bundleOr("musicplayer.missingLocal", "Missing locally") + ")[]";
+                }
+                CheckBox cb = new CheckBox(label);
+                cb.left();
+                cb.getLabel().setWrap(false);
+                cb.getLabel().setEllipsis(true);
+                cb.getLabelCell().minWidth(0f).growX();
+                cb.setChecked(picked.contains(h));
+                if (!avail) {
+                    cb.setDisabled(true);
+                    cb.setColor(Color.gray);
+                } else {
+                    visibleHashes.add(h);
+                    cb.changed(() -> {
+                        if (cb.isChecked()) picked.add(h);
+                        else picked.remove(h);
+                    });
+                }
+                list.add(cb).growX().minWidth(0f).height(30f).row();
+            }
+            if (shown == 0) {
+                list.add(Core.bundle.get("musicplayer.empty")).color(Color.lightGray).pad(8f).row();
+            }
+        };
+        searchField.changed(() -> {
+            searchQ[0] = searchField.getText();
+            refresh[0].run();
+        });
+
+        dlg.cont.table(sRow -> {
+            sRow.image(Icon.zoom).size(14f).padRight(4f);
+            sRow.add(searchField).growX().height(32f);
+            sRow.add(textBtn(Core.bundle.get("musicplayer.selectAll"), () -> {
+                for (int i = 0; i < visibleHashes.size; i++) picked.add(visibleHashes.get(i));
+                refresh[0].run();
+            })).width(80f).height(32f).padLeft(4f);
+            sRow.add(textBtn(Core.bundle.get("musicplayer.selectNone"), () -> {
+                picked.clear();
+                refresh[0].run();
+            })).width(80f).height(32f).padLeft(4f);
+        }).width(paneW).padBottom(4f).row();
+
+        ScrollPane pane = new ScrollPane(list, Styles.defaultPane);
+        pane.setScrollingDisabled(true, false);
+        pane.setFadeScrollBars(false);
+        dlg.cont.add(pane).width(paneW).height(260f).padBottom(4f).row();
+        refresh[0].run();
+
+        final arc.func.Cons<Boolean> doCreate = enqueue -> {
+            String name = nameField.getText().trim();
+            if (name.length() > MusicPlayer.MAX_ALBUM_NAME_LENGTH) {
+                name = name.substring(0, MusicPlayer.MAX_ALBUM_NAME_LENGTH);
+            }
+            if (name.isEmpty()) {
+                errLbl.visible = true;
+                return;
+            }
+            MusicPlayer.Album created = MusicPlayer.createAlbumWithTracks(name, picked);
+            if (created == null) {
+                errLbl.visible = true;
+                return;
+            }
+            filterAlbum = created.name;
+            if (enqueue) {
+                MusicPlayer.EnqueueResult res = MusicPlayer.addAlbumToPlaylist(created.name, true);
+                showEnqueueToast(res);
             }
             dlg.hide();
+            rebuild();
+        };
+
+        dlg.buttons.defaults().height(BTN_H).pad(4f);
+        dlg.buttons.add(textBtn(Core.bundle.get("musicplayer.confirm"), () -> doCreate.get(false))).width(110f);
+        TextButton createAndEnqueue = textBtn(
+                MusicBar.bundleOr("musicplayer.createAndEnqueue", "Create & Queue"),
+                () -> doCreate.get(true));
+        createAndEnqueue.setColor(Pal.accent);
+        dlg.buttons.add(createAndEnqueue).width(160f);
+        dlg.buttons.add(textBtn(MusicBar.bundleOr("musicplayer.cancel", "Cancel"), dlg::hide)).width(100f);
+        dlg.closeOnBack();
+        dlg.show();
+    }
+
+    /** 播放列表多选加歌弹窗：从曲库批量勾选多首曲目加入播放列表 */
+    private void playlistPickTracksDialog() {
+        final Seq<MusicTrack> snapshot = new Seq<>(MusicPlayer.tracks());
+        final LinkedHashSet<String> picked = new LinkedHashSet<>();
+        final String[] searchQ = {""};
+
+        BaseDialog dlg = new BaseDialog(MusicBar.bundleOr("musicplayer.multiAddToPlaylist", "Multi-Add to Playlist"));
+        float scl = Math.max(0.5f, Scl.scl(1f));
+        float paneW = Math.min(540f, Math.max(320f, Core.graphics.getWidth() / scl - 80f));
+
+        TextField searchField = new TextField("");
+        searchField.setMessageText(MusicBar.bundleOr("musicplayer.search", "Search tracks"));
+        Table list = new Table();
+        list.top().left();
+        list.defaults().pad(2f).left();
+        final Seq<String> visibleHashes = new Seq<>();
+
+        final Runnable[] refresh = new Runnable[1];
+        refresh[0] = () -> {
+            list.clearChildren();
+            visibleHashes.clear();
+            String q = searchQ[0] == null ? "" : searchQ[0].trim().toLowerCase();
+            int shown = 0;
+            for (int i = 0; i < snapshot.size; i++) {
+                MusicTrack t = snapshot.get(i);
+                if (!q.isEmpty() && (t.name == null || !t.name.toLowerCase().contains(q))) continue;
+                shown++;
+                boolean avail = MusicPlayer.isTrackAvailableLocally(t);
+                boolean inPl = MusicPlayer.isInPlaylist(t.cacheHash);
+                final String h = t.cacheHash;
+                String label = MusicBar.escapeMarkup(t.name == null ? "?" : t.name);
+                if (!avail) {
+                    label = "[gray]" + label + " (" + MusicBar.bundleOr("musicplayer.missingLocal", "Missing locally") + ")[]";
+                } else if (inPl) {
+                    label = label + " [accent](" + MusicBar.bundleOr("musicplayer.inPlaylistTag", "In playlist") + ")[]";
+                }
+                CheckBox cb = new CheckBox(label);
+                cb.left();
+                cb.getLabel().setWrap(false);
+                cb.getLabel().setEllipsis(true);
+                cb.getLabelCell().minWidth(0f).growX();
+                cb.setChecked(picked.contains(h));
+                if (!avail) {
+                    cb.setDisabled(true);
+                    cb.setColor(Color.gray);
+                } else {
+                    visibleHashes.add(h);
+                    cb.changed(() -> {
+                        if (cb.isChecked()) picked.add(h);
+                        else picked.remove(h);
+                    });
+                }
+                list.add(cb).growX().minWidth(0f).height(30f).row();
+            }
+            if (shown == 0) {
+                list.add(Core.bundle.get("musicplayer.empty")).color(Color.lightGray).pad(8f).row();
+            }
+        };
+        searchField.changed(() -> {
+            searchQ[0] = searchField.getText();
+            refresh[0].run();
         });
+
+        dlg.cont.table(sRow -> {
+            sRow.image(Icon.zoom).size(14f).padRight(4f);
+            sRow.add(searchField).growX().height(32f);
+            sRow.add(textBtn(Core.bundle.get("musicplayer.selectAll"), () -> {
+                for (int i = 0; i < visibleHashes.size; i++) picked.add(visibleHashes.get(i));
+                refresh[0].run();
+            })).width(80f).height(32f).padLeft(4f);
+            sRow.add(textBtn(Core.bundle.get("musicplayer.selectNone"), () -> {
+                picked.clear();
+                refresh[0].run();
+            })).width(80f).height(32f).padLeft(4f);
+        }).width(paneW).padBottom(4f).row();
+
+        ScrollPane pane = new ScrollPane(list, Styles.defaultPane);
+        pane.setScrollingDisabled(true, false);
+        pane.setFadeScrollBars(false);
+        dlg.cont.add(pane).width(paneW).height(300f).padBottom(4f).row();
+        refresh[0].run();
+
         dlg.buttons.defaults().height(BTN_H).width(120f).pad(4f);
-        dlg.buttons.add(create);
+        dlg.buttons.add(textBtn(Core.bundle.get("musicplayer.confirm"), () -> {
+            if (!picked.isEmpty()) {
+                MusicPlayer.EnqueueResult res = MusicPlayer.addToPlaylist(picked);
+                if (res.added > 0 || res.alreadyInPlaylist > 0) {
+                    MusicPlayer.activatePlaylist(true);
+                }
+                showEnqueueToast(res);
+            }
+            dlg.hide();
+            rebuildScopeActionBar();
+            rebuildRows();
+        }));
         dlg.buttons.add(textBtn(MusicBar.bundleOr("musicplayer.cancel", "Cancel"), dlg::hide));
+        dlg.closeOnBack();
+        dlg.show();
+    }
+
+    /** 将多选的曲目批量加入已有专辑或新建专辑 */
+    private void batchAddToAlbumDialog() {
+        final LinkedHashSet<String> hashes = new LinkedHashSet<>(multiSelected);
+        if (hashes.isEmpty()) return;
+        BaseDialog dlg = new BaseDialog(MusicBar.bundleOr("musicplayer.addSelectedToAlbum", "Add to Album"));
+        float scl = Math.max(0.5f, Scl.scl(1f));
+        float paneW = Math.min(460f, Math.max(300f, Core.graphics.getWidth() / scl - 80f));
+
+        TextField newName = new TextField();
+        newName.setMessageText(Core.bundle.get("musicplayer.albumName"));
+        dlg.cont.table(r -> {
+            r.add(newName).growX().height(BTN_H);
+            r.add(textBtn(MusicBar.bundleOr("musicplayer.newAndAdd", "Create & Add"), () -> {
+                String n = newName.getText().trim();
+                if (n.length() > MusicPlayer.MAX_ALBUM_NAME_LENGTH) n = n.substring(0, MusicPlayer.MAX_ALBUM_NAME_LENGTH);
+                if (n.isEmpty()) return;
+                MusicPlayer.Album a = MusicPlayer.createAlbumWithTracks(n, hashes);
+                if (a != null) {
+                    showToast(bundleFormat("musicplayer.batchAddedToAlbum", "Added {0} tracks to \"{1}\"", hashes.size(), a.name));
+                    exitMultiSelect();
+                    filterAlbum = a.name;
+                    dlg.hide();
+                    rebuild();
+                }
+            })).width(120f).height(BTN_H).padLeft(4f);
+        }).width(paneW).pad(6f).row();
+
+        Table list = new Table();
+        list.top();
+        Seq<MusicPlayer.Album> albums = MusicPlayer.albums();
+        if (albums.size == 0) {
+            list.add(Core.bundle.get("musicplayer.noAlbum")).color(Color.lightGray).pad(8f).row();
+        }
+        for (int i = 0; i < albums.size; i++) {
+            final String albumName = albums.get(i).name;
+            TextButton b = textBtn(MusicBar.escapeMarkup(albumName), () -> {
+                for (String h : hashes) {
+                    MusicPlayer.addTrackHashToAlbum(albumName, h);
+                }
+                showToast(bundleFormat("musicplayer.batchAddedToAlbum", "Added {0} tracks to \"{1}\"", hashes.size(), albumName));
+                exitMultiSelect();
+                dlg.hide();
+                rebuildScopeActionBar();
+                rebuildBatchBar();
+                rebuildRows();
+            });
+            b.getLabel().setEllipsis(true);
+            list.add(b).growX().height(BTN_H).pad(2f).row();
+        }
+        ScrollPane pane = new ScrollPane(list, Styles.defaultPane);
+        pane.setScrollingDisabled(true, false);
+        dlg.cont.add(pane).width(paneW).height(200f).pad(4f).row();
+        dlg.buttons.add(textBtn(MusicBar.bundleOr("musicplayer.cancel", "Cancel"), dlg::hide)).width(120f).height(BTN_H);
+        dlg.closeOnBack();
+        dlg.show();
+    }
+
+    /** 分享专辑弹窗：支持复制分享码与向同局联机玩家实时广播 */
+    private void shareAlbumDialog(String albumName) {
+        MusicPlayer.Album album = MusicPlayer.findAlbum(albumName);
+        if (album == null) return;
+        MusicPlayer.reconcileAlbumRefs(album);
+        MusicAlbumShare.SharedAlbum shared = MusicPlayer.buildSharedAlbum(albumName);
+        if (shared == null || shared.tracks.isEmpty()) {
+            showToast(MusicBar.bundleOr("musicplayer.shareAlbumEmpty", "Album has no tracks to share"));
+            return;
+        }
+        BaseDialog dlg = new BaseDialog(MusicBar.bundleOr("musicplayer.shareAlbum", "Share Album"));
+        float scl = Math.max(0.5f, Scl.scl(1f));
+        float paneW = Math.min(540f, Math.max(320f, Core.graphics.getWidth() / scl - 80f));
+
+        dlg.cont.add("[accent]" + MusicBar.escapeMarkup(shared.name) + "[]  [gray]("
+                + bundleFormat("musicplayer.trackCountSimple", "{0} tracks", shared.tracks.size()) + ")[]")
+                .width(paneW).left().pad(4f).row();
+        arc.scene.ui.Label hint = new arc.scene.ui.Label(
+                MusicBar.bundleOr("musicplayer.shareAlbumHint",
+                        "Local audio paths are never shared. Receivers without matching local music will see those tracks grayed out."),
+                Styles.defaultLabel);
+        hint.setColor(Color.lightGray);
+        hint.setWrap(true);
+        dlg.cont.add(hint).width(paneW).left().pad(2f, 4f, 6f, 4f).row();
+
+        Table preview = new Table();
+        preview.top().left();
+        preview.defaults().pad(2f).left();
+        for (int i = 0; i < shared.tracks.size(); i++) {
+            MusicAlbumShare.TrackRef ref = shared.tracks.get(i);
+            boolean avail = MusicPlayer.isRefAvailableLocally(ref);
+            String line = (i + 1) + ". " + MusicBar.escapeMarkup(ref.name);
+            if (!avail) {
+                line = "[gray]" + line + " (" + MusicBar.bundleOr("musicplayer.missingLocal", "Missing locally") + ")[]";
+            }
+            arc.scene.ui.Label lbl = new arc.scene.ui.Label(line, Styles.outlineLabel);
+            lbl.setColor(avail ? Color.white : Color.gray);
+            lbl.setEllipsis(true);
+            preview.add(lbl).width(paneW - 24f).left().row();
+        }
+        ScrollPane pane = new ScrollPane(preview, Styles.defaultPane);
+        pane.setScrollingDisabled(true, false);
+        pane.setFadeScrollBars(false);
+        dlg.cont.add(pane).width(paneW).height(220f).padBottom(6f).row();
+
+        dlg.buttons.defaults().height(BTN_H).pad(4f);
+        TextButton copyBtn = textBtn(MusicBar.bundleOr("musicplayer.copyShareCode", "Copy Share Code"), () -> {
+            String code = MusicPlayer.encodeAlbumShareCode(albumName);
+            if (code == null) {
+                showToast(MusicBar.bundleOr("musicplayer.shareEncodeFail", "Failed to encode album share code"));
+                return;
+            }
+            Core.app.setClipboardText(code);
+            showToast(bundleFormat("musicplayer.shareCodeCopied", "Copied share code ({0} tracks)", shared.tracks.size()));
+        });
+        copyBtn.setColor(Pal.accent);
+        dlg.buttons.add(copyBtn).width(150f);
+
+        boolean netActive = mindustry.Vars.net != null && mindustry.Vars.net.active();
+        TextButton netBtn = textBtn(MusicBar.bundleOr("musicplayer.shareToPlayers", "Share to Players"), () -> {
+            if (!MusicPlayer.canShare()) {
+                showToast(MusicBar.bundleOr("musicplayer.shareDisabledHint", "Enable 'Share with others' first"));
+                return;
+            }
+            if (MusicNetwork.shareAlbum(albumName)) {
+                showToast(bundleFormat("musicplayer.shareSentToast", "Shared album \"{0}\" with players", shared.name));
+                dlg.hide();
+            } else {
+                showToast(MusicBar.bundleOr("musicplayer.shareSendFail", "Failed to share album over network"));
+            }
+        });
+        netBtn.setDisabled(!netActive);
+        dlg.buttons.add(netBtn).width(150f);
+
+        dlg.buttons.add(textBtn(MusicBar.bundleOr("musicplayer.cancel", "Cancel"), dlg::hide)).width(96f);
+        dlg.closeOnBack();
+        dlg.show();
+    }
+
+    /** 导入分享专辑弹窗：展示同局玩家发来的分享收件箱 + 粘贴分享码导入 */
+    private void importSharedAlbumDialog() {
+        BaseDialog dlg = new BaseDialog(MusicBar.bundleOr("musicplayer.importShared", "Import Shared Album"));
+        float scl = Math.max(0.5f, Scl.scl(1f));
+        float paneW = Math.min(560f, Math.max(320f, Core.graphics.getWidth() / scl - 80f));
+
+        // 1) 同局联机收到的分享专辑收件箱
+        final Table inboxTable = new Table();
+        inboxTable.top().left();
+        inboxTable.defaults().pad(2f).left();
+        final Runnable[] refreshInbox = new Runnable[1];
+        refreshInbox[0] = () -> {
+            inboxTable.clearChildren();
+            Seq<MusicAlbumShare.SharedAlbum> received = MusicNetwork.receivedAlbums();
+            if (received.size == 0) {
+                arc.scene.ui.Label empty = new arc.scene.ui.Label(
+                        MusicBar.bundleOr("musicplayer.noReceivedShares", "No albums received from players yet."),
+                        Styles.defaultLabel);
+                empty.setColor(Color.gray);
+                inboxTable.add(empty).pad(6f).left().row();
+                return;
+            }
+            for (int i = 0; i < received.size; i++) {
+                final int idx = i;
+                final MusicAlbumShare.SharedAlbum sa = received.get(i);
+                int avail = 0;
+                for (MusicAlbumShare.TrackRef r : sa.tracks) {
+                    if (MusicPlayer.isRefAvailableLocally(r)) avail++;
+                }
+                int miss = sa.tracks.size() - avail;
+                Table row = new Table();
+                row.background(i % 2 == 0 ? Styles.grayPanel : Styles.grayPanelDark);
+                row.margin(4f);
+                String info = "[accent]" + MusicBar.escapeMarkup(sa.name) + "[]  [gray]"
+                        + bundleFormat("musicplayer.sharedRowMeta", "from {0} · {1} avail / {2} missing",
+                        MusicBar.escapeMarkup(sa.sender == null ? "?" : sa.sender), avail, miss) + "[]";
+                arc.scene.ui.Label lbl = new arc.scene.ui.Label(info, Styles.outlineLabel);
+                lbl.setEllipsis(true);
+                row.add(lbl).growX().minWidth(0f).left().padRight(6f);
+                row.add(textBtn(MusicBar.bundleOr("musicplayer.previewImport", "Preview"), () -> {
+                    dlg.hide();
+                    previewSharedAlbumDialog(sa, idx);
+                })).width(86f).height(BTN_H - 2f).padRight(2f);
+                ImageButton del = new ImageButton(Icon.trash, Styles.cleari);
+                del.resizeImage(15f);
+                del.clicked(() -> {
+                    MusicNetwork.removeReceivedAlbum(idx);
+                    refreshInbox[0].run();
+                    rebuildScopeActionBar();
+                });
+                row.add(del).size(28f);
+                inboxTable.add(row).width(paneW - 12f).row();
+            }
+        };
+        refreshInbox[0].run();
+
+        dlg.cont.add("[accent]" + MusicBar.bundleOr("musicplayer.receivedSharesTitle", "Received from Players") + "[]")
+                .width(paneW).left().pad(4f, 4f, 2f, 4f).row();
+        ScrollPane inboxPane = new ScrollPane(inboxTable, Styles.defaultPane);
+        inboxPane.setScrollingDisabled(true, false);
+        inboxPane.setFadeScrollBars(false);
+        dlg.cont.add(inboxPane).width(paneW).height(140f).padBottom(8f).row();
+
+        // 2) 通过剪贴板 / 分享码导入
+        dlg.cont.add("[accent]" + MusicBar.bundleOr("musicplayer.importByCodeTitle", "Import by Share Code") + "[]")
+                .width(paneW).left().pad(2f, 4f, 2f, 4f).row();
+        TextField codeField = new TextField("");
+        codeField.setMessageText(MusicBar.bundleOr("musicplayer.shareCodePlaceholder", "Paste SILICON-ALBUM-V1:..."));
+        final arc.scene.ui.Label errLbl = new arc.scene.ui.Label(
+                MusicBar.bundleOr("musicplayer.invalidShareCode", "Invalid or corrupted album share code"),
+                Styles.defaultLabel);
+        errLbl.setColor(Color.scarlet);
+        errLbl.visible = false;
+        codeField.changed(() -> errLbl.visible = false);
+
+        dlg.cont.table(cRow -> {
+            cRow.add(codeField).growX().height(BTN_H);
+            cRow.add(textBtn(MusicBar.bundleOr("musicplayer.paste", "Paste"), () -> {
+                String clip = Core.app.getClipboardText();
+                if (clip != null) {
+                    codeField.setText(clip.trim());
+                    errLbl.visible = false;
+                }
+            })).width(84f).height(BTN_H).padLeft(4f);
+        }).width(paneW).padBottom(2f).row();
+        dlg.cont.add(errLbl).width(paneW).left().padBottom(6f).row();
+
+        dlg.buttons.defaults().height(BTN_H).pad(4f);
+        TextButton parseBtn = textBtn(MusicBar.bundleOr("musicplayer.parseShareCode", "Parse & Preview"), () -> {
+            MusicAlbumShare.SharedAlbum decoded = MusicAlbumShare.decodeCode(codeField.getText());
+            if (decoded == null || decoded.tracks.isEmpty()) {
+                errLbl.visible = true;
+                return;
+            }
+            dlg.hide();
+            previewSharedAlbumDialog(decoded, -1);
+        });
+        parseBtn.setColor(Pal.accent);
+        dlg.buttons.add(parseBtn).width(150f);
+        dlg.buttons.add(textBtn(MusicBar.bundleOr("musicplayer.cancel", "Cancel"), dlg::hide)).width(100f);
+        dlg.closeOnBack();
+        dlg.show();
+    }
+
+    /** 预览即将导入的分享专辑：本地已有音乐高亮白字、本地无音乐显示灰色，支持导入或导入并加入播放列表 */
+    private void previewSharedAlbumDialog(MusicAlbumShare.SharedAlbum shared, int inboxIndex) {
+        if (shared == null || shared.tracks.isEmpty()) return;
+        BaseDialog dlg = new BaseDialog(MusicBar.bundleOr("musicplayer.previewSharedTitle", "Preview Shared Album"));
+        float scl = Math.max(0.5f, Scl.scl(1f));
+        float paneW = Math.min(560f, Math.max(320f, Core.graphics.getWidth() / scl - 80f));
+
+        TextField nameField = new TextField(MusicPlayer.uniqueAlbumName(shared.name));
+        nameField.setMessageText(Core.bundle.get("musicplayer.albumName"));
+        dlg.cont.table(nRow -> {
+            nRow.add(Core.bundle.get("musicplayer.albumName") + ":").padRight(6f);
+            nRow.add(nameField).growX().height(BTN_H);
+        }).width(paneW).pad(4f).row();
+
+        int availCount = 0;
+        int missCount = 0;
+        Table list = new Table();
+        list.top().left();
+        list.defaults().pad(2f).left();
+        for (int i = 0; i < shared.tracks.size(); i++) {
+            MusicAlbumShare.TrackRef ref = shared.tracks.get(i);
+            boolean avail = MusicPlayer.isRefAvailableLocally(ref);
+            if (avail) availCount++;
+            else missCount++;
+
+            Table row = new Table();
+            if (i % 2 == 1) row.background(Styles.grayPanelDark);
+            row.margin(2f, 4f, 2f, 4f);
+            String label = (i + 1) + ". " + MusicBar.escapeMarkup(ref.name);
+            arc.scene.ui.Label nameLbl = new arc.scene.ui.Label(avail ? label : "[gray]" + label + "[]", Styles.outlineLabel);
+            nameLbl.setColor(avail ? Color.white : Color.gray);
+            nameLbl.setEllipsis(true);
+            row.add(nameLbl).growX().minWidth(0f).left().padRight(8f);
+
+            String status = avail
+                    ? "[accent]" + MusicBar.bundleOr("musicplayer.availableLocal", "Available") + "[]"
+                    : "[gray]" + MusicBar.bundleOr("musicplayer.missingLocal", "Missing locally") + "[]";
+            arc.scene.ui.Label statusLbl = new arc.scene.ui.Label(status, Styles.outlineLabel);
+            statusLbl.setColor(avail ? Pal.accent : Color.gray);
+            row.add(statusLbl).width(108f).right();
+            list.add(row).width(paneW - 14f).row();
+        }
+
+        String summary = bundleFormat("musicplayer.previewShareSummary",
+                "Total {0}: {1} available, {2} missing locally (shown gray)",
+                shared.tracks.size(), availCount, missCount);
+        arc.scene.ui.Label sumLbl = new arc.scene.ui.Label(summary, Styles.outlineLabel);
+        sumLbl.setColor(missCount > 0 ? Color.lightGray : Pal.accent);
+        dlg.cont.add(sumLbl).width(paneW).left().pad(2f, 4f, 4f, 4f).row();
+
+        ScrollPane pane = new ScrollPane(list, Styles.defaultPane);
+        pane.setScrollingDisabled(true, false);
+        pane.setFadeScrollBars(false);
+        dlg.cont.add(pane).width(paneW).height(260f).padBottom(6f).row();
+
+        final arc.func.Cons<Boolean> doImport = enqueue -> {
+            String target = nameField.getText().trim();
+            MusicPlayer.ImportAlbumResult res = MusicPlayer.importSharedAlbum(shared, target);
+            if (res == null) {
+                showToast(MusicBar.bundleOr("musicplayer.importShareFail", "Failed to import shared album"));
+                return;
+            }
+            if (inboxIndex >= 0) {
+                MusicNetwork.removeReceivedAlbum(inboxIndex);
+            }
+            filterAlbum = res.albumName;
+            if (enqueue) {
+                MusicPlayer.EnqueueResult eq = MusicPlayer.addAlbumToPlaylist(res.albumName, true);
+                showToast(bundleFormat("musicplayer.importAndEnqueueDone",
+                        "Imported \"{0}\" ({1} queued, {2} missing)", res.albumName, eq.added, res.missing));
+            } else {
+                showToast(bundleFormat("musicplayer.importShareDone",
+                        "Imported album \"{0}\" ({1} available, {2} missing)", res.albumName, res.available, res.missing));
+            }
+            dlg.hide();
+            rebuild();
+        };
+
+        dlg.buttons.defaults().height(BTN_H).pad(4f);
+        dlg.buttons.add(textBtn(MusicBar.bundleOr("musicplayer.importAlbumOnly", "Import Album"),
+                () -> doImport.get(false))).width(132f);
+        TextButton impAndQueue = textBtn(MusicBar.bundleOr("musicplayer.importAndEnqueue", "Import & Queue"),
+                () -> doImport.get(true));
+        impAndQueue.setColor(Pal.accent);
+        dlg.buttons.add(impAndQueue).width(150f);
+        dlg.buttons.add(textBtn(MusicBar.bundleOr("musicplayer.cancel", "Cancel"), dlg::hide)).width(96f);
         dlg.closeOnBack();
         dlg.show();
     }
@@ -910,10 +2003,14 @@ public class MusicPlayerDialog extends BaseDialog {
         dlg.show();
     }
 
-    /** 在「当前筛选专辑」下导入的新曲自动归入该专辑（导入完成即出现在当前列表） */
+    /** 在「当前筛选专辑」或「播放列表」下导入的新曲自动归入该视图（导入完成即出现在当前列表） */
     private void autoAddToCurrentAlbum(MusicTrack t) {
-        if (filterAlbum == null || t == null) return;
-        MusicPlayer.addTrackHashToAlbum(filterAlbum, t.cacheHash);
+        if (t == null) return;
+        if (isViewingPlaylist()) {
+            MusicPlayer.addToPlaylist(t.cacheHash);
+        } else if (isViewingCustomAlbum()) {
+            MusicPlayer.addTrackHashToAlbum(filterAlbum, t.cacheHash);
+        }
     }
 
     private void showAddDialog() {
@@ -931,7 +2028,12 @@ public class MusicPlayerDialog extends BaseDialog {
                 dlg.hide();
                 showSourceInput(MusicTrack.LOCAL);
             });
-            if (filterAlbum != null) {
+            if (isViewingPlaylist()) {
+                addIconButton(t, Icon.list, "musicplayer.multiAddToPlaylist", () -> {
+                    dlg.hide();
+                    playlistPickTracksDialog();
+                });
+            } else if (isViewingCustomAlbum()) {
                 String safe = MusicBar.escapeMarkup(filterAlbum);
                 // 已选中专辑时，多一个「从曲目列表多选」入口（用户需求：添加曲目时可从播放器列表里挑、可多选）
                 addIconButton(t, Icon.list, "musicplayer.pickTracks", () -> {
@@ -982,14 +2084,19 @@ public class MusicPlayerDialog extends BaseDialog {
             try { String v = Core.bundle.get("music." + k); label = (v != null && !v.contains("??")) ? v : k; } catch (Exception e) { label = k; }
             final int idx = i;
             MusicTrack t = MusicPlayer.trackByHash("int-" + k);
-            checked[i] = filterAlbum != null && t != null && isInAlbum(filterAlbum, t.cacheHash);
+            checked[i] = t != null && (isViewingPlaylist()
+                    ? MusicPlayer.isInPlaylist(t.cacheHash)
+                    : (isViewingCustomAlbum() && isInAlbum(filterAlbum, t.cacheHash)));
             CheckBox cb = new CheckBox(MusicBar.escapeMarkup(label));
             cb.setChecked(checked[i]);
             cb.changed(() -> checked[idx] = cb.isChecked());
             boxes.add(cb);
             list.add(cb).growX().row();
         }
-        if (filterAlbum != null) {
+        if (isViewingPlaylist()) {
+            dlg.cont.add(Core.bundle.get("musicplayer.importToAlbum") + ": [accent]"
+                    + MusicBar.escapeMarkup(MusicBar.bundleOr("musicplayer.playlist", "Playlist")) + "[]").pad(8f).row();
+        } else if (isViewingCustomAlbum()) {
             dlg.cont.add(Core.bundle.get("musicplayer.importToAlbum") + ": [accent]"
                     + MusicBar.escapeMarkup(filterAlbum) + "[]").pad(8f).row();
         }
@@ -1011,7 +2118,11 @@ public class MusicPlayerDialog extends BaseDialog {
             for (int i = 0; i < keys.length; i++) {
                 MusicTrack t = MusicPlayer.trackByHash("int-" + keys[i]);
                 if (t == null) continue;
-                if (filterAlbum != null) {
+                if (isViewingPlaylist()) {
+                    boolean was = MusicPlayer.isInPlaylist(t.cacheHash);
+                    if (checked[i] && !was) MusicPlayer.addToPlaylist(t.cacheHash);
+                    else if (!checked[i] && was) MusicPlayer.removeFromPlaylist(t.cacheHash);
+                } else if (isViewingCustomAlbum()) {
                     // **两个方向都要处理**：勾选 → 加入专辑；取消勾选 → 从专辑移除。
                     // 上一版只处理勾选项（if (!checked[i]) continue），导致「取消勾选后不会从专辑删除」。
                     boolean was = isInAlbum(filterAlbum, t.cacheHash);
@@ -1021,7 +2132,7 @@ public class MusicPlayerDialog extends BaseDialog {
                 if (checked[i] && firstIdx < 0) firstIdx = MusicPlayer.tracks().indexOf(t);
             }
             dlg.hide();
-            if (filterAlbum != null) rebuildRows();
+            if (isViewingPlaylist() || isViewingCustomAlbum()) rebuildRows();
             else if (firstIdx >= 0) MusicPlayer.play(firstIdx);
         }));
         dlg.buttons.add(textBtn(MusicBar.bundleOr("musicplayer.cancel", "Cancel"), dlg::hide));
@@ -1282,7 +2393,11 @@ public class MusicPlayerDialog extends BaseDialog {
             })).width(84f).height(32f).padLeft(4f);
         }).width(paneW).padBottom(4f).row();
 
-        if (filterAlbum != null) {
+        if (isViewingPlaylist()) {
+            dlg.cont.add("[gray]" + Core.bundle.get("musicplayer.importToAlbum") + ": [accent]"
+                    + MusicBar.escapeMarkup(MusicBar.bundleOr("musicplayer.playlist", "Playlist")) + "[]")
+                    .width(paneW).left().padBottom(4f).row();
+        } else if (isViewingCustomAlbum()) {
             dlg.cont.add("[gray]" + Core.bundle.get("musicplayer.importToAlbum") + ": [accent]"
                     + MusicBar.escapeMarkup(filterAlbum) + "[]").width(paneW).left().padBottom(4f).row();
         }
@@ -1339,8 +2454,12 @@ public class MusicPlayerDialog extends BaseDialog {
         err.setColor(Color.scarlet);
         err.visible = false;
         dlg.cont.add(err).growX().padTop(2f).row();
-        // 当前筛选专辑提示：导入后自动归入
-        if (filterAlbum != null) {
+        // 当前筛选专辑或播放列表提示：导入后自动归入
+        if (isViewingPlaylist()) {
+            dlg.cont.add("[gray]" + Core.bundle.get("musicplayer.importToAlbum") + ": [accent]"
+                    + MusicBar.escapeMarkup(MusicBar.bundleOr("musicplayer.playlist", "Playlist")) + "[]")
+                    .growX().padTop(2f).row();
+        } else if (isViewingCustomAlbum()) {
             String safe2 = MusicBar.escapeMarkup(filterAlbum);
             dlg.cont.add("[gray]" + Core.bundle.get("musicplayer.importToAlbum") + ": [accent]" + safe2 + "[]")
                     .growX().padTop(2f).row();
@@ -1428,7 +2547,7 @@ public class MusicPlayerDialog extends BaseDialog {
             int p = MusicNetwork.receiveProgress(t.cacheHash);
             return p >= 0 ? p + "%" : "--";
         }
-        long size = MusicPlayer.trackSizeOf(t);
+        long size = MusicPlayer.trackSizeCached(t);
         if (size <= 0) return "--";
         if (size > 1048576) return String.format(java.util.Locale.US, "%.1fM", size / 1048576.0);
         if (size > 1024) return String.format(java.util.Locale.US, "%.0fK", size / 1024.0);

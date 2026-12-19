@@ -235,7 +235,7 @@ public class MessageSync implements MessageSystem.Listener {
             String t = m.currentTitle();
             String c = m.currentContent();
             boolean changed = !eq(t, m.lastSyncTitle) || !eq(c, m.lastSyncContent);
-            if (changed && now - m.lastSyncTime >= UPDATE_INTERVAL) {
+            if (changed && (m.lastSyncTime < 0f || now - m.lastSyncTime >= UPDATE_INTERVAL * 60f)) {
                 m.lastSyncTitle = t;
                 m.lastSyncContent = c;
                 m.lastSyncTime = now;
@@ -277,7 +277,10 @@ public class MessageSync implements MessageSystem.Listener {
         try (DataOutputStream out = new DataOutputStream(bytes)) {
             out.writeInt(count);
             for (Message m : MessageSystem.instance.all()) {
-                if (m.visibleTo(p.team()) && replayable(m)) writeMessage(out, m, false);
+                if (m.visibleTo(p.team()) && replayable(m)) {
+                    out.writeByte(OP_ADD);
+                    writeMessage(out, m, false);
+                }
             }
         } catch (IOException e) {
             SiliconLog.info("MessageSync: replay serialize failed: " + e);
@@ -288,7 +291,7 @@ public class MessageSync implements MessageSystem.Listener {
 
     /** 补发判定：持续型 = 始终补发；瞬时 = 仅在 TTL 内（迟到加入不重播已过期瞬时）。 */
     private static boolean replayable(Message m) {
-        return m.type == MessageType.PERSISTENT || m.ttl < 0 || Time.time - m.addedAt < m.ttl;
+        return m.type == MessageType.PERSISTENT || m.ttl <= 0f || Time.time - m.addedAt < m.ttl * 60f;
     }
 
     // ---------- 序列化 ----------

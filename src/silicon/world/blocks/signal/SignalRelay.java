@@ -56,10 +56,12 @@ public class SignalRelay extends Block {
         }
     }
 
+    private static final Seq<SignalRelayBuild> EMPTY_RELAYS = new Seq<>(0);
+
     /** 收集某队伍的所有中继器（走缓存） */
     public static Seq<SignalRelayBuild> allRelays(Team team) {
         rebuildCache();
-        return relayCache.get(team, new Seq<>());
+        return relayCache.get(team, EMPTY_RELAYS);
     }
 
     /** 放置预览显示信号范围（同信号源） */

@@ -34,13 +34,15 @@ public class FlacDecoder implements PcmDecoder {
     public boolean accepts(String fileName, byte[] head) {
         String n = fileName == null ? "" : fileName.toLowerCase();
         if (n.endsWith(".flac")) return true;
-        return head != null && head.length >= 4
-                && head[0] == 'f' && head[1] == 'L' && head[2] == 'a' && head[3] == 'C';
+        if (head == null || head.length < 4) return false;
+        if (head[0] == 'f' && head[1] == 'L' && head[2] == 'a' && head[3] == 'C') return true;
+        return TrackProbe.hasMagicAfterId3(head, "fLaC");
     }
 
     @Override
     public long decodeToWav(File src, File outWav, java.util.function.IntConsumer onPercent) throws Exception {
-        try (InputStream in = new BufferedInputStream(new FileInputStream(src), 1 << 16)) {
+        try (BufferedInputStream in = new BufferedInputStream(new FileInputStream(src), 1 << 16)) {
+            TrackProbe.skipId3v2(in);
             FLACDecoder decoder = new FLACDecoder(in);
             final State st = new State(outWav, onPercent);
             final Exception[] error = new Exception[1];

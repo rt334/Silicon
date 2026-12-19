@@ -199,7 +199,7 @@ public class BlockSearch{
             toggler.addListener(new ClickListener(){
                 @Override
                 public boolean touchDown(InputEvent event, float x, float y, int pointer, KeyCode button){
-                    Element target = Core.scene.hit(x, y, true);
+                    Element target = Core.scene.hit(event.stageX, event.stageY, true);
                     //clicking outside the search bar closes the history list and releases the field's keyboard focus,
                     //so the vanilla block-select hotkeys keep working right after searching
                     if(target == null || !target.isDescendantOf(searchRow)){
@@ -274,8 +274,8 @@ public class BlockSearch{
             button.resizeImage(iconMed);
 
             button.update(() -> { //mirrors the vanilla coloring: gray when unaffordable, dark gray when unplaceable
-                Building core = player.core();
-                Color color = (state.rules.infiniteResources || (core != null && (core.items.has(block.requirements, state.rules.buildCostMultiplier) || state.rules.infiniteResources))) && player.isBuilder() ? Color.white : Color.gray;
+                Building core = player == null ? null : player.core();
+                Color color = player != null && (state.rules.infiniteResources || (core != null && core.items.has(block.requirements, state.rules.buildCostMultiplier))) && player.isBuilder() ? Color.white : Color.gray;
                 button.forEach(elem -> elem.setColor(color));
                 button.setChecked(control.input.block == block);
                 if(!block.isPlaceable()){

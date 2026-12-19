@@ -78,18 +78,19 @@ public final class WavDownsampler {
         }
         res.rate = h.rate;
         res.channels = h.channels;
-        if (h.bits != 16) {
-            res.text = "skip (not 16bit: " + h.bits + ")";
+        if ((!h.isFloat && h.bits != 16) || (h.isFloat && h.bits != 32)) {
+            res.text = "skip (unsupported format: " + (h.isFloat ? "float" : "pcm") + " " + h.bits + "bit)";
             return res;
         }
         if (wav.length() <= maxBytes) {
             res.text = "within budget";
             return res;
         }
-        long frames = h.dataSize / (2L * h.channels); // 每声道采样点数
+        long bytesPerSample = Math.max(1L, h.bits / 8L);
+        long frames = h.dataSize / (bytesPerSample * h.channels); // 每声道采样点数
         int[] plan = plan(frames, h.rate, h.channels, maxBytes);
         int factor = plan[0], outCh = plan[1];
-        if (factor == 1 && outCh == h.channels) {
+        if (!h.isFloat && factor == 1 && outCh == h.channels) {
             res.text = "over budget but no safe plan";
             return res;
         }
@@ -127,6 +128,63 @@ public final class WavDownsampler {
         return res;
     }
 
+    /**
+     * 非破坏性降采样：把超预算 WAV 降采样后写到指定目标文件 {@code dst}，不改动源文件 {@code src}。
+     * 用于倒放用户本地大 WAV 文件前先压回缓存预算。
+     */
+    public static Result shrinkToCopy(File src, File dst, long maxBytes) {
+        Result res = new Result();
+        if (src == null || !src.isFile() || dst == null) {
+            res.text = "no file";
+            return res;
+        }
+        res.bytes = src.length();
+        Header h;
+        try {
+            h = readHeader(src);
+        } catch (Exception e) {
+            res.text = "skip (" + e.getMessage() + ")";
+            return res;
+        }
+        res.rate = h.rate;
+        res.channels = h.channels;
+        if ((!h.isFloat && h.bits != 16) || (h.isFloat && h.bits != 32)) {
+            res.text = "skip (unsupported format: " + (h.isFloat ? "float" : "pcm") + " " + h.bits + "bit)";
+            return res;
+        }
+        if (src.length() <= maxBytes) {
+            res.text = "within budget";
+            return res;
+        }
+        long bytesPerSample = Math.max(1L, h.bits / 8L);
+        long frames = h.dataSize / (bytesPerSample * h.channels);
+        int[] plan = plan(frames, h.rate, h.channels, maxBytes);
+        int factor = plan[0], outCh = plan[1];
+        if (!h.isFloat && factor == 1 && outCh == h.channels) {
+            res.text = "over budget but no safe plan";
+            return res;
+        }
+        int outRate = h.rate / factor;
+        try {
+            File parent = dst.getParentFile();
+            if (parent != null && !parent.exists()) parent.mkdirs();
+            convert(src, dst, h, factor, outCh, outRate);
+        } catch (Exception e) {
+            if (dst.exists()) dst.delete();
+            res.text = "convert failed: " + e;
+            return res;
+        }
+        res.changed = true;
+        res.rate = outRate;
+        res.channels = outCh;
+        res.bytes = dst.length();
+        res.text = String.format(java.util.Locale.US,
+                "%.1fs %s -> %dHz/%dch %s (x%d%s)",
+                frames / (double) h.rate, mb(h.dataSize), outRate, outCh, mb(res.bytes),
+                factor, outCh == h.channels ? "" : ", mono");
+        return res;
+    }
+
     /** 选抽取倍数与目标声道数：优先保采样率、其次保声道，最后才并单声道 */
     static int[] plan(long frames, int rate, int channels, long maxBytes) {
         if (frames <= 0 || rate <= 0 || channels <= 0) return new int[]{1, Math.max(1, channels)};
@@ -154,19 +212,20 @@ public final class WavDownsampler {
         return String.format(java.util.Locale.US, "%.1fMB", bytes / 1048576.0);
     }
 
-    /** 流式抽取：按 factor 点平均降采样，必要时把多声道并成单声道 */
+    /** 流式抽取：按 factor 点平均降采样（支持 16bit PCM 与 32bit IEEE Float），必要时把多声道并成单声道 */
     private static void convert(File src, File dst, Header h, int factor, int outCh, int outRate) throws IOException {
         final int blockOutFrames = 4096;
         final int blockInFrames = blockOutFrames * factor;
         final int ch = h.channels;
+        final int bytesPerSample = h.bits / 8;
+        final int frameBytes = ch * bytesPerSample;
         try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(src), 1 << 20))) {
             skipFully(in, h.dataOffset);
             try (WavWriter out = new WavWriter(dst, outRate, outCh)) {
-                byte[] raw = new byte[blockInFrames * ch * 2];
+                byte[] raw = new byte[blockInFrames * frameBytes];
                 short[] samples = new short[blockInFrames * ch];
                 short[] conv = new short[blockOutFrames * outCh];
                 long remaining = h.dataSize;
-                int frameBytes = ch * 2;
                 while (remaining >= frameBytes) {
                     if (Thread.currentThread().isInterrupted()) {
                         throw new IOException("interrupted");
@@ -179,8 +238,21 @@ public final class WavDownsampler {
                     remaining -= read;
                     int inFrames = read / frameBytes;
                     int inSamples = inFrames * ch;
-                    for (int i = 0; i < inSamples; i++) {
-                        samples[i] = (short) ((raw[i * 2] & 0xFF) | (raw[i * 2 + 1] << 8));
+                    if (h.isFloat) {
+                        for (int i = 0; i < inSamples; i++) {
+                            int off = i * 4;
+                            int bits = (raw[off] & 0xFF) | ((raw[off + 1] & 0xFF) << 8)
+                                    | ((raw[off + 2] & 0xFF) << 16) | ((raw[off + 3] & 0xFF) << 24);
+                            float fv = Float.intBitsToFloat(bits);
+                            if (Float.isNaN(fv)) fv = 0f;
+                            else if (fv > 1f) fv = 1f;
+                            else if (fv < -1f) fv = -1f;
+                            samples[i] = (short) Math.round(fv * 32767f);
+                        }
+                    } else {
+                        for (int i = 0; i < inSamples; i++) {
+                            samples[i] = (short) ((raw[i * 2] & 0xFF) | (raw[i * 2 + 1] << 8));
+                        }
                     }
                     int outFrames = 0;
                     for (int f = 0; f + factor <= inFrames; f += factor) {
@@ -205,11 +277,12 @@ public final class WavDownsampler {
         }
     }
 
-    /** WAV 关键字段：fmt 的采样率/声道/位深 + data 的起点与长度 */
+    /** WAV 关键字段：fmt 的采样率/声道/位深/是否浮点 + data 的起点与长度 */
     static final class Header {
         int rate;
         int channels;
         int bits;
+        boolean isFloat;
         long dataOffset = -1;
         long dataSize;
     }
@@ -234,11 +307,25 @@ public final class WavDownsampler {
                 String id = new String(chunk, 0, 4, StandardCharsets.US_ASCII);
                 long body = pos + 8;
                 if (id.equals("fmt ") && size >= 16) {
-                    byte[] fmt = new byte[16];
+                    int readLen = (int) Math.min(Math.min(size, 40L), Math.max(0L, len - body));
+                    if (readLen < 16) throw new IOException("truncated fmt chunk");
+                    byte[] fmt = new byte[readLen];
                     raf.seek(body);
                     raf.readFully(fmt);
                     int formatTag = (fmt[0] & 0xFF) | ((fmt[1] & 0xFF) << 8);
-                    if (formatTag != 1) throw new IOException("not PCM wav: formatTag=" + formatTag);
+                    if (formatTag == 1) {
+                        out.isFloat = false;
+                    } else if (formatTag == 3) {
+                        out.isFloat = true;
+                    } else if (formatTag == 0xFFFE && readLen >= 40) {
+                        // WAVE_FORMAT_EXTENSIBLE：前 2 字节 LE SubFormat GUID（0x0001=PCM, 0x0003=IEEE Float）
+                        int subTag = (fmt[24] & 0xFF) | ((fmt[25] & 0xFF) << 8);
+                        if (subTag == 1) out.isFloat = false;
+                        else if (subTag == 3) out.isFloat = true;
+                        else throw new IOException("unsupported extensible wav subformat: " + subTag);
+                    } else {
+                        throw new IOException("not PCM/Float wav: formatTag=" + formatTag);
+                    }
                     out.channels = (fmt[2] & 0xFF) | ((fmt[3] & 0xFF) << 8);
                     out.rate = (fmt[4] & 0xFF) | ((fmt[5] & 0xFF) << 8) | ((fmt[6] & 0xFF) << 16) | ((fmt[7] & 0xFF) << 24);
                     out.bits = (fmt[14] & 0xFF) | ((fmt[15] & 0xFF) << 8);
@@ -247,8 +334,10 @@ public final class WavDownsampler {
                     out.dataSize = Math.max(0, Math.min(size, len - body));
                     if (out.rate > 0) break; // fmt 已读到，够了
                 }
-                if (size <= 0) break;
-                pos = body + size + (size & 1L); // 块按偶数字节对齐
+                if (size < 0) break;
+                long next = body + size + (size & 1L); // 块按偶数字节对齐；size==0 时跳过 8 字节空块头继续扫描
+                if (next <= pos) break;
+                pos = next;
             }
         }
         if (out.rate <= 0 || out.channels <= 0 || out.dataOffset < 0 || out.dataSize <= 0) {

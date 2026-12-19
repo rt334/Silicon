@@ -23,8 +23,9 @@ public class TrackProbe {
         byte[] head = InternalDecoders.readHead(f, 36);
         if (head == null) return -1f;
         String name = f.getName().toLowerCase();
-        // 优先识别明确魔数容器（FLAC / Ogg / MP4 / WAV），避免被宽泛 MPEG 同步抢走
-        if (name.endsWith(".flac") || startsWith(head, "fLaC")) {
+        // 优先识别明确魔数容器（FLAC / 含前置 ID3v2 的 FLAC / Ogg / MP4 / WAV），避免被宽泛 MPEG 同步抢走
+        if (name.endsWith(".flac") || startsWith(head, "fLaC")
+                || (startsWith(head, "ID3") && hasMagicAt(f, id3v2Size(head), "fLaC"))) {
             return flacDuration(f);
         }
         if (startsWith(head, "OggS")) {
@@ -103,9 +104,10 @@ public class TrackProbe {
         return Mp4Demuxer.looksLikeMp4(head);
     }
 
-    /** FLAC：读 STREAMINFO */
+    /** FLAC：跳过可能存在的前置 ID3v2 标签后读 STREAMINFO */
     static float flacDuration(File f) {
-        try (InputStream in = new BufferedInputStream(new FileInputStream(f), 1 << 16)) {
+        try (BufferedInputStream in = new BufferedInputStream(new FileInputStream(f), 1 << 16)) {
+            skipId3v2(in);
             org.jflac.metadata.StreamInfo info = new org.jflac.FLACDecoder(in).readStreamInfo();
             long total = info.getTotalSamples();
             int rate = info.getSampleRate();
@@ -195,11 +197,65 @@ public class TrackProbe {
     }
 
     /** ID3v2 头声明的 tag 总长度（syncsafe 整数，含 v2.4 footer 10B），无则 0 */
-    static long id3v2Size(byte[] head) {
+    public static long id3v2Size(byte[] head) {
         if (head == null || head.length < 10 || !startsWith(head, "ID3")) return 0;
         long size = ((head[6] & 0x7FL) << 21) | ((head[7] & 0x7FL) << 14) | ((head[8] & 0x7FL) << 7) | (head[9] & 0x7FL);
         long footer = ((head[5] & 0x10) != 0) ? 10L : 0L;
         return 10L + size + footer;
+    }
+
+    /** 检查缓冲区中 ID3v2 标签紧接其后的字节是否匹配指定魔数（如 "fLaC"） */
+    public static boolean hasMagicAfterId3(byte[] head, String magic) {
+        if (head == null || magic == null || !startsWith(head, "ID3")) return false;
+        long off = id3v2Size(head);
+        if (off < 10L || off + magic.length() > head.length) return false;
+        int start = (int) off;
+        for (int i = 0; i < magic.length(); i++) {
+            if ((head[start + i] & 0xFF) != magic.charAt(i)) return false;
+        }
+        return true;
+    }
+
+    /** 检查文件指定偏移处是否为给定 ASCII 魔数（用于超过 36B 探测窗口的大 ID3v2 后识别 fLaC） */
+    static boolean hasMagicAt(File f, long offset, String magic) {
+        if (f == null || !f.isFile() || magic == null || offset < 0L || offset + magic.length() > f.length()) {
+            return false;
+        }
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
+            raf.seek(offset);
+            byte[] buf = new byte[magic.length()];
+            raf.readFully(buf);
+            return startsWith(buf, magic);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /** 若 BufferedInputStream 开头为 ID3v2 标签则跳过整段标签；否则回退到原位 */
+    public static void skipId3v2(BufferedInputStream in) throws java.io.IOException {
+        if (in == null) return;
+        in.mark(16);
+        byte[] hdr = new byte[10];
+        int got = 0;
+        while (got < 10) {
+            int r = in.read(hdr, got, 10 - got);
+            if (r < 0) break;
+            got += r;
+        }
+        if (got < 10 || !startsWith(hdr, "ID3")) {
+            in.reset();
+            return;
+        }
+        long total = id3v2Size(hdr);
+        long remain = total - 10L;
+        while (remain > 0L) {
+            long skipped = in.skip(remain);
+            if (skipped <= 0L) {
+                if (in.read() < 0) break;
+                skipped = 1L;
+            }
+            remain -= skipped;
+        }
     }
 
     static boolean startsWith(byte[] b, String s) {

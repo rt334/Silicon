@@ -18,7 +18,7 @@ import java.util.Map;
  */
 public final class LocalAudioFiles {
     public static final String[] AUDIO_EXTENSIONS = {
-        "ogg", "mp3", "wav", "flac", "m4a", "wma", "aac", "opus"
+        "ogg", "mp3", "wav", "flac", "m4a", "mp4", "wma", "aac", "opus"
     };
 
     private LocalAudioFiles() {}

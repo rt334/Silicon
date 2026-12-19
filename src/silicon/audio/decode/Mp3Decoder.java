@@ -28,8 +28,11 @@ public class Mp3Decoder implements PcmDecoder {
                 || TrackProbe.startsWith(head, "RIFF") || TrackProbe.isMp4(head)) {
             return false;
         }
-        // ID3v2 头
-        if (head[0] == 'I' && head[1] == 'D' && head[2] == '3') return true;
+        // ID3v2 头（排除前置 ID3v2 的 FLAC，防止误吞）
+        if (head[0] == 'I' && head[1] == 'D' && head[2] == '3') {
+            if (TrackProbe.hasMagicAfterId3(head, "fLaC")) return false;
+            return true;
+        }
         // 严格 4 字节 MPEG 帧头校验（排除 ADTS layer==00 与非法 version/bitrate/rate）
         return TrackProbe.mpegSync(head) >= 0;
     }
@@ -45,27 +48,45 @@ public class Mp3Decoder implements PcmDecoder {
         try (CountingInputStream cin = new CountingInputStream(new BufferedInputStream(new FileInputStream(src), 1 << 16))) {
             bitstream = new Bitstream(cin);
             Decoder decoder = new Decoder();
-            Header header;
-            while ((header = bitstream.readFrame()) != null) {
+            final int maxConsecutiveErrors = 32;
+            int consecutiveErrors = 0;
+            while (true) {
                 if (Thread.currentThread().isInterrupted()) {
                     throw new IOException("interrupted");
                 }
-                Obuffer ob = decoder.decodeFrame(header, bitstream);
-                if (ob instanceof SampleBuffer sb) {
-                    if (wav == null) {
-                        int rate = sb.getSampleFrequency();
-                        int ch = sb.getChannelCount();
-                        if (rate <= 0 || ch <= 0) throw new IOException("bad mp3 stream info");
-                        wav = new WavWriter(outWav, rate, ch);
-                    }
-                    short[] pcm = sb.getBuffer();
-                    int len = sb.getBufferLength();
-                    if (pcm != null && len > 0) {
-                        wav.writeSamples(pcm, 0, len);
-                        frames += len / Math.max(1, wav.channels());
-                    }
+                Header header;
+                try {
+                    header = bitstream.readFrame();
+                } catch (javazoom.jl.decoder.BitstreamException bse) {
+                    consecutiveErrors++;
+                    try { bitstream.closeFrame(); } catch (Exception ignored) {}
+                    if (consecutiveErrors > maxConsecutiveErrors) throw bse;
+                    continue;
                 }
-                bitstream.closeFrame();
+                if (header == null) break;
+                try {
+                    Obuffer ob = decoder.decodeFrame(header, bitstream);
+                    if (ob instanceof SampleBuffer sb) {
+                        if (wav == null) {
+                            int rate = sb.getSampleFrequency();
+                            int ch = sb.getChannelCount();
+                            if (rate <= 0 || ch <= 0) throw new IOException("bad mp3 stream info");
+                            wav = new WavWriter(outWav, rate, ch);
+                        }
+                        short[] pcm = sb.getBuffer();
+                        int len = sb.getBufferLength();
+                        if (pcm != null && len > 0) {
+                            wav.writeSamples(pcm, 0, len);
+                            frames += len / Math.max(1, wav.channels());
+                        }
+                    }
+                    consecutiveErrors = 0;
+                } catch (javazoom.jl.decoder.DecoderException | javazoom.jl.decoder.BitstreamException fe) {
+                    consecutiveErrors++;
+                    if (consecutiveErrors > maxConsecutiveErrors) throw fe;
+                } finally {
+                    try { bitstream.closeFrame(); } catch (Exception ignored) {}
+                }
                 if (onPercent != null) {
                     int p = (int) Math.min(100L, Math.max(0L, cin.bytesRead) * 100L / fileLen);
                     if (p != lastPercent) {

@@ -109,11 +109,17 @@ public class MessageTest extends Block {
      * HEX 颜色是否合法：允许可选的 {@code #} 前缀 + 6 位（RRGGBB）或 8 位（RRGGBBAA）。
      * {@link arc.graphics.Color#valueOf} 可直接解析该格式。
      */
-    private static boolean isValidHex(String s) {
+    public static boolean isValidHex(String s) {
         if (s == null) return false;
         int o = !s.isEmpty() && s.charAt(0) == '#' ? 1 : 0;
         int n = s.length() - o;
-        return n == 6 || n == 8;
+        if (n != 6 && n != 8) return false;
+        for (int i = o; i < s.length(); i++) {
+            char c = s.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) return false;
+        }
+        return true;
     }
 
     /** 把 given Color 染成一块纯色 swatch（程序绘制，不依赖贴图）。 */
@@ -452,7 +458,7 @@ public class MessageTest extends Block {
             // 变量仅客户端本地实时渲染；非权威端传给服务器的是某一时刻的快照文本（面板显示该快照）。
             final float sentAt = Time.time;
             final int[] frames = {0};
-            m.var(() -> formatLife(Time.time - sentAt)).var(() -> String.valueOf(frames[0]++));
+            m.var(() -> formatLife((Time.time - sentAt) / 60f)).var(() -> String.valueOf(frames[0]++));
             return m;
         }
 

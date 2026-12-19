@@ -174,9 +174,10 @@ public class MusicBar {
             prevBtn.clicked(MusicPlayer::prev);
             addBarTooltip(prevBtn, t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.prev", "Prev")));
             controls.add(prevBtn).size(32f).pad(1f);
-            // 快退（相对 -10s）
+            // 快退（相对 -10s）：不可拖动曲目时同步禁用
             ImageButton rewindBtn = new ImageButton(Icon.leftSmall, Styles.cleari);
             rewindBtn.resizeImage(18f);
+            rewindBtn.update(() -> rewindBtn.setDisabled(!canSeekNow()));
             rewindBtn.clicked(() -> MusicPlayer.seekRelative(-10f));
             addBarTooltip(rewindBtn, t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipRewind", "Rewind 10s")));
             controls.add(rewindBtn).size(32f).pad(1f);
@@ -197,9 +198,10 @@ public class MusicBar {
             playButtonFrameSync(play);
             controls.add(play).size(40f).pad(1f);
 
-            // 快进（相对 +10s）
+            // 快进（相对 +10s）：不可拖动曲目时同步禁用
             ImageButton forwardBtn = new ImageButton(Icon.rightSmall, Styles.cleari);
             forwardBtn.resizeImage(18f);
+            forwardBtn.update(() -> forwardBtn.setDisabled(!canSeekNow()));
             forwardBtn.clicked(() -> MusicPlayer.seekRelative(10f));
             addBarTooltip(forwardBtn, t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipForward", "Forward 10s")));
             controls.add(forwardBtn).size(32f).pad(1f);
@@ -325,10 +327,17 @@ public class MusicBar {
             };
             timeLbl.setColor(Color.white);
             timeLbl.setAlignment(Align.right);
-            final int[] lastCurSec = {-1};
-            final int[] lastLenSec = {-2};
-            // 字号与曲名标签/按钮一致（此前单独 0.75 显得比旁边小）
+            final String[] lastTimeTxt = {"0:00 / --:--"};
+            // 字号与曲名标签/按钮一致；转码/生成倒放 WAV 期间实时显示进度文案，避免一直停在 0:00 / --:--
             timeLbl.update(() -> {
+                String decodeTxt = MusicPlayer.decodeProgressText();
+                if (decodeTxt != null) {
+                    if (!decodeTxt.equals(lastTimeTxt[0])) {
+                        lastTimeTxt[0] = decodeTxt;
+                        timeLbl.setText(decodeTxt);
+                    }
+                    return;
+                }
                 float len = MusicPlayer.trackLength();
                 float cur;
                 if (previewSlider.isDragging() && len > 0f && len < 12f * 3600f) {
@@ -336,12 +345,10 @@ public class MusicBar {
                 } else {
                     cur = MusicPlayer.currentTime();
                 }
-                int curSec = (Float.isNaN(cur) || Float.isInfinite(cur) || cur < 0f) ? 0 : (int) cur;
-                int lenSec = (Float.isNaN(len) || Float.isInfinite(len) || len <= 0f) ? -1 : (int) len;
-                if (curSec != lastCurSec[0] || lenSec != lastLenSec[0]) {
-                    lastCurSec[0] = curSec;
-                    lastLenSec[0] = lenSec;
-                    timeLbl.setText(formatFloaterTime(cur, len));
+                String txt = formatFloaterTime(cur, len);
+                if (!txt.equals(lastTimeTxt[0])) {
+                    lastTimeTxt[0] = txt;
+                    timeLbl.setText(txt);
                 }
             });
             infoRow.add(timeLbl).padLeft(8f).right();
@@ -536,7 +543,7 @@ public class MusicBar {
         });
         seekBar.changed(() -> {
             float len = MusicPlayer.trackLength();
-            if (!userSeek[0] && len > 0f && len < 12f * 3600f) {
+            if (!userSeek[0] && len > 0f && len < 12f * 3600f && !MusicPlayer.isSeekUnreliable()) {
                 userSeek[0] = true;
                 MusicPlayer.seek(seekBar.getValue() * len);
                 lastShown[0] = seekBar.getValue();
@@ -544,6 +551,12 @@ public class MusicBar {
             }
         });
         return seekBar;
+    }
+
+    /** 当前声源是否允许拖动/快进退（已知有效时长且 seek 可靠） */
+    static boolean canSeekNow() {
+        float len = MusicPlayer.trackLength();
+        return len > 0f && len < 12f * 3600f && !MusicPlayer.isSeekUnreliable();
     }
 
     /** 带 A-B 区间高亮带的进度滑块：在轨道上叠一层半透明色带标出区间范围（无区间时不画） */
@@ -921,6 +934,9 @@ public class MusicBar {
     }
 
     private static String albumScopeLabel() {
+        if (MusicPlayer.isPlaylistScope()) {
+            return bundleOr("musicplayer.playlist", "Playlist");
+        }
         String active = MusicPlayer.activeAlbum();
         if (active == null) {
             return bundleOr("musicplayer.allAlbums", "All Tracks");
@@ -949,19 +965,28 @@ public class MusicBar {
         try { String v = Core.bundle.get("musicplayer.loopmode." + MusicPlayer.loopMode()); return v != null && !v.contains("??") ? v : ("loop" + MusicPlayer.loopMode()); } catch (Exception e) { return "loop" + MusicPlayer.loopMode(); }
     }
 
-    /** 在「全部曲目」与各专辑间轮换激活专辑作用域（点按悬浮条专辑按钮） */
+    /** 在「全部曲目」、「播放列表」（非空时）与各专辑间轮换激活作用域（点按悬浮条专辑按钮） */
     private static void cycleAlbumScope() {
+        arc.struct.Seq<String> scopes = new arc.struct.Seq<>();
+        scopes.add((String) null);
+        if (MusicPlayer.playlist().size > 0 || MusicPlayer.isPlaylistScope()) {
+            scopes.add(MusicPlayer.PLAYLIST_SCOPE);
+        }
         arc.struct.Seq<MusicPlayer.Album> albums = MusicPlayer.albums();
+        for (int i = 0; i < albums.size; i++) {
+            scopes.add(albums.get(i).name);
+        }
+        if (scopes.size <= 1) return;
         String active = MusicPlayer.activeAlbum();
-        if (albums.size == 0) return;
-        int idx = -1;
-        if (active != null) {
-            for (int i = 0; i < albums.size; i++) {
-                if (active.equals(albums.get(i).name)) { idx = i; break; }
+        int idx = 0;
+        for (int i = 0; i < scopes.size; i++) {
+            String s = scopes.get(i);
+            if ((active == null && s == null) || (active != null && active.equals(s))) {
+                idx = i;
+                break;
             }
         }
-        // idx==-1（全部或无匹配）→ 切到第 0 个专辑；否则切到下一个，末尾切回「全部」
-        String next = (idx == -1) ? albums.get(0).name : (idx + 1 < albums.size ? albums.get(idx + 1).name : null);
+        String next = scopes.get((idx + 1) % scopes.size);
         MusicPlayer.setActiveAlbum(next);
     }
 }

@@ -31,6 +31,7 @@ import arc.struct.ObjectSet;
 import arc.struct.Seq;
 import arc.util.Align;
 import arc.util.Time;
+import arc.util.Tmp;
 import java.util.ArrayList;
 import java.util.List;
 import mindustry.Vars;
@@ -144,7 +145,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
     public void act(float delta) {
         super.act(delta);
         this.refreshTitleBarColor();
-        if (this.expanded && this.pane != null && Time.globalTime - this.expandTime > 0.35f) {
+        if (this.expanded && this.pane != null && Time.globalTime - this.expandTime > 0.35f * 60f) {
             this.markVisibleRead();
         }
         if (this.expanded && this.pane != null && Core.scene != null && !this.hasMouse() && Core.scene.getScrollFocus() == this.pane) {
@@ -265,10 +266,10 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
         for (Element e : this.list.getChildren()) {
             MessageRow r = (MessageRow) e;
             if (r.read || r.removing || r.entering) continue;
-            float topY = r.localToAscendantCoordinates(this.pane, new Vec2(0.0f, 0.0f)).y;
-            float bottomY = r.localToAscendantCoordinates(this.pane, new Vec2(0.0f, r.getHeight())).y;
             float rh = r.getHeight();
             if (rh <= 0.0f) continue;
+            float topY = r.localToAscendantCoordinates(this.pane, Tmp.v1.set(0.0f, 0.0f)).y;
+            float bottomY = r.localToAscendantCoordinates(this.pane, Tmp.v2.set(0.0f, rh)).y;
             float overlap = Math.min(bottomY, paneH) - Math.max(topY, 0.0f);
             if (overlap < rh * 0.95f) continue;
             r.read = true;
@@ -575,6 +576,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
 
     @Override
     public void messageRemoved(Message msg, int index) {
+        this.readMessages.remove(msg);
         MessageRow row = this.findRow(msg);
         if (row == null || row.removing) {
             return;
@@ -586,6 +588,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
 
     @Override
     public void messageTrimmed(Message msg, int index) {
+        this.readMessages.remove(msg);
         MessageRow row = this.findRow(msg);
         if (row == null) {
             return;
@@ -597,6 +600,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
 
     @Override
     public void messagesCleared() {
+        this.readMessages.clear();
         this.list.clearChildren();
         this.list.setHeight(0.0f);
         this.list.invalidateHierarchy();
@@ -902,7 +906,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
             for (Element e : this.getChildren()) {
                 MessageRow r = (MessageRow) e;
                 if (r.msg.type == MessageType.PERSISTENT) continue;
-                if (!r.read || !(r.msg.ttl >= 0.0f) || r.expired) continue;
+                if (!r.read || !(r.msg.ttl > 0.0f) || r.expired) continue;
                 r.age += delta;
                 if (r.age < r.msg.ttl) continue;
                 r.expired = true;
@@ -1008,7 +1012,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
                         return;
                     }
                     this.container.pack();
-                    arc.math.geom.Vec2 pos = element.localToStageCoordinates(new arc.math.geom.Vec2().set(0.0f, 0.0f));
+                    Vec2 pos = element.localToStageCoordinates(Tmp.v1.set(0.0f, 0.0f));
                     this.container.setPosition(pos.x, pos.y, arc.util.Align.topLeft);
                     this.container.setOrigin(0.0f, element.getHeight());
                 }
@@ -1117,7 +1121,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
 
         /** 画时限倒计时条：展开为满高条、收起为底部细条（仅已读瞬时型时限消息；持续型不受时限约束）。 */
         private void drawCountdown() {
-            if (this.msg.type == MessageType.PERSISTENT || this.msg.ttl < 0.0f || !this.read || this.expired) {
+            if (this.msg.type == MessageType.PERSISTENT || this.msg.ttl <= 0.0f || !this.read || this.expired) {
                 return;
             }
             float alpha = this.color.a * this.parentAlpha;
@@ -1202,7 +1206,10 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
                 style.down = tintStatic(1.0f, 1.0f, 1.0f, 0.35f);
                 this.squareBtn = new Button(style);
                 this.squareBtn.touchable = Touchable.enabled;
-                this.squareBtn.clicked(() -> MessagePanel.instance().markRead(MessageRow.this.msg));
+                this.squareBtn.clicked(() -> {
+                    MessagePanel panel = MessagePanel.instance();
+                    if (panel != null) panel.markRead(MessageRow.this.msg);
+                });
                 if (MessageRow.this.tooltip != null) {
                     this.squareBtn.addListener(MessageRow.this.tooltip);
                 }
