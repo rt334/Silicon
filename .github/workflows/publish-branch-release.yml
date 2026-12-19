@@ -1,0 +1,184 @@
+name: Publish Branch Release
+
+# 独立分支打包发布流水线：
+#   - 专为需要从非 fork/main 分支（默认 fix/music-player-audit）独立构建并发布到
+#     GitHub Release 的场景设计，不合并入 fork/main，不改动 fork-latest 或 README。
+#   - 推送本工作流文件到 fork/main 时自动执行一次；之后可随时在 Actions 页手动触发
+#     (workflow_dispatch) 重新打包发布任意指定分支。
+
+on:
+  push:
+    branches: [fork/main]
+    paths:
+      - '.github/workflows/publish-branch-release.yml'
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: '要独立打包发布的源分支名'
+        required: true
+        default: 'fix/music-player-audit'
+      tag:
+        description: 'GitHub Release Tag 名（建议不含数字，避免干扰 fork-main 自动更新检查）'
+        required: true
+        default: 'music-player-fix'
+      release_title:
+        description: 'GitHub Release 标题'
+        required: false
+        default: 'Silicon 音乐播放器修复独立包 (fix/music-player-audit)'
+      asset_name:
+        description: '上传到 Release 的 JAR 文件名'
+        required: false
+        default: 'Silicon-music-player-fix.jar'
+      prerelease:
+        description: '标记为 Pre-release（保持 fork-latest 为 Latest 标记）'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-branch-release-${{ inputs.tag || 'music-player-fix' }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: ${{ github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[skip ci]') }}
+    runs-on: ubuntu-latest
+    env:
+      TARGET_BRANCH: ${{ inputs.branch || 'fix/music-player-audit' }}
+      RELEASE_TAG: ${{ inputs.tag || 'music-player-fix' }}
+      RELEASE_TITLE: ${{ inputs.release_title || 'Silicon 音乐播放器修复独立包 (fix/music-player-audit)' }}
+      ASSET_NAME: ${{ inputs.asset_name || 'Silicon-music-player-fix.jar' }}
+      PRERELEASE: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.prerelease) || 'true' }}
+
+    steps:
+      - name: Checkout target branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch || 'fix/music-player-audit' }}
+          fetch-depth: 0
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Set up Android build-tools PATH
+        run: echo "${ANDROID_HOME}/build-tools/34.0.0" >> "$GITHUB_PATH"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Build universal mod JAR (Desktop + Android)
+        id: build
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew --no-daemon deploy
+          ls -lh build/libs/
+
+          JAR_PATH="$(find build/libs -maxdepth 1 -iname 'silicon-*-v*.jar' | head -n 1)"
+          if [ -z "$JAR_PATH" ] || [ ! -f "$JAR_PATH" ]; then
+            echo "ERROR: deploy jar not found in build/libs/" >&2
+            exit 1
+          fi
+
+          STAGE_JAR="build/libs/${ASSET_NAME}"
+          if [ "$(realpath "$JAR_PATH")" != "$(realpath -m "$STAGE_JAR")" ]; then
+            cp -f "$JAR_PATH" "$STAGE_JAR"
+          fi
+
+          MOD_VERSION="$(grep -m1 '^version:' mod.hjson | cut -d':' -f2- | tr -d ' \r\n')"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          FULL_SHA="$(git rev-parse HEAD)"
+          BUILD_DATE="$(date -u '+%Y-%m-%d %H:%M UTC')"
+          JAR_BYTES="$(stat -c%s "$STAGE_JAR")"
+
+          {
+            echo "jar_path=${STAGE_JAR}"
+            echo "mod_version=${MOD_VERSION:-unknown}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "full_sha=${FULL_SHA}"
+            echo "build_date=${BUILD_DATE}"
+            echo "jar_bytes=${JAR_BYTES}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.RELEASE_TAG }}-${{ steps.build.outputs.short_sha }}
+          path: ${{ steps.build.outputs.jar_path }}
+
+      - name: Move tag & publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          JAR_PATH: ${{ steps.build.outputs.jar_path }}
+          MOD_VERSION: ${{ steps.build.outputs.mod_version }}
+          SHORT_SHA: ${{ steps.build.outputs.short_sha }}
+          FULL_SHA: ${{ steps.build.outputs.full_sha }}
+          BUILD_DATE: ${{ steps.build.outputs.build_date }}
+          JAR_BYTES: ${{ steps.build.outputs.jar_bytes }}
+        run: |
+          set -euo pipefail
+
+          # 强制把 tag 指到目标分支当前提交，确保 Release 页 Source code 与 JAR 完全对应
+          git tag -f "$RELEASE_TAG" "$FULL_SHA"
+          git push -f origin "refs/tags/${RELEASE_TAG}"
+
+          {
+            printf '## 音乐播放器修复独立构建\n\n'
+            printf '> 本 Release 从分支 `%s` 独立构建发布（Desktop + Android 通用 JAR），与 `fork/main`（`fork-latest`）互相独立。\n\n' "$TARGET_BRANCH"
+            printf -- '- **来源分支**：`%s`\n' "$TARGET_BRANCH"
+            printf -- '- **提交**：`%s`（`%s`）\n' "$SHORT_SHA" "$FULL_SHA"
+            printf -- '- **mod 版本**：`%s`\n' "$MOD_VERSION"
+            printf -- '- **构建时间**：%s\n' "$BUILD_DATE"
+            printf -- '- **安装包**：`%s`（%s bytes，含内置纯 Java 解码器与 Android dex）\n\n' "$ASSET_NAME" "$JAR_BYTES"
+            printf '### 最新提交说明\n\n~~~~text\n'
+            git log -1 --pretty=%B
+            printf '\n~~~~\n'
+          } > build/release-notes.md
+
+          if gh release view "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$JAR_PATH" --repo "${GITHUB_REPOSITORY}" --clobber
+            if [ "$PRERELEASE" = "true" ]; then
+              gh release edit "$RELEASE_TAG" \
+                --repo "${GITHUB_REPOSITORY}" \
+                --title "$RELEASE_TITLE" \
+                --notes-file build/release-notes.md \
+                --prerelease
+            else
+              gh release edit "$RELEASE_TAG" \
+                --repo "${GITHUB_REPOSITORY}" \
+                --title "$RELEASE_TITLE" \
+                --notes-file build/release-notes.md \
+                --prerelease=false
+            fi
+          else
+            if [ "$PRERELEASE" = "true" ]; then
+              gh release create "$RELEASE_TAG" "$JAR_PATH" \
+                --repo "${GITHUB_REPOSITORY}" \
+                --title "$RELEASE_TITLE" \
+                --notes-file build/release-notes.md \
+                --prerelease
+            else
+              gh release create "$RELEASE_TAG" "$JAR_PATH" \
+                --repo "${GITHUB_REPOSITORY}" \
+                --title "$RELEASE_TITLE" \
+                --notes-file build/release-notes.md
+            fi
+          fi
+
+      - name: Job summary
+        run: |
+          {
+            echo "### Branch Release Published"
+            echo "- branch: \`${TARGET_BRANCH}\`"
+            echo "- commit: \`${{ steps.build.outputs.short_sha }}\`"
+            echo "- tag: \`${RELEASE_TAG}\`"
+            echo "- asset: \`${ASSET_NAME}\` (${{ steps.build.outputs.jar_bytes }} bytes)"
+            echo "- release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
+          } >> "$GITHUB_STEP_SUMMARY"
