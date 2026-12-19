@@ -52,6 +52,8 @@ public class MusicBar {
     private static final float TEXT_BTN_H = 34f;
     /** 展开态面板宽度（Scl 单位）：曲名/进度行以 growX 铺满，长曲名在固定宽内滚动裁剪 */
     private static final float EXPANDED_WIDTH = 600f;
+    /** 时长标签最小宽度（Scl 单位）：足够容纳「59:59 / 59:59」避免每秒跳宽，超长曲目再按真实字宽自动扩展 */
+    private static final float TIME_MIN_WIDTH = 156f;
     /** 默认位置：贴左边缘（Scl 单位） */
     private static final float DEFAULT_LEFT = 8f;
     /** 默认位置：屏幕高度比例（≈ 用户当前所在位置，见 settings: pos.y=1147 于 1440 高、uiscale 150%） */
@@ -295,8 +297,9 @@ public class MusicBar {
             infoRow.touchable = Touchable.enabled;
             MarqueeLabel track = new MarqueeLabel(trackLabel(), Styles.outlineLabel);
             track.setColor(Color.white);
-            // 曲名可用宽 = 条宽 - 右侧时长标签 - 边距：条宽随屏幕变化时这里同步（否则窄屏会把时长挤出面板）
-            track.maxPref = Math.max(Scl.scl(120f), barW[0] - Scl.scl(96f) - Scl.scl(24f));
+            // 曲名可用宽 = 条宽 - 右侧时长标签 - 横向边距（bar 左右 margin + infoRow 左右 pad + 时长 padLeft）：
+            // 条宽随屏幕变化时同步收窄，配合 MarqueeLabel.getMinWidth()==0 绝不会把时长挤出面板
+            track.maxPref = Math.max(Scl.scl(80f), barW[0] - Scl.scl(TIME_MIN_WIDTH) - Scl.scl(28f));
             // 曲名既可单击打开弹窗，也可直接按住拖动整条（>5dp 判定为拖动，不误弹设置窗）
             makeDraggable(track, MusicPlayerDialog::open);
             final String[] lastTrack = {trackLabel()};
@@ -306,10 +309,22 @@ public class MusicBar {
             });
             // 进度条需与时间标签共享拖动状态：创建时间标签前先创建滑杆实例，时间标签拖动时预览拖动位置
             final arc.scene.ui.Slider previewSlider = seekSlider();
-            // 曲名 growX 占满剩余（MarqueeLabel 的 this.width 即剩余宽，超过才滚动）；右侧固定时长标签
-            infoRow.add(track).growX().left();
-            final arc.scene.ui.Label timeLbl = new arc.scene.ui.Label("0:00 / --:--", Styles.outlineLabel);
+            // 曲名 growX 占满剩余（minWidth=0 允许随时让位给超长时长，超出自身宽度时由 MarqueeLabel 滚动裁剪）
+            infoRow.add(track).growX().minWidth(0f).left();
+            // 时长标签右对齐且列宽至少覆盖真实文本宽：避免默认左对齐 + 固定过窄导致文字向右溢出悬浮条边框
+            final arc.scene.ui.Label timeLbl = new arc.scene.ui.Label("0:00 / --:--", Styles.outlineLabel) {
+                @Override
+                public float getPrefWidth() {
+                    return Math.max(Scl.scl(TIME_MIN_WIDTH), super.getPrefWidth());
+                }
+
+                @Override
+                public float getMinWidth() {
+                    return getPrefWidth();
+                }
+            };
             timeLbl.setColor(Color.white);
+            timeLbl.setAlignment(Align.right);
             final int[] lastCurSec = {-1};
             final int[] lastLenSec = {-2};
             // 字号与曲名标签/按钮一致（此前单独 0.75 显得比旁边小）
@@ -329,7 +344,7 @@ public class MusicBar {
                     timeLbl.setText(formatFloaterTime(cur, len));
                 }
             });
-            infoRow.add(timeLbl).padLeft(8f).width(96f).right();
+            infoRow.add(timeLbl).padLeft(8f).right();
             // 行高给足（44f 彻底避免上半部被裁），配合 MarqueeLabel 垂直居中
             bar.add(infoRow).growX().pad(2f, 6f, 2f, 6f).left().height(44f);
 
@@ -358,6 +373,7 @@ public class MusicBar {
         if (abnormal) {
             bar.setSize(Math.min(bar.getWidth(), maxW), Math.min(bar.getHeight(), maxH));
         }
+        bar.validate();
         applyStoredPosition();
         Core.scene.root.addChild(bar);
         // 诊断：悬浮条布局参数写入独立追加文件（last_log.txt 每次启动都被覆盖，会冲掉现场证据）
@@ -594,6 +610,12 @@ public class MusicBar {
                 scroll = 0f;
             }
             super.setText(newText);
+        }
+
+        @Override
+        public float getMinWidth() {
+            // 滚动裁剪标签本身可压缩到任意宽度，避免把同行右侧时长标签挤出容器边框
+            return 0f;
         }
 
         @Override

@@ -2,10 +2,15 @@ package silicon.util;
 
 import arc.Core;
 import arc.Events;
+import arc.input.KeyCode;
+import arc.math.Mathf;
 import arc.scene.Element;
 import arc.scene.event.InputEvent;
 import arc.scene.event.InputListener;
+import arc.scene.event.Touchable;
+import arc.scene.ui.Button;
 import arc.scene.ui.TextButton;
+import arc.scene.ui.layout.Scl;
 import arc.scene.ui.layout.Table;
 import arc.util.Http;
 import mindustry.game.EventType;
@@ -267,15 +272,14 @@ public class UpdateChecker {
         }
 
         Table popup = new Table();
+        // 整窗接收点击：支持在弹窗任意空白背景/文字处拖动，同时阻止点穿到下方界面
+        popup.touchable = Touchable.enabled;
         // 用 pane 而非 pane2：pane2 九宫格贴图的上边框为近黑色，在深色背景上不可见
         popup.setBackground(Tex.pane);
         popup.margin(12f);
 
-        // 标题行（可拖动区域）
-        popup.table(tt -> {
-            tt.add(Core.bundle.get("updatecheck.title")).color(Pal.accent).padRight(24f);
-            addDrag(tt, popup);
-        }).padBottom(8f).row();
+        // 标题行
+        popup.add(Core.bundle.get("updatecheck.title")).color(Pal.accent).padBottom(8f).row();
 
         // 内容（版本号去掉 v 前缀显示）
         popup.add(Core.bundle.format("updatecheck.found", latestDisplayVersion(), currentVersion())).padBottom(12f).row();
@@ -304,6 +308,9 @@ public class UpdateChecker {
             bt.button(Core.bundle.get("updatecheck.close"), UpdateChecker::hidePopup).size(170f, 44f).pad(5f);
         });
 
+        // 整个弹窗（标题、正文、空白背景）均可拖动，仅按钮区域保留点击交互
+        addDrag(popup, popup);
+
         // 保持在最上层：每次渲染前若不在 root 最上层则移到末尾
         popup.update(() -> {
             if (Core.scene.root.getChildren().peek() != popup) {
@@ -317,23 +324,50 @@ public class UpdateChecker {
         Core.scene.root.addChild(popup);
     }
 
-    /** 给元素挂拖动监听（拖动时移动窗口） */
+    /** 判断事件命中的目标元素是否位于按钮内部（避免拖动监听抢占按钮点击） */
+    private static boolean isInsideButton(Element actor, Element stopAt) {
+        Element cur = actor;
+        while (cur != null && cur != stopAt) {
+            if (cur instanceof Button) return true;
+            cur = cur.parent;
+        }
+        return false;
+    }
+
+    /** 给元素挂拖动监听（除按钮外整块区域均可左键拖动，采用抓取偏移绝对定位并夹取在屏幕内） */
     static void addDrag(Element target, Table popup) {
+        target.touchable = Touchable.enabled;
         target.addListener(new InputListener() {
-            float lastX, lastY;
+            float grabOffsetX, grabOffsetY;
+            int activePointer = -1;
 
             @Override
-            public boolean touchDown(InputEvent e, float x, float y, int pointer, arc.input.KeyCode button) {
-                lastX = e.stageX;
-                lastY = e.stageY;
+            public boolean touchDown(InputEvent e, float x, float y, int pointer, KeyCode button) {
+                if (button != KeyCode.mouseLeft) return false;
+                if (isInsideButton(e.targetActor, target)) return false;
+                if (activePointer != -1 && activePointer != pointer && Core.input.keyDown(KeyCode.mouseLeft)) return false;
+                activePointer = pointer;
+                grabOffsetX = e.stageX - popup.x;
+                grabOffsetY = e.stageY - popup.y;
+                popup.toFront();
                 return true;
             }
 
             @Override
             public void touchDragged(InputEvent e, float x, float y, int pointer) {
-                popup.moveBy(e.stageX - lastX, e.stageY - lastY);
-                lastX = e.stageX;
-                lastY = e.stageY;
+                if (pointer != activePointer) return;
+                float m = Scl.scl(4f);
+                float maxX = Math.max(m, Core.graphics.getWidth() - popup.getWidth() - m);
+                float maxY = Math.max(m, Core.graphics.getHeight() - popup.getHeight() - m);
+                float nx = Mathf.clamp(e.stageX - grabOffsetX, m, maxX);
+                float ny = Mathf.clamp(e.stageY - grabOffsetY, m, maxY);
+                popup.setPosition(nx, ny);
+            }
+
+            @Override
+            public void touchUp(InputEvent e, float x, float y, int pointer, KeyCode button) {
+                if (pointer != activePointer) return;
+                activePointer = -1;
             }
         });
     }
@@ -356,6 +390,7 @@ public class UpdateChecker {
             }
 
             Table popup = new Table();
+            popup.touchable = Touchable.enabled;
             popup.setBackground(Tex.pane);
             popup.margin(14f);
             popup.add(text).pad(12f).row();
@@ -363,6 +398,7 @@ public class UpdateChecker {
                 popup.remove();
                 if (infoPopup == popup) infoPopup = null;
             }).size(120f, 40f));
+            addDrag(popup, popup);
             // 保持在最上层：每次渲染前若不在 root 最上层则移到末尾
             popup.update(() -> {
                 if (Core.scene.root.getChildren().peek() != popup) {
