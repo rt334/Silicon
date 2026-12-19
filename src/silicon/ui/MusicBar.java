@@ -2,6 +2,7 @@ package silicon.ui;
 
 import arc.Core;
 import arc.Events;
+import arc.func.Cons;
 import arc.graphics.Color;
 import arc.graphics.g2d.Draw;
 import arc.graphics.g2d.Fill;
@@ -13,11 +14,13 @@ import arc.math.geom.Vec2;
 import arc.scene.Element;
 import arc.scene.event.InputEvent;
 import arc.scene.event.InputListener;
+import arc.scene.event.Touchable;
 import arc.scene.ui.ImageButton;
 import arc.scene.ui.TextButton;
 import arc.scene.ui.Tooltip;
 import arc.scene.ui.layout.Scl;
 import arc.scene.ui.layout.Table;
+import arc.struct.Seq;
 import arc.util.Align;
 import arc.util.Log;
 import mindustry.game.EventType;
@@ -61,6 +64,10 @@ public class MusicBar {
     /** 当前展开/收起态播放按钮的引用：供 MusicPlayer 每帧推送刷新（元素自身 update 不可靠，见 syncNow） */
     private static ImageButton playBtn;
     private static ImageButton collapsedBtn;
+    /** 当前悬浮条挂接的所有悬停提示：拖动开始/拆条时统一立即 hide，防止提示悬空残留在旧坐标 */
+    private static final Seq<Tooltip> barTooltips = new Seq<>();
+    /** 是否正处于拖动悬浮条过程中：为 true 时屏蔽一切悬停提示弹出 */
+    private static boolean dragging = false;
 
     private MusicBar() {}
 
@@ -93,23 +100,35 @@ public class MusicBar {
                 build();
                 lastScreenW = sw;
                 lastScreenH = sh;
-            } else if (sw != lastScreenW || sh != lastScreenH) {
-                lastScreenW = sw;
-                lastScreenH = sh;
-                if (bar.getWidth() > sw - Scl.scl(8f) || bar.getHeight() > sh - Scl.scl(8f)) {
-                    detach();
-                    build();
-                } else {
-                    clampBar();
+            } else {
+                // 切窗口/失焦导致 touchUp 丢失时自动解除拖动锁并落盘，避免提示永久被屏蔽
+                if (dragging && !Core.input.keyDown(KeyCode.mouseLeft)) {
+                    dragging = false;
+                    savePosition();
+                }
+                if (sw != lastScreenW || sh != lastScreenH) {
+                    lastScreenW = sw;
+                    lastScreenH = sh;
+                    if (bar.getWidth() > sw - Scl.scl(8f) || bar.getHeight() > sh - Scl.scl(8f)) {
+                        detach();
+                        build();
+                    } else {
+                        clampBar();
+                    }
                 }
             }
         });
     }
 
     private static void build() {
+        hideAllTooltips();
+        barTooltips.clear();
+        dragging = false;
         playBtn = null;
         collapsedBtn = null;
         bar = new Table();
+        // 整条接收点击事件：防止点到空白背景/边距穿透到地图选建筑或下达单位指令，同时支持拖空白区移动
+        bar.touchable = Touchable.enabled;
         // 悬浮条背景：半透明黑（black6 = 60% 黑），既保证按钮/文字对比度、又能透出后面的游戏画面
         // （grayPanel 是纯色 region，会精确铺满元素范围，所以「背景不能完全覆盖」只可能是元素被设得比内容小
         //  —— 两处尺寸都按下文修正过）
@@ -125,7 +144,7 @@ public class MusicBar {
             collapsedBtn = btn; // 供 MusicPlayer 每帧推送刷新（见 syncNow）
             applyPlayIcon(btn);
             playButtonFrameSync(btn);
-            btn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).label(MusicBar::collapsedTooltipText)));
+            addBarTooltip(btn, t -> t.background(Styles.black6).margin(4f).label(MusicBar::collapsedTooltipText));
             bar.add(btn).size(COLLAPSED_BTN);
             makeDraggable(btn, () -> {
                 collapsed = false;
@@ -142,21 +161,22 @@ public class MusicBar {
             // 而曲名行内容需要 ≈580dp（曲名 476 + 时间 96）→ 内容横向溢出面板右沿，
             // 表现为「背景不能完全覆盖」。改为按钮先装进子表，三行各自 growX，面板即精确覆盖内容。
             Table controls = new Table();
+            controls.touchable = Touchable.enabled;
             ImageButton grip = new ImageButton(Icon.move, Styles.flati);
             grip.resizeImage(20f);
-            grip.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipDrag", "Drag to move"))));
+            addBarTooltip(grip, t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipDrag", "Drag to move")));
             controls.add(grip).size(32f).pad(1f);
             makeDraggable(grip);
             ImageButton prevBtn = new ImageButton(Icon.leftOpen, Styles.cleari);
             prevBtn.resizeImage(18f);
             prevBtn.clicked(MusicPlayer::prev);
-            prevBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.prev", "Prev"))));
+            addBarTooltip(prevBtn, t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.prev", "Prev")));
             controls.add(prevBtn).size(32f).pad(1f);
             // 快退（相对 -10s）
             ImageButton rewindBtn = new ImageButton(Icon.leftSmall, Styles.cleari);
             rewindBtn.resizeImage(18f);
             rewindBtn.clicked(() -> MusicPlayer.seekRelative(-10f));
-            rewindBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipRewind", "Rewind 10s"))));
+            addBarTooltip(rewindBtn, t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipRewind", "Rewind 10s")));
             controls.add(rewindBtn).size(32f).pad(1f);
 
             // 播放/暂停
@@ -164,7 +184,7 @@ public class MusicBar {
             play.resizeImage(22f);
             playBtn = play; // 供 MusicPlayer 每帧推送刷新（见 syncNow）
             applyPlayIcon(play);
-            play.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.playpause", "Play/Pause"))));
+            addBarTooltip(play, t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.playpause", "Play/Pause")));
             play.clicked(() -> {
                 // 起播阶段（按钮画成暂停）点击也应当「暂停」，否则这一下反而又发起一次 resume
                 if (MusicPlayer.isPlaying() || MusicPlayer.isStarting()) MusicPlayer.pause(); else MusicPlayer.resume();
@@ -179,12 +199,12 @@ public class MusicBar {
             ImageButton forwardBtn = new ImageButton(Icon.rightSmall, Styles.cleari);
             forwardBtn.resizeImage(18f);
             forwardBtn.clicked(() -> MusicPlayer.seekRelative(10f));
-            forwardBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipForward", "Forward 10s"))));
+            addBarTooltip(forwardBtn, t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipForward", "Forward 10s")));
             controls.add(forwardBtn).size(32f).pad(1f);
             ImageButton nextBtn = new ImageButton(Icon.rightOpen, Styles.cleari);
             nextBtn.resizeImage(18f);
             nextBtn.clicked(MusicPlayer::next);
-            nextBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.next", "Next"))));
+            addBarTooltip(nextBtn, t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.next", "Next")));
             controls.add(nextBtn).size(32f).pad(1f);
 
             // 倍速快捷循环按钮（覆盖 1/16–16x 对数档的常用子集）：0.25 / 0.5 / 1 / 1.5 / 2 / 4 / 8；固定宽度完整显示
@@ -193,7 +213,7 @@ public class MusicBar {
             speedBtn.getLabel().setWrap(false);
             speedBtn.getLabel().setEllipsis(false);
             speedBtn.setColor(Pal.accent);
-            speedBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipSpeed", "Click to cycle speed"))));
+            addBarTooltip(speedBtn, t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipSpeed", "Click to cycle speed")));
             final String[] lastSpeed = {speedLabel()};
             speedBtn.update(() -> {
                 String lbl = speedLabel();
@@ -213,7 +233,7 @@ public class MusicBar {
             albumBtn.getLabel().setWrap(false);
             albumBtn.getLabel().setEllipsis(true);
             albumBtn.setColor(Pal.accent);
-            albumBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipAlbum", "Click to switch album"))));
+            addBarTooltip(albumBtn, t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipAlbum", "Click to switch album")));
             final String[] lastScope = {albumScopeLabel()};
             albumBtn.update(() -> {
                 String lbl = albumScopeLabel();
@@ -226,13 +246,13 @@ public class MusicBar {
             });
             controls.add(albumBtn).width(112f).height(TEXT_BTN_H).pad(1f);
 
-            // 循环模式快捷按钮：点击在 6 种模式间循环。固定宽度（不等长文本切换不导致按钮忽大忽小/点小/换行），
-            // 文案已改为等长的两字中文（关闭/列表/单曲/乱序/单停/随机），配合字号在固定格内完整显示不省略
+            // 循环模式快捷按钮：点击在 3 种模式间循环（顺序 / 随机 / 单曲循环）。
+            // 固定宽度（100f 足够完整容纳「单曲循环」与英文「Repeat 1」），切换文案时不致按钮忽大忽小或换行
             TextButton loopBtn = new TextButton(loopModeLabel(), Styles.flatBordert);
             loopBtn.getLabel().setWrap(false);
             loopBtn.getLabel().setEllipsis(false);
             loopBtn.setColor(Pal.accent);
-            loopBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipLoop", "Click to cycle loop mode"))));
+            addBarTooltip(loopBtn, t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipLoop", "Click to cycle loop mode")));
             final String[] lastLoop = {loopModeLabel()};
             loopBtn.update(() -> {
                 String lbl = loopModeLabel();
@@ -243,20 +263,23 @@ public class MusicBar {
                 lastLoop[0] = loopModeLabel();
                 loopBtn.setText(lastLoop[0]);
             });
-            controls.add(loopBtn).width(64f).height(TEXT_BTN_H).pad(1f);
+            controls.add(loopBtn).width(100f).height(TEXT_BTN_H).pad(1f);
+
+            // 右端弹性留白：把设置与收起按钮贴齐悬浮条右沿，与下方时间标签及进度条右端对齐
+            controls.add().growX();
 
             // 设置按钮：打开音乐播放器设置页
             ImageButton settingsBtn = new ImageButton(Icon.settings, Styles.cleari);
             settingsBtn.resizeImage(18f);
             settingsBtn.clicked(MusicPlayerDialog::open);
-            settingsBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipSettings", "Settings"))));
+            addBarTooltip(settingsBtn, t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipSettings", "Settings")));
             controls.add(settingsBtn).size(32f).pad(1f);
 
             // 收起（最小值化）
             ImageButton collapseBtn = new ImageButton(Icon.down, Styles.cleari);
             collapseBtn.resizeImage(18f);
             collapseBtn.clicked(() -> { collapsed = true; Core.settings.put(CFG_COLLAPSED, true); detach(); });
-            collapseBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.collapse", "Minimize"))));
+            addBarTooltip(collapseBtn, t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.collapse", "Minimize")));
             controls.add(collapseBtn).size(32f).pad(1f);
 
             // 适配屏幕：展开条宽度 = 在「按钮排最小宽」与「600 Scl」之间取屏幕放得下的值。
@@ -269,11 +292,13 @@ public class MusicBar {
             bar.row();
             // 曲名 + 当前/总时长：内嵌横向 Table，growX 铺满整条固定宽度 → 长曲名在条内滚动裁剪、不拉长整条
             Table infoRow = new Table();
+            infoRow.touchable = Touchable.enabled;
             MarqueeLabel track = new MarqueeLabel(trackLabel(), Styles.outlineLabel);
             track.setColor(Color.white);
             // 曲名可用宽 = 条宽 - 右侧时长标签 - 边距：条宽随屏幕变化时这里同步（否则窄屏会把时长挤出面板）
             track.maxPref = Math.max(Scl.scl(120f), barW[0] - Scl.scl(96f) - Scl.scl(24f));
-            track.clicked(() -> MusicPlayerDialog.open());
+            // 曲名既可单击打开弹窗，也可直接按住拖动整条（>5dp 判定为拖动，不误弹设置窗）
+            makeDraggable(track, MusicPlayerDialog::open);
             final String[] lastTrack = {trackLabel()};
             track.update(() -> {
                 String lbl = trackLabel();
@@ -311,6 +336,8 @@ public class MusicBar {
             bar.row();
             // 进度条（独立一行，加高并上下留白，避免滑杆圆钮越界遮挡上方曲名/按钮文字）
             bar.add(previewSlider).growX().height(24f).pad(3f, 6f, 3f, 6f);
+            // 空白背景/边距/时间区也支持直接拖动（严格限定 targetActor，绝不干扰按钮与进度滑块）
+            makeDraggableOnSurfaces(bar, bar, controls, infoRow, timeLbl);
         }
 
         bar.pack();
@@ -628,111 +655,189 @@ public class MusicBar {
         }
     }
 
-    /** 给元素挂拖动监听（用于收起态音符按钮：既能拖动也能单击展开）：
-     *  - 仅响应左键且锁定单个 pointer，防止右键或双指触控劫持拖动。
-     *  - 累计位移超过 5dp 才进入拖动并移动条体；未达阈值则视为单击并触发 onClick。
+    /**
+     * 给悬浮条内元素挂受控悬停提示：
+     * - 按下鼠标（touchDown）即刻隐藏提示，彻底解决「拖动移动」等提示在拖动后悬空残留在旧坐标；
+     * - 拖动进行中（dragging）拒绝 enter/mouseMoved 触发新提示，避免拖到边缘滑过其他按钮时闪出提示；
+     * - 统一登记到 barTooltips，拆条或起拖时全部 hide。
+     */
+    private static void addBarTooltip(Element target, Cons<Table> builder) {
+        Tooltip tip = new Tooltip(builder) {
+            @Override
+            public boolean touchDown(InputEvent event, float x, float y, int pointer, KeyCode button) {
+                hide();
+                return false;
+            }
+
+            @Override
+            public void enter(InputEvent event, float x, float y, int pointer, Element fromActor) {
+                if (dragging) return;
+                super.enter(event, x, y, pointer, fromActor);
+            }
+
+            @Override
+            public boolean mouseMoved(InputEvent event, float x, float y) {
+                if (dragging) {
+                    hide();
+                    return false;
+                }
+                return super.mouseMoved(event, x, y);
+            }
+        };
+        barTooltips.add(tip);
+        target.addListener(tip);
+    }
+
+    /** 立即隐藏当前悬浮条上所有正在显示或待显示的悬停提示 */
+    private static void hideAllTooltips() {
+        for (int i = 0; i < barTooltips.size; i++) {
+            try {
+                barTooltips.get(i).hide();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** 给元素挂拖动监听（用于收起态音符按钮与曲名标签：既能拖动也能单击）：
+     *  - 仅响应左键且锁定单个 pointer，防止右键或双指触控劫持拖动；
+     *  - 累计位移超过 5dp 才进入拖动；使用绝对抓取偏移（grabOffset）定位，撞边后回拉绝不脱手偏位；
+     *  - 未达阈值则视为单击并触发 onClick。
      */
     private static void makeDraggable(Element target, Runnable onClick) {
         target.addListener(new InputListener() {
-            float lastX, lastY;
             float startX, startY;
+            float grabOffsetX, grabOffsetY;
             boolean dragged;
             int activePointer = -1;
 
             @Override
             public boolean touchDown(InputEvent e, float x, float y, int pointer, KeyCode button) {
-                if (button != KeyCode.mouseLeft || activePointer != -1) return false;
+                if (button != KeyCode.mouseLeft || bar == null) return false;
+                if (activePointer != -1 && activePointer != pointer && Core.input.keyDown(KeyCode.mouseLeft)) return false;
                 activePointer = pointer;
-                lastX = e.stageX;
-                lastY = e.stageY;
                 startX = e.stageX;
                 startY = e.stageY;
+                grabOffsetX = e.stageX - bar.x;
+                grabOffsetY = e.stageY - bar.y;
                 dragged = false;
+                hideAllTooltips();
                 return true;
             }
 
             @Override
             public void touchDragged(InputEvent e, float x, float y, int pointer) {
-                if (pointer != activePointer) return;
+                if (pointer != activePointer || bar == null) return;
                 float thresh = Scl.scl(5f);
                 if (!dragged) {
-                    if (Math.abs(e.stageX - startX) < thresh && Math.abs(e.stageY - startY) < thresh) {
-                        return;
-                    }
+                    float dx = e.stageX - startX;
+                    float dy = e.stageY - startY;
+                    if (dx * dx + dy * dy < thresh * thresh) return;
                     dragged = true;
-                    lastX = startX;
-                    lastY = startY;
+                    dragging = true;
+                    hideAllTooltips();
+                    bar.toFront();
                 }
-                moveBar(e.stageX - lastX, e.stageY - lastY);
-                lastX = e.stageX;
-                lastY = e.stageY;
+                setBarPosition(e.stageX - grabOffsetX, e.stageY - grabOffsetY);
             }
 
             @Override
             public void touchUp(InputEvent e, float x, float y, int pointer, KeyCode button) {
                 if (pointer != activePointer) return;
                 activePointer = -1;
+                dragging = false;
                 if (bar == null) return;
                 if (dragged) {
                     savePosition();
-                } else {
+                } else if (onClick != null) {
                     onClick.run();
                 }
             }
         });
     }
 
-    /** 给拖动把手挂拖动监听：touchDown 返回 true 取得焦点，移动整条并持久化位置 */
+    /** 给拖动把手挂拖动监听：按下即记录绝对抓取偏移并隐藏提示，拖动时 1:1 紧跟指针且撞边不偏位 */
     private static void makeDraggable(Element target) {
+        makeDraggableInternal(target, null);
+    }
+
+    /** 仅当点击命中指定非交互区域（如面板空白底/时间行）时触发拖动，绝不抢占按钮或滑块 */
+    private static void makeDraggableOnSurfaces(Element host, Element... surfaces) {
+        makeDraggableInternal(host, surfaces);
+    }
+
+    private static void makeDraggableInternal(Element target, Element[] allowedTargets) {
         target.addListener(new InputListener() {
-            float lastX, lastY;
+            float grabOffsetX, grabOffsetY;
             int activePointer = -1;
 
             @Override
             public boolean touchDown(InputEvent e, float x, float y, int pointer, KeyCode button) {
-                if (button != KeyCode.mouseLeft || activePointer != -1) return false;
+                if (button != KeyCode.mouseLeft || bar == null) return false;
+                if (allowedTargets != null) {
+                    boolean matched = false;
+                    for (Element s : allowedTargets) {
+                        if (e.targetActor == s) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (!matched) return false;
+                }
+                if (activePointer != -1 && activePointer != pointer && Core.input.keyDown(KeyCode.mouseLeft)) return false;
                 activePointer = pointer;
-                lastX = e.stageX;
-                lastY = e.stageY;
+                grabOffsetX = e.stageX - bar.x;
+                grabOffsetY = e.stageY - bar.y;
+                dragging = true;
+                hideAllTooltips();
+                bar.toFront();
                 return true;
             }
 
             @Override
             public void touchDragged(InputEvent e, float x, float y, int pointer) {
-                if (pointer != activePointer) return;
-                moveBar(e.stageX - lastX, e.stageY - lastY);
-                lastX = e.stageX;
-                lastY = e.stageY;
+                if (pointer != activePointer || bar == null) return;
+                hideAllTooltips();
+                setBarPosition(e.stageX - grabOffsetX, e.stageY - grabOffsetY);
             }
 
             @Override
             public void touchUp(InputEvent e, float x, float y, int pointer, KeyCode button) {
                 if (pointer != activePointer) return;
                 activePointer = -1;
+                dragging = false;
                 if (bar == null) return;
                 savePosition();
             }
         });
     }
 
-    /** 拖动即移动「左上角」；夹取保证整条（含收起态按钮）始终完整留在屏幕内 */
-    private static void moveBar(float dx, float dy) {
+    /** 夹取悬浮条 X 坐标到 [margin, max(margin, screenW - barW - margin)] */
+    static float clampBarX(float targetX, float barW, float screenW, float margin) {
+        float maxX = Math.max(margin, screenW - barW - margin);
+        return Mathf.clamp(targetX, margin, maxX);
+    }
+
+    /** 以左上角上边缘为基准夹取悬浮条 Y 坐标（场景 y 向上） */
+    static float clampBarY(float targetY, float barH, float screenH, float margin) {
+        float minTop = margin + barH;
+        float maxTop = Math.max(minTop, screenH - margin);
+        float top = Mathf.clamp(targetY + barH, minTop, maxTop);
+        return top - barH;
+    }
+
+    /** 直接设置悬浮条位置并夹取到屏幕可视区（采用绝对抓取定位，避免撞边后增量偏移） */
+    private static void setBarPosition(float targetX, float targetY) {
         if (bar == null) return;
-        bar.x += dx;
-        bar.y += dy;
-        clampBar();
+        float m = Scl.scl(2f);
+        float x = clampBarX(targetX, bar.getWidth(), Core.graphics.getWidth(), m);
+        float y = clampBarY(targetY, bar.getHeight(), Core.graphics.getHeight(), m);
+        bar.setPosition(x, y);
     }
 
     /** 以左上角为基准夹取：x ∈ [m, w-width-m]，top ∈ [m+height, h-m]（场景 y 向上） */
     private static void clampBar() {
         if (bar == null) return;
-        float m = Scl.scl(2f);
-        float maxX = Math.max(m, Core.graphics.getWidth() - bar.getWidth() - m);
-        bar.x = Mathf.clamp(bar.x, m, maxX);
-        float minTop = m + bar.getHeight();
-        float maxTop = Math.max(minTop, Core.graphics.getHeight() - m);
-        float top = Mathf.clamp(bar.y + bar.getHeight(), minTop, maxTop);
-        bar.y = top - bar.getHeight();
+        setBarPosition(bar.x, bar.y);
     }
 
     /** 持久化当前位置（左上角锚点：x + 上边缘） */
@@ -744,6 +849,9 @@ public class MusicBar {
 
     /** 移除当前控制条：下次 update 依据 collapsed 重建 */
     private static void detach() {
+        hideAllTooltips();
+        barTooltips.clear();
+        dragging = false;
         if (bar == null) return;
         bar.remove();
         bar = null;
@@ -814,7 +922,7 @@ public class MusicBar {
         return String.format(java.util.Locale.US, "%.2fx", s);
     }
 
-    /** 悬浮条循环按钮文字：当前循环模式（6 种中文文案，缺键回退） */
+    /** 悬浮条循环按钮文字：当前循环模式（3 种：顺序 / 随机 / 单曲循环，缺键回退） */
     private static String loopModeLabel() {
         try { String v = Core.bundle.get("musicplayer.loopmode." + MusicPlayer.loopMode()); return v != null && !v.contains("??") ? v : ("loop" + MusicPlayer.loopMode()); } catch (Exception e) { return "loop" + MusicPlayer.loopMode(); }
     }

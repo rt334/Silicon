@@ -32,8 +32,12 @@ import static mindustry.Vars.player;
  * 本机作为 owner 时，声源原点取玩家自身位置；多人远程声源见 {@link MusicNetwork}，可叠加多个。
  */
 public class MusicPlayer {
-    /** 循环模式：0=关闭 1=列表循环 2=单曲循环 3=随机（假随机，队列打乱不重播）4=单曲播完即停 5=随机（真随机，每次独立抽签，可连播同曲） */
-    public static final int LOOP_OFF = 0, LOOP_LIST = 1, LOOP_ONE = 2, LOOP_SHUFFLE = 3, LOOP_ONE_STOP = 4, LOOP_RANDOM = 5;
+    /**
+     * 循环模式（共 3 档，保留原数值编号以与旧配置平滑兼容）：
+     * 1=顺序（列表/专辑顺序循环）、2=单曲循环、3=随机（队列打乱不重播）。
+     * 旧配置值兼容映射见 {@link #normalizeLoopMode(int)}（0/4→1 顺序，5→3 随机）。
+     */
+    public static final int LOOP_LIST = 1, LOOP_ONE = 2, LOOP_SHUFFLE = 3;
 
     private static final String CFG_TRACKS = "musicplayer.tracks";
     private static final String CFG_VOLUME = "musicplayer.volume";
@@ -414,7 +418,7 @@ public class MusicPlayer {
         // （speed≈0.13 来抵消 pitch=10）。修复 pitch 后把 speed 一并复位为 1，恢复「1x=正常速度」。
         if (savedPitch > 2f || savedPitch < 0.25f) speed = 1f;
         Core.settings.put(CFG_SPEED, speed);
-        loopMode = Math.max(0, Math.min(5, Core.settings.getInt(CFG_LOOP, LOOP_LIST)));
+        loopMode = normalizeLoopMode(Core.settings.getInt(CFG_LOOP, LOOP_LIST));
         Core.settings.put(CFG_LOOP, loopMode);
         current = Core.settings.getInt(CFG_LAST, -1);
         abA = Core.settings.getFloat(CFG_AB_A, -1f);
@@ -949,20 +953,18 @@ public class MusicPlayer {
     }
 
     private static void autoAdvance() {
-        switch (loopMode) {
-            case LOOP_ONE:
-                stopLocal();
-                beginPlayback(current);
-                if (playing) bcast("play");
-                break;
-            case LOOP_LIST:
-            case LOOP_SHUFFLE:
-            case LOOP_RANDOM:
-                if (advanceSafely(1)) bcast("next");
-                break;
-            default: // LOOP_OFF / LOOP_ONE_STOP：自然播完即停
+        if (loopMode == LOOP_ONE) {
+            stopLocal();
+            beginPlayback(current);
+            if (playing) bcast("play");
+        } else {
+            // LOOP_LIST（顺序）/ LOOP_SHUFFLE（随机）：自然播完自动推进下一首；作用域为空时停播
+            if (advanceSafely(1)) {
+                bcast("next");
+            } else if (playing) {
                 stopLocal();
                 bcast("stop");
+            }
         }
     }
 
@@ -984,21 +986,7 @@ public class MusicPlayer {
         clearAb();
         stopLocal();
         int nextPos;
-        if (loopMode == LOOP_RANDOM) {
-            if (size == 1) {
-                nextPos = (scope == null) ? 0 : scope[0];
-            } else {
-                int r = arc.math.Mathf.random(size - 1);
-                int pick = (scope == null) ? r : scope[r];
-                if (current >= 0 && pick == current) {
-                    r = (r + 1) % size;
-                    pick = (scope == null) ? r : scope[r];
-                }
-                nextPos = pick;
-            }
-            // 防御：若随机抽中越界或 -1，回退到首曲
-            if (nextPos < 0 || nextPos >= tracks.size) nextPos = (scope == null) ? 0 : scope[0];
-        } else if (loopMode == LOOP_SHUFFLE) {
+        if (loopMode == LOOP_SHUFFLE) {
             int[] order = ensureShuffleOrder();
             size = order.length;
             if (size == 0) return false;
@@ -2105,8 +2093,38 @@ public class MusicPlayer {
         }
     }
 
+    /**
+     * 将旧版/任意循环模式配置值平滑映射到当前 3 档：
+     * 旧 0（关闭）/ 1（列表）/ 4（单停）及越界脏值 → {@link #LOOP_LIST}（顺序）；
+     * 旧 2（单曲） → {@link #LOOP_ONE}（单曲循环）；
+     * 旧 3（乱序）/ 5（真随机） → {@link #LOOP_SHUFFLE}（随机）。
+     */
+    public static int normalizeLoopMode(int raw) {
+        switch (raw) {
+            case LOOP_ONE:
+                return LOOP_ONE;
+            case LOOP_SHUFFLE:
+            case 5: // 旧 LOOP_RANDOM（真随机）→ 随机
+                return LOOP_SHUFFLE;
+            default: // 旧 0(关闭) / 1(列表) / 4(单停) 及越界值 → 顺序
+                return LOOP_LIST;
+        }
+    }
+
+    /** 3 档切换顺序：顺序(1) → 随机(3) → 单曲循环(2) → 顺序(1) */
+    public static int nextLoopMode(int mode) {
+        switch (normalizeLoopMode(mode)) {
+            case LOOP_LIST:
+                return LOOP_SHUFFLE;
+            case LOOP_SHUFFLE:
+                return LOOP_ONE;
+            default:
+                return LOOP_LIST;
+        }
+    }
+
     public static void setLoopMode(int mode) {
-        loopMode = mode;
+        loopMode = normalizeLoopMode(mode);
         Core.settings.put(CFG_LOOP, loopMode);
         if (localVoiceId >= 0) Core.audio.setLooping(localVoiceId, loopMode == LOOP_ONE);
         if (loopMode == LOOP_SHUFFLE) {
@@ -2121,7 +2139,7 @@ public class MusicPlayer {
     }
 
     public static void cycleLoopMode() {
-        setLoopMode((loopMode + 1) % 6);
+        setLoopMode(nextLoopMode(loopMode));
     }
 
     public static boolean isReverse() {

@@ -401,7 +401,7 @@ public class MusicPlayerDialog extends BaseDialog {
             botIcon.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(MusicBar.bundleOr("musicplayer.tipControls", "Playback Controls"))));
             bottom.add(botIcon).size(14f).padRight(4f);
             TextButton loop = textBtn(loopModeText(), null);
-            // 点击即更新文案（固定宽的等长两字中文，不必等下一帧重建）
+            // 点击即更新文案（固定宽 104f 容纳「单曲循环」/「Repeat 1」，3 档切换不致按钮忽大忽小）
             loop.clicked(() -> {
                 MusicPlayer.cycleLoopMode();
                 loop.setText(loopModeText());
@@ -415,7 +415,7 @@ public class MusicPlayerDialog extends BaseDialog {
                     loop.setText(txt);
                 }
             });
-            bottom.add(loop).width(84f).height(BTN_H).pad(2f);
+            bottom.add(loop).width(104f).height(BTN_H).pad(2f);
 
             TextButton rev = textBtn(Core.bundle.get("musicplayer.reverse"), MusicPlayer::toggleReverse);
             rev.update(() -> rev.getLabel().setColor(MusicPlayer.isReverse() ? Pal.accent : Color.white));
@@ -1106,7 +1106,7 @@ public class MusicPlayerDialog extends BaseDialog {
         dlg.show();
     }
 
-    /** 循环模式按钮文案（6 种，缺键回退） */
+    /** 循环模式按钮文案（3 种：顺序 / 随机 / 单曲循环，缺键回退） */
     private static String loopModeText() {
         try { String v = Core.bundle.get("musicplayer.loopmode." + MusicPlayer.loopMode()); return v != null && !v.contains("??") ? v : ("loop" + MusicPlayer.loopMode()); } catch (Exception e) { return "loop" + MusicPlayer.loopMode(); }
     }
