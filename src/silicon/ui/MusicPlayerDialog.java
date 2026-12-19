@@ -2,6 +2,9 @@ package silicon.ui;
 
 import arc.Core;
 import arc.graphics.Color;
+import arc.input.KeyCode;
+import arc.scene.event.InputEvent;
+import arc.scene.event.InputListener;
 import arc.scene.ui.CheckBox;
 import arc.scene.ui.ImageButton;
 import arc.scene.ui.ScrollPane;
@@ -12,6 +15,7 @@ import arc.scene.ui.Tooltip;
 import arc.scene.ui.layout.Table;
 import arc.scene.ui.layout.Scl;
 import arc.struct.Seq;
+import arc.util.Align;
 import mindustry.gen.Icon;
 import mindustry.graphics.Pal;
 import mindustry.ui.Styles;
@@ -19,6 +23,10 @@ import mindustry.ui.dialogs.BaseDialog;
 import silicon.audio.MusicNetwork;
 import silicon.audio.MusicPlayer;
 import silicon.audio.MusicTrack;
+
+import java.io.File;
+import java.util.LinkedHashSet;
+import java.util.List;
 
 /**
  * 音乐播放器弹窗：完整的播放控制 + 曲目库管理。
@@ -292,37 +300,36 @@ public class MusicPlayerDialog extends BaseDialog {
         //    变速不变调需引入 ffmpeg，故只保留一个「倍速」控制，变速即变调，自然声学） ——
         cont.table(analog -> {
             analog.defaults().pad(2f);
-            // 音量面板（0–1000%，100% 在条中间、两侧刻度不同：左半 0–100%、右半 100–1000%；
-            // 指数映射到内部增益 0–10x，100%＝0dB＝增益1）
+            // 音量面板（0–200%，100% 居中；实际增益由 MusicPlayer.volumeToGain 映射到 0..1.0，避免 >100% 削波发糊）
             analog.table(vp -> {
                 vp.background(Styles.grayPanel);
                 vp.margin(6f);
                 vp.defaults().pad(2f);
                 arc.scene.ui.Image volIcon = new arc.scene.ui.Image(Icon.chat);
-                volIcon.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(MusicBar.bundleOr("musicplayer.tipVolume", "Volume 0-1000%"))));
+                volIcon.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(MusicBar.bundleOr("musicplayer.tipVolume", "Volume 0-200%"))));
                 vp.add(volIcon).size(14f).padRight(2f);
                 vp.add(Core.bundle.get("musicplayer.volume")).left().width(42f).padRight(2f);
-                Slider vol = new Slider(0f, 1000f, 1f, false);
+                Slider vol = new Slider(0f, 200f, 1f, false);
                 final boolean[] syncingVol = {false};
-                vol.setValue(pctToVol(gainToPct(MusicPlayer.volume())));
-                final int[] lastVolPct = {Math.round(volToPct(vol.getValue()))};
+                vol.setValue(MusicPlayer.volume() * 100f);
+                final int[] lastVolPct = {Math.round(vol.getValue())};
                 final arc.scene.ui.Label volVal = new arc.scene.ui.Label(pctText(lastVolPct[0]), Styles.outlineLabel);
                 volVal.setColor(Color.white);
                 vol.update(() -> {
-                    float target = pctToVol(gainToPct(MusicPlayer.volume()));
-                    if (!vol.isDragging() && Math.abs(vol.getValue() - target) > 1.5f) {
+                    float target = MusicPlayer.volume() * 100f;
+                    if (!vol.isDragging() && Math.abs(vol.getValue() - target) > 0.5f) {
                         syncingVol[0] = true;
                         vol.setValue(target);
                         syncingVol[0] = false;
                     }
-                    int curPct = Math.round(volToPct(vol.getValue()));
+                    int curPct = Math.round(vol.getValue());
                     if (curPct != lastVolPct[0]) {
                         lastVolPct[0] = curPct;
                         volVal.setText(pctText(curPct));
                     }
                 });
                 vol.changed(() -> {
-                    if (!syncingVol[0]) MusicPlayer.setVolume(pctToGain(volToPct(vol.getValue())));
+                    if (!syncingVol[0]) MusicPlayer.setVolume(vol.getValue() / 100f);
                 });
                 vp.add(vol).growX().width(170f);
                 vp.add(volVal).width(62f).right().padLeft(4f);
@@ -1024,37 +1031,299 @@ public class MusicPlayerDialog extends BaseDialog {
 
 
 
+    /** 批量导入本地音频文件并在主弹窗仍打开时刷新列表与展示导入结果 */
+    private void importLocalFiles(Seq<arc.files.Fi> picked) {
+        Seq<MusicTrack> added = new Seq<>();
+        for (arc.files.Fi f : picked) {
+            String src = f.absolutePath();
+            if (src == null || src.isEmpty()) continue;
+            MusicTrack t = MusicPlayer.addTrack(MusicTrack.LOCAL, src, f.name());
+            if (t != null) {
+                added.add(t);
+                autoAddToCurrentAlbum(t);
+            }
+        }
+        // 若在文件框打开期间主弹窗已被关闭，不再重新弹出或强行重建
+        if (!this.isShown() || this.getScene() != Core.scene) return;
+        if (added.size > 0) {
+            this.rebuild();
+            // 本地导入不退出导入界面：确认结果后重新弹出导入界面，便于继续追加
+            showImportResult(added, this::showAddDialog);
+        } else {
+            showAddDialog();
+        }
+    }
+
+    /**
+     * 桌面端游戏内多选音频文件浏览器：
+     * 替代会同进程加载 Windows comdlg32/IFileOpenDialog 的系统文件框，彻底避免在文件选择窗口中
+     * 右键弹出资源管理器外壳菜单时触发 DPI 缩放异常（游戏窗口变小）及 COM/音频上下文损坏（后续无法播音乐）。
+     */
+    private void localFilePickerDialog() {
+        final String CFG_LAST_DIR = "musicplayer.lastDir";
+        final BaseDialog dlg = new BaseDialog(Core.bundle.get("musicplayer.addLocal"));
+        dlg.cont.background(Styles.black6);
+        dlg.cont.margin(8f);
+
+        final File[] curDir = {
+            LocalAudioFiles.resolveInitialDir(
+                Core.settings.getString(CFG_LAST_DIR, ""),
+                System.getProperty("user.home", "")
+            )
+        };
+        final LinkedHashSet<String> selectedPaths = new LinkedHashSet<>();
+        final Seq<File> visibleAudioFiles = new Seq<>();
+        final Seq<CheckBox> visibleBoxes = new Seq<>();
+        final String[] fileFilter = {""};
+
+        float scl = Math.max(0.5f, Scl.scl(1f));
+        float paneW = Math.min(680f, Math.max(360f, Core.graphics.getWidth() / scl - 64f));
+        float paneH = Math.min(360f, Math.max(180f, Core.graphics.getHeight() / scl * 0.42f));
+
+        final TextField pathField = new TextField(curDir[0].getAbsolutePath());
+        pathField.setMessageText(MusicBar.bundleOr("musicplayer.filePathHint", "Enter folder or audio file path"));
+        final arc.scene.ui.Label pathErr = new arc.scene.ui.Label(
+                MusicBar.bundleOr("musicplayer.fileNotFound", "Path does not exist"), Styles.defaultLabel);
+        pathErr.setColor(Color.scarlet);
+        pathErr.visible = false;
+
+        final TextField searchField = new TextField("");
+        searchField.setMessageText(MusicBar.bundleOr("musicplayer.fileFilter", "Filter files..."));
+        final ImageButton clearFilterBtn = new ImageButton(Icon.cancel, Styles.cleari);
+        clearFilterBtn.visible = false;
+
+        final Table listTable = new Table();
+        listTable.top().left();
+        listTable.defaults().pad(2f).left();
+        final ScrollPane filePane = new ScrollPane(listTable, Styles.defaultPane);
+        filePane.setScrollingDisabled(true, false);
+        filePane.setFadeScrollBars(false);
+
+        final TextButton confirmBtn = textBtn(Core.bundle.get("musicplayer.confirm"), null);
+        final Runnable refreshConfirm = () -> {
+            if (selectedPaths.isEmpty()) {
+                confirmBtn.setText(Core.bundle.get("musicplayer.confirm"));
+            } else {
+                confirmBtn.setText(bundleFormat("musicplayer.fileSelected", "Confirm ({0})", selectedPaths.size()));
+            }
+        };
+
+        final Runnable[] refreshList = new Runnable[1];
+        final arc.func.Cons<File> navigateTo = dir -> {
+            if (dir == null || !dir.isDirectory()) return;
+            curDir[0] = dir;
+            Core.settings.put(CFG_LAST_DIR, dir.getAbsolutePath());
+            pathField.setText(dir.getAbsolutePath());
+            pathErr.visible = false;
+            fileFilter[0] = "";
+            searchField.setText("");
+            clearFilterBtn.visible = false;
+            refreshList[0].run();
+            filePane.setScrollYForce(0f);
+        };
+
+        refreshList[0] = () -> {
+            listTable.clearChildren();
+            visibleAudioFiles.clear();
+            visibleBoxes.clear();
+            File dir = curDir[0];
+            File parent = dir.getParentFile();
+            if (parent != null) {
+                TextButton upRow = new TextButton("..", Styles.flatt);
+                upRow.getLabel().setAlignment(Align.left);
+                upRow.clicked(() -> navigateTo.get(parent));
+                listTable.table(r -> {
+                    r.image(Icon.up).size(18f).color(Pal.accent).padRight(6f);
+                    r.add(upRow).growX().height(32f);
+                }).growX().row();
+            }
+            List<File> entries = LocalAudioFiles.listEntries(dir, fileFilter[0]);
+            if (entries.isEmpty()) {
+                arc.scene.ui.Label empty = new arc.scene.ui.Label(
+                        MusicBar.bundleOr("musicplayer.fileEmpty", "No supported audio files in this folder."),
+                        Styles.defaultLabel);
+                empty.setColor(Color.gray);
+                listTable.add(empty).pad(12f).left().row();
+            } else {
+                for (final File entry : entries) {
+                    if (entry.isDirectory()) {
+                        TextButton dirBtn = new TextButton(MusicBar.escapeMarkup(entry.getName()) + "/", Styles.flatt);
+                        dirBtn.getLabel().setWrap(false);
+                        dirBtn.getLabel().setEllipsis(true);
+                        dirBtn.getLabel().setAlignment(Align.left);
+                        dirBtn.getLabelCell().minWidth(0f).growX();
+                        dirBtn.clicked(() -> navigateTo.get(entry));
+                        listTable.table(r -> {
+                            r.image(Icon.folder).size(18f).color(Pal.accent).padRight(6f);
+                            r.add(dirBtn).growX().minWidth(0f).height(32f);
+                        }).growX().row();
+                    } else {
+                        final String absPath = entry.getAbsolutePath();
+                        CheckBox cb = new CheckBox(MusicBar.escapeMarkup(entry.getName()));
+                        cb.left();
+                        cb.getLabel().setWrap(false);
+                        cb.getLabel().setEllipsis(true);
+                        cb.getLabelCell().minWidth(0f).growX();
+                        cb.setChecked(selectedPaths.contains(absPath));
+                        cb.changed(() -> {
+                            if (cb.isChecked()) selectedPaths.add(absPath);
+                            else selectedPaths.remove(absPath);
+                            refreshConfirm.run();
+                        });
+                        visibleAudioFiles.add(entry);
+                        visibleBoxes.add(cb);
+                        arc.scene.ui.Label sizeLbl = new arc.scene.ui.Label(
+                                LocalAudioFiles.formatFileSize(entry.length()), Styles.outlineLabel);
+                        sizeLbl.setColor(Color.gray);
+                        sizeLbl.setAlignment(Align.right);
+                        listTable.table(r -> {
+                            r.add(cb).growX().minWidth(0f).height(32f).left();
+                            r.add(sizeLbl).width(68f).padLeft(8f).right();
+                        }).growX().row();
+                    }
+                }
+            }
+            refreshConfirm.run();
+        };
+
+        // 快捷位置栏（上级 + 主目录/音乐/桌面/下载 + 盘符）
+        Table quickBar = new Table();
+        quickBar.left();
+        quickBar.defaults().height(BTN_H).pad(2f);
+        quickBar.add(textBtn(MusicBar.bundleOr("musicplayer.fileUp", "Up"), () -> {
+            File p = curDir[0].getParentFile();
+            if (p != null) navigateTo.get(p);
+        })).padRight(4f);
+        for (final LocalAudioFiles.QuickLocation loc : LocalAudioFiles.quickLocations(System.getProperty("user.home", ""))) {
+            String label;
+            if ("home".equals(loc.kind)) label = MusicBar.bundleOr("musicplayer.fileHome", "Home");
+            else if ("music".equals(loc.kind)) label = MusicBar.bundleOr("musicplayer.fileMusic", "Music");
+            else if ("desktop".equals(loc.kind)) label = MusicBar.bundleOr("musicplayer.fileDesktop", "Desktop");
+            else if ("downloads".equals(loc.kind)) label = MusicBar.bundleOr("musicplayer.fileDownloads", "Downloads");
+            else if (loc.kind.startsWith("root:")) label = loc.kind.substring(5);
+            else label = loc.dir.getName();
+            TextButton qBtn = textBtn(MusicBar.escapeMarkup(label), () -> navigateTo.get(loc.dir));
+            quickBar.add(qBtn).padRight(2f);
+        }
+        ScrollPane quickPane = new ScrollPane(quickBar, Styles.defaultPane);
+        quickPane.setScrollingDisabled(false, true);
+        quickPane.setFadeScrollBars(true);
+        dlg.cont.add(quickPane).width(paneW).height(BTN_H + 10f).padBottom(4f).row();
+
+        // 路径输入与跳转栏
+        final Runnable goAction = () -> {
+            File target = LocalAudioFiles.resolvePathInput(pathField.getText(), curDir[0]);
+            if (target == null) {
+                pathErr.visible = true;
+                return;
+            }
+            if (target.isDirectory()) {
+                pathErr.visible = false;
+                navigateTo.get(target);
+            } else if (target.isFile() && LocalAudioFiles.isSupportedAudioName(target.getName())) {
+                pathErr.visible = false;
+                selectedPaths.add(target.getAbsolutePath());
+                File parent = target.getParentFile();
+                if (parent != null && parent.isDirectory()) {
+                    navigateTo.get(parent);
+                } else {
+                    refreshConfirm.run();
+                }
+            } else {
+                pathErr.visible = true;
+            }
+        };
+        pathField.changed(() -> pathErr.visible = false);
+        pathField.addListener(new InputListener() {
+            @Override
+            public boolean keyDown(InputEvent event, KeyCode keycode) {
+                if (keycode == KeyCode.enter) {
+                    goAction.run();
+                    return true;
+                }
+                return false;
+            }
+        });
+        dlg.cont.table(pRow -> {
+            pRow.add(pathField).growX().height(BTN_H);
+            pRow.add(textBtn(MusicBar.bundleOr("musicplayer.fileGo", "Go"), goAction)).width(72f).height(BTN_H).padLeft(4f);
+        }).width(paneW).padBottom(2f).row();
+        dlg.cont.add(pathErr).width(paneW).left().padBottom(2f).row();
+
+        // 当前目录筛选 + 全选/全不选
+        clearFilterBtn.clicked(() -> {
+            fileFilter[0] = "";
+            searchField.setText("");
+            clearFilterBtn.visible = false;
+            refreshList[0].run();
+        });
+        searchField.changed(() -> {
+            fileFilter[0] = searchField.getText();
+            clearFilterBtn.visible = !fileFilter[0].isEmpty();
+            refreshList[0].run();
+        });
+        dlg.cont.table(fRow -> {
+            fRow.image(Icon.zoom).size(14f).padRight(4f);
+            fRow.add(searchField).growX().height(32f);
+            fRow.add(clearFilterBtn).size(28f).padLeft(4f);
+            fRow.add(textBtn(Core.bundle.get("musicplayer.selectAll"), () -> {
+                for (int i = 0; i < visibleAudioFiles.size; i++) {
+                    selectedPaths.add(visibleAudioFiles.get(i).getAbsolutePath());
+                    visibleBoxes.get(i).setChecked(true);
+                }
+                refreshConfirm.run();
+            })).width(84f).height(32f).padLeft(6f);
+            fRow.add(textBtn(Core.bundle.get("musicplayer.selectNone"), () -> {
+                selectedPaths.clear();
+                for (int i = 0; i < visibleBoxes.size; i++) {
+                    visibleBoxes.get(i).setChecked(false);
+                }
+                refreshConfirm.run();
+            })).width(84f).height(32f).padLeft(4f);
+        }).width(paneW).padBottom(4f).row();
+
+        if (filterAlbum != null) {
+            dlg.cont.add("[gray]" + Core.bundle.get("musicplayer.importToAlbum") + ": [accent]"
+                    + MusicBar.escapeMarkup(filterAlbum) + "[]").width(paneW).left().padBottom(4f).row();
+        }
+
+        dlg.cont.add(filePane).width(paneW).height(paneH).padBottom(4f).row();
+
+        confirmBtn.clicked(() -> {
+            Core.settings.put(CFG_LAST_DIR, curDir[0].getAbsolutePath());
+            Seq<arc.files.Fi> picked = new Seq<>();
+            for (String p : selectedPaths) {
+                picked.add(Core.files.absolute(p));
+            }
+            dlg.hide();
+            importLocalFiles(picked);
+        });
+        dlg.buttons.defaults().height(BTN_H).pad(4f);
+        dlg.buttons.add(confirmBtn).width(148f);
+        dlg.buttons.add(textBtn(MusicBar.bundleOr("musicplayer.cancel", "Cancel"), () -> {
+            Core.settings.put(CFG_LAST_DIR, curDir[0].getAbsolutePath());
+            dlg.hide();
+        })).width(120f);
+        dlg.closeOnBack();
+
+        refreshList[0].run();
+        dlg.show();
+    }
+
     private void showSourceInput(int type) {
         if (type == MusicTrack.LOCAL) {
-            // 本地文件：唤起系统文件选择框（支持多选；导入完成后弹出信息确认）
+            if (!mindustry.Vars.mobile) {
+                localFilePickerDialog();
+                return;
+            }
+            // 移动端：唤起系统文件选择框（支持多选；导入完成后弹出信息确认）
             mindustry.ui.FileChooser.FileChooserParams params = new mindustry.ui.FileChooser.FileChooserParams();
             params.open = true;
-            params.extensions = new String[]{"ogg", "mp3", "wav", "flac", "m4a", "wma", "aac", "opus"};
+            params.extensions = LocalAudioFiles.AUDIO_EXTENSIONS;
             params.title = Core.bundle.get("musicplayer.addLocal");
             params.submitMulti(files -> {
-                // 桌面 Platform 用后台 daemon 线程回调，UI 更新与 tracks 改动必须切回主线程
                 final arc.struct.Seq<arc.files.Fi> picked = new arc.struct.Seq<>(files);
-                Core.app.post(() -> {
-                    Seq<MusicTrack> added = new Seq<>();
-                    for (arc.files.Fi f : picked) {
-                        String src = f.absolutePath();
-                        if (src == null || src.isEmpty()) continue;
-                        MusicTrack t = MusicPlayer.addTrack(MusicTrack.LOCAL, src, f.name());
-                        if (t != null) {
-                            added.add(t);
-                            autoAddToCurrentAlbum(t);
-                        }
-                    }
-                    // 若在系统文件框打开期间主弹窗已被关闭，不再重新弹出或强行重建
-                    if (!this.isShown() || this.getScene() != Core.scene) return;
-                    if (added.size > 0) {
-                        this.rebuild();
-                        // 本地导入不退出导入界面：确认结果后重新弹出导入界面，便于继续追加
-                        showImportResult(added, this::showAddDialog);
-                    } else {
-                        showAddDialog();
-                    }
-                });
+                Core.app.post(() -> importLocalFiles(picked));
             });
             return;
         }
@@ -1109,36 +1378,6 @@ public class MusicPlayerDialog extends BaseDialog {
     /** 循环模式按钮文案（3 种：顺序 / 随机 / 单曲循环，缺键回退） */
     private static String loopModeText() {
         try { String v = Core.bundle.get("musicplayer.loopmode." + MusicPlayer.loopMode()); return v != null && !v.contains("??") ? v : ("loop" + MusicPlayer.loopMode()); } catch (Exception e) { return "loop" + MusicPlayer.loopMode(); }
-    }
-
-    // 音量滑杆映射（0–1000%）：100% 位于滑杆正中间，两侧刻度不同。
-    // 滑杆值 x（0–1000）：
-    //   左半 x∈[0,500] → 百分比 0–100%（压缩到左半）
-    //   右半 x∈[500,1000] → 百分比 100–1000%（铺满右半）
-    // 百分比 → 内部增益 g：
-    //   0–100%：g=(P/100)^2  （0→0，100%→1，二次曲线低端更细腻）
-    //   100–1000%：g=10^((P-100)/900)（100%→1，1000%→10，即 +20dB，真的放大千倍音量的 10x）
-    // 即默认 100% 落在滑杆中点（x=500）。
-    private static float volToPct(float x) {
-        if (x <= 500f) return x * 100f / 500f;         // 0..100
-        return 100f + (x - 500f) / 500f * 900f;        // 100..1000
-    }
-
-    private static float pctToVol(float pct) {
-        if (pct <= 100f) return pct * 500f / 100f;     // 0..500
-        return 500f + (pct - 100f) / 900f * 500f;      // 500..1000
-    }
-
-    private static float pctToGain(float pct) {
-        if (pct <= 0f) return 0f;
-        if (pct <= 100f) return (float) java.lang.Math.pow(pct / 100.0, 2.0);
-        return (float) java.lang.Math.pow(10.0, (pct - 100.0) / 900.0);
-    }
-
-    private static float gainToPct(float g) {
-        if (g <= 0f) return 0f;
-        if (g <= 1f) return (float) (100.0 * java.lang.Math.sqrt(g));
-        return (float) (100.0 + 900.0 * java.lang.Math.log10(g));
     }
 
     private static String pctText(float pct) {

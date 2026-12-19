@@ -206,7 +206,7 @@ public final class WavDownsampler {
     }
 
     /** WAV 关键字段：fmt 的采样率/声道/位深 + data 的起点与长度 */
-    private static final class Header {
+    static final class Header {
         int rate;
         int channels;
         int bits;

@@ -106,14 +106,21 @@ public class AudioTranscoder {
         return prev == null || prev.longValue() > maxBytes;
     }
 
-    /** 是否正在转码该 hash（供 UI 显示「转码中」） */
+    /** 倒放转码任务在并发队列中的键名（与正向转码 hash 隔离） */
+    public static String reverseKey(String hash) {
+        return hash + ".rev";
+    }
+
+    /** 是否正在转码该 hash（含倒放 WAV 生成，供 UI 显示「转码中」） */
     public static boolean isTranscoding(String hash) {
-        return hash != null && progress.containsKey(hash);
+        return hash != null && (progress.containsKey(hash) || progress.containsKey(reverseKey(hash)));
     }
 
     /** 转码进度 0..1；-1 表示未知 */
     public static float transcodeProgress(String hash) {
-        Float p = hash == null ? null : progress.get(hash);
+        if (hash == null) return -1f;
+        Float p = progress.get(hash);
+        if (p == null) p = progress.get(reverseKey(hash));
         return p == null ? -1f : p;
     }
 
@@ -199,6 +206,14 @@ public class AudioTranscoder {
         } catch (Exception ignored) {
         }
         return ffmpegPath() != null || available == null;
+    }
+
+    /** 该文件能否生成帧级倒序 WAV：已是 PCM WAV，或具备解码为 WAV 的能力（内置解码器 / FFmpeg） */
+    public static boolean canProduceReverseWav(Fi src) {
+        if (src == null) return false;
+        String name = src.name();
+        if (name != null && name.toLowerCase(java.util.Locale.ROOT).endsWith(".wav")) return true;
+        return canHandle(src);
     }
 
     /** 重新探测（用户在设置里改了路径后调用） */
@@ -309,140 +324,258 @@ public class AudioTranscoder {
                 return;
             }
             Log.info("[Music] transcode worker start hash=" + hash + " src=" + src.absolutePath());
-            Process p = null;
-            ScheduledFuture<?> killTask = null;
             try {
-                if (tmp.exists()) tmp.delete();
-                out.parent().mkdirs();
-
-                // 1) 纯 Java 解码器优先：mp3/flac/m4a/aac/opus 不需要外部程序，跨平台一致
-                boolean done = false;
-                try {
-                    java.io.File srcFile = src.file();
-                    java.io.File tmpFile = tmp.file();
-                    byte[] head = silicon.audio.decode.InternalDecoders.readHead(srcFile, HEAD_PROBE_BYTES);
-                    if (silicon.audio.decode.InternalDecoders.supports(src.name(), head)) {
-                        done = silicon.audio.decode.InternalDecoders.decode(srcFile, tmpFile, src.name(), head,
-                                pct -> {
-                                    if (gen == cancelGen.get()) {
-                                        progress.put(hash, Math.max(0f, Math.min(1f, pct / 100f)));
-                                    }
-                                });
-                    }
-                } catch (Throwable e) {
-                    Log.warn("[SiliconMusic] internal decode error: " + e.getMessage());
-                }
+                decodeToWavBlocking(src, hash, hash, tmp, out, budgetBytes, configuredFfmpeg, pGen, gen);
                 if (gen != cancelGen.get() || Thread.currentThread().isInterrupted()) {
                     cleanupQuiet(hash, gen, tmp);
                     return;
                 }
-                Log.info("[Music] internal decode result=" + done + " hash=" + hash);
-                if (!done && silicon.audio.decode.InternalDecoders.lastError() != null) {
-                    Log.warn("[SiliconMusic] internal decode failed: " + silicon.audio.decode.InternalDecoders.lastError());
-                }
-
-                // 2) 内置解码器不匹配/失败 → 交给 FFmpeg（worker 内允许阻塞解析首次探测）
-                if (!done) {
-                    String exe = ffmpegPathBlocking(configuredFfmpeg, pGen);
-                    if (exe == null) throw new IllegalStateException("no decoder for this format");
-                    if (tmp.exists()) tmp.delete();
-                    float ffmpegTotal = silicon.audio.decode.TrackProbe.durationSeconds(src.file());
-                    String canonicalInput = "file:" + src.file().getCanonicalPath();
-                    ProcessBuilder pb = new ProcessBuilder(
-                            exe, "-hide_banner", "-nostdin", "-v", "error", "-y",
-                            "-protocol_whitelist", "file",
-                            "-i", canonicalInput,
-                            "-vn", "-map_metadata", "-1", "-c:a", "pcm_s16le",
-                            "-f", "wav",
-                            "-progress", "pipe:1", "-nostats",
-                            tmp.absolutePath());
-                    pb.redirectErrorStream(true);
-                    p = pb.start();
-                    final Process proc = p;
-                    running.put(hash, proc);
-                    long deadline = System.currentTimeMillis() + TIMEOUT_MS;
-                    // 独立看门狗到点强杀，防止 FFmpeg 卡住不输出换行导致 readLine() 永久阻塞转码线程
-                    killTask = watchdog.schedule(() -> {
-                        try {
-                            if (proc.isAlive()) proc.destroyForcibly();
-                        } catch (Throwable ignored) {
-                        }
-                    }, TIMEOUT_MS, TimeUnit.MILLISECONDS);
-
-                    try (BufferedReader r = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
-                        String line;
-                        while ((line = r.readLine()) != null) {
-                            if (gen != cancelGen.get() || Thread.currentThread().isInterrupted()) {
-                                proc.destroyForcibly();
-                                break;
-                            }
-                            if (line.startsWith("out_time_ms=")) {
-                                try {
-                                    // FFmpeg -progress 的 out_time_ms 单位实为微秒（μs），非毫秒
-                                    double us = Double.parseDouble(line.substring("out_time_ms=".length()).trim());
-                                    if (ffmpegTotal > 0f && us >= 0) {
-                                        progress.put(hash, (float) Math.min(1.0, (us / 1_000_000.0) / ffmpegTotal));
-                                    } else {
-                                        progress.put(hash, -1f);
-                                    }
-                                } catch (Exception ignored) {
-                                }
-                            }
-                            if (System.currentTimeMillis() > deadline) {
-                                proc.destroyForcibly();
-                                break;
-                            }
-                        }
-                    }
-                    if (gen != cancelGen.get() || Thread.currentThread().isInterrupted()) {
-                        if (proc.isAlive()) proc.destroyForcibly();
-                        cleanupQuiet(hash, gen, tmp);
-                        return;
-                    }
-                    long remainMs = Math.max(1L, deadline - System.currentTimeMillis());
-                    if (!proc.waitFor(remainMs, TimeUnit.MILLISECONDS)) {
-                        proc.destroyForcibly();
-                        throw new IllegalStateException("timeout");
-                    }
-                    int code = proc.exitValue();
-                    if (code != 0) throw new IllegalStateException("ffmpeg exit " + code);
-                }
-
-                if (gen != cancelGen.get() || Thread.currentThread().isInterrupted()) {
-                    cleanupQuiet(hash, gen, tmp);
-                    return;
-                }
-                if (!tmp.exists() || tmp.length() <= 44) throw new IllegalStateException("empty output");
-
-                WavDownsampler.Result shrink = WavDownsampler.shrinkIfNeeded(tmp.file(), budgetBytes);
-                if (shrink.changed) {
-                    Log.info("[Music] long track downsample hash=" + hash + " " + shrink.text);
-                }
-                if (tmp.length() > budgetBytes) {
-                    shrinkAttemptedBudget.put(hash, budgetBytes);
-                } else {
-                    shrinkAttemptedBudget.remove(hash);
-                }
-                if (gen != cancelGen.get() || Thread.currentThread().isInterrupted()) {
-                    cleanupQuiet(hash, gen, tmp);
-                    return;
-                }
-                if (out.exists()) out.delete();
-                tmp.moveTo(out);
                 Log.info("[Music] transcode done hash=" + hash + " bytes=" + out.length());
                 finishSuccess(hash, gen, true);
             } catch (Throwable e) {
-                if (p != null && p.isAlive()) p.destroyForcibly();
                 if (gen != cancelGen.get() || Thread.currentThread().isInterrupted()) {
                     cleanupQuiet(hash, gen, tmp);
                     return;
                 }
                 finishFailure(hash, gen, tmp, String.valueOf(e.getMessage()));
-            } finally {
-                if (killTask != null) killTask.cancel(false);
             }
         });
         futures.put(hash, f);
+    }
+
+    /** 允许普通 16 位 hex hash 与内置曲目键（int-*）作为缓存文件名，阻断路径穿越 */
+    static boolean isValidCacheKey(String hash) {
+        if (hash == null || hash.isEmpty()) return false;
+        if (MusicNetwork.isValidHash(hash)) return true;
+        if (!hash.startsWith("int-") || hash.length() > 36) return false;
+        for (int i = 4; i < hash.length(); i++) {
+            char c = hash.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == '_' || c == '-';
+            if (!ok) return false;
+        }
+        return hash.length() > 4;
+    }
+
+    /**
+     * 请求生成采样帧级倒序 WAV（{@code cache/music/wav/<hash>.rev.wav}），供 SoLoud 顺播实现零卡顿真倒放。
+     * 若正向 WAV 尚不存在，会先走与 {@link #request} 相同的解码流程生成正向 WAV 再倒序。
+     */
+    public static void requestReverse(Fi src, String hash, Runnable onReady, Consumer<String> onFail) {
+        if (src == null || !isValidCacheKey(hash)) {
+            postFail(onFail, "invalid source");
+            return;
+        }
+        final Fi revOut = MusicPlayer.wavCacheFile(hash + ".rev.wav");
+        final Fi revTmp = MusicPlayer.wavCacheFile(hash + ".rev.part");
+        final Fi fwdOut = MusicPlayer.wavCacheFile(hash + ".wav");
+        final Fi fwdTmp = MusicPlayer.wavCacheFile(hash + ".part");
+        if (revOut == null || revTmp == null || fwdOut == null || fwdTmp == null) {
+            postFail(onFail, "no cache dir");
+            return;
+        }
+        final String revKey = reverseKey(hash);
+        final long budgetBytes = maxWavBytes();
+        final String configuredFfmpeg = readConfiguredFfmpeg();
+        final long pGen = probeGen.get();
+        final long gen = cancelGen.get();
+
+        if (attachToExisting(revKey, onReady, onFail)) {
+            return;
+        }
+        if (revOut.exists() && revOut.length() > 44) {
+            if (onReady != null) Core.app.post(onReady);
+            return;
+        }
+        if (!canProduceReverseWav(src) && !(fwdOut.exists() && fwdOut.length() > 44)) {
+            postFail(onFail, "no decoder for reverse");
+            return;
+        }
+
+        List<Waiter> list = createWaiterList(onReady, onFail);
+        List<Waiter> prev = queued.putIfAbsent(revKey, list);
+        if (prev != null) {
+            synchronized (prev) { prev.add(new Waiter(onReady, onFail)); }
+            return;
+        }
+        progress.put(revKey, -1f);
+
+        Future<?> f = pool.submit(() -> {
+            if (gen != cancelGen.get() || Thread.currentThread().isInterrupted()) {
+                cleanupQuiet(revKey, gen, revTmp);
+                return;
+            }
+            Log.info("[Music] reverse wav worker start hash=" + hash + " src=" + src.absolutePath());
+            try {
+                java.io.File forwardWav;
+                if (src.name() != null && src.name().toLowerCase(java.util.Locale.ROOT).endsWith(".wav")
+                        && WavDownsampler.durationSeconds(src.file()) > 0f) {
+                    forwardWav = src.file();
+                } else if (fwdOut.exists() && fwdOut.length() > 44) {
+                    forwardWav = fwdOut.file();
+                } else {
+                    decodeToWavBlocking(src, hash, revKey, fwdTmp, fwdOut, budgetBytes, configuredFfmpeg, pGen, gen);
+                    if (gen != cancelGen.get() || Thread.currentThread().isInterrupted()) {
+                        cleanupQuiet(revKey, gen, revTmp);
+                        return;
+                    }
+                    forwardWav = fwdOut.file();
+                }
+
+                if (revTmp.exists()) revTmp.delete();
+                revOut.parent().mkdirs();
+                boolean ok = WavReverser.reverseWav(forwardWav, revTmp.file(), pct -> {
+                    if (gen == cancelGen.get()) {
+                        progress.put(revKey, Math.max(0f, Math.min(1f, pct / 100f)));
+                    }
+                });
+                if (gen != cancelGen.get() || Thread.currentThread().isInterrupted()) {
+                    cleanupQuiet(revKey, gen, revTmp);
+                    return;
+                }
+                if (!ok || !revTmp.exists() || revTmp.length() <= 44) {
+                    throw new IllegalStateException("empty reversed wav");
+                }
+                if (revOut.exists()) revOut.delete();
+                revTmp.moveTo(revOut);
+                Log.info("[Music] reverse wav done hash=" + hash + " bytes=" + revOut.length());
+                finishSuccess(revKey, gen, true);
+            } catch (Throwable e) {
+                if (gen != cancelGen.get() || Thread.currentThread().isInterrupted()) {
+                    cleanupQuiet(revKey, gen, revTmp);
+                    return;
+                }
+                finishFailure(revKey, gen, revTmp, String.valueOf(e.getMessage()));
+            }
+        });
+        futures.put(revKey, f);
+    }
+
+    /** 在转码工作线程内同步将 src 解码（内置解码器优先，失败回退 FFmpeg）并按预算降采样后落盘到 out */
+    private static void decodeToWavBlocking(
+            Fi src, String hash, String jobKey, Fi tmp, Fi out,
+            long budgetBytes, String configuredFfmpeg, long pGen, long gen) throws Exception {
+        Process p = null;
+        ScheduledFuture<?> killTask = null;
+        try {
+            if (tmp.exists()) tmp.delete();
+            out.parent().mkdirs();
+
+            // 1) 纯 Java 解码器优先：mp3/flac/m4a/aac/opus 不需要外部程序，跨平台一致
+            boolean done = false;
+            try {
+                java.io.File srcFile = src.file();
+                java.io.File tmpFile = tmp.file();
+                byte[] head = silicon.audio.decode.InternalDecoders.readHead(srcFile, HEAD_PROBE_BYTES);
+                if (silicon.audio.decode.InternalDecoders.supports(src.name(), head)) {
+                    done = silicon.audio.decode.InternalDecoders.decode(srcFile, tmpFile, src.name(), head,
+                            pct -> {
+                                if (gen == cancelGen.get()) {
+                                    progress.put(jobKey, Math.max(0f, Math.min(1f, pct / 100f)));
+                                }
+                            });
+                }
+            } catch (Throwable e) {
+                Log.warn("[SiliconMusic] internal decode error: " + e.getMessage());
+            }
+            if (gen != cancelGen.get() || Thread.currentThread().isInterrupted()) return;
+            Log.info("[Music] internal decode result=" + done + " hash=" + hash);
+            if (!done && silicon.audio.decode.InternalDecoders.lastError() != null) {
+                Log.warn("[SiliconMusic] internal decode failed: " + silicon.audio.decode.InternalDecoders.lastError());
+            }
+
+            // 2) 内置解码器不匹配/失败 → 交给 FFmpeg（worker 内允许阻塞解析首次探测）
+            if (!done) {
+                String exe = ffmpegPathBlocking(configuredFfmpeg, pGen);
+                if (exe == null) throw new IllegalStateException("no decoder for this format");
+                if (tmp.exists()) tmp.delete();
+                float ffmpegTotal = silicon.audio.decode.TrackProbe.durationSeconds(src.file());
+                String canonicalInput = "file:" + src.file().getCanonicalPath();
+                ProcessBuilder pb = new ProcessBuilder(
+                        exe, "-hide_banner", "-nostdin", "-v", "error", "-y",
+                        "-protocol_whitelist", "file",
+                        "-i", canonicalInput,
+                        "-vn", "-map_metadata", "-1", "-c:a", "pcm_s16le",
+                        "-f", "wav",
+                        "-progress", "pipe:1", "-nostats",
+                        tmp.absolutePath());
+                pb.redirectErrorStream(true);
+                p = pb.start();
+                final Process proc = p;
+                running.put(jobKey, proc);
+                long deadline = System.currentTimeMillis() + TIMEOUT_MS;
+                // 独立看门狗到点强杀，防止 FFmpeg 卡住不输出换行导致 readLine() 永久阻塞转码线程
+                killTask = watchdog.schedule(() -> {
+                    try {
+                        if (proc.isAlive()) proc.destroyForcibly();
+                    } catch (Throwable ignored) {
+                    }
+                }, TIMEOUT_MS, TimeUnit.MILLISECONDS);
+
+                try (BufferedReader r = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = r.readLine()) != null) {
+                        if (gen != cancelGen.get() || Thread.currentThread().isInterrupted()) {
+                            proc.destroyForcibly();
+                            break;
+                        }
+                        if (line.startsWith("out_time_ms=")) {
+                            try {
+                                // FFmpeg -progress 的 out_time_ms 单位实为微秒（μs），非毫秒
+                                double us = Double.parseDouble(line.substring("out_time_ms=".length()).trim());
+                                if (ffmpegTotal > 0f && us >= 0) {
+                                    progress.put(jobKey, (float) Math.min(1.0, (us / 1_000_000.0) / ffmpegTotal));
+                                } else {
+                                    progress.put(jobKey, -1f);
+                                }
+                            } catch (Exception ignored) {
+                            }
+                        }
+                        if (System.currentTimeMillis() > deadline) {
+                            proc.destroyForcibly();
+                            break;
+                        }
+                    }
+                }
+                if (gen != cancelGen.get() || Thread.currentThread().isInterrupted()) {
+                    if (proc.isAlive()) proc.destroyForcibly();
+                    return;
+                }
+                long remainMs = Math.max(1L, deadline - System.currentTimeMillis());
+                if (!proc.waitFor(remainMs, TimeUnit.MILLISECONDS)) {
+                    proc.destroyForcibly();
+                    throw new IllegalStateException("timeout");
+                }
+                int code = proc.exitValue();
+                if (code != 0) throw new IllegalStateException("ffmpeg exit " + code);
+            }
+
+            if (gen != cancelGen.get() || Thread.currentThread().isInterrupted()) return;
+            if (!tmp.exists() || tmp.length() <= 44) throw new IllegalStateException("empty output");
+
+            WavDownsampler.Result shrink = WavDownsampler.shrinkIfNeeded(tmp.file(), budgetBytes);
+            if (shrink.changed) {
+                Log.info("[Music] long track downsample hash=" + hash + " " + shrink.text);
+            }
+            if (tmp.length() > budgetBytes) {
+                shrinkAttemptedBudget.put(hash, budgetBytes);
+            } else {
+                shrinkAttemptedBudget.remove(hash);
+            }
+            if (gen != cancelGen.get() || Thread.currentThread().isInterrupted()) return;
+            if (out.exists()) out.delete();
+            tmp.moveTo(out);
+        } catch (Throwable e) {
+            if (p != null && p.isAlive()) p.destroyForcibly();
+            if (tmp.exists()) {
+                try { tmp.delete(); } catch (Exception ignored) {}
+            }
+            if (e instanceof Exception) throw (Exception) e;
+            throw new RuntimeException(e);
+        } finally {
+            running.remove(jobKey);
+            if (killTask != null) killTask.cancel(false);
+        }
     }
 
     private static boolean attachToExisting(String hash, Runnable onReady, Consumer<String> onFail) {

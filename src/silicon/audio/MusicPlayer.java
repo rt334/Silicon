@@ -146,6 +146,17 @@ public class MusicPlayer {
         }
     }
 
+    /** 已存在的帧级倒序 WAV（{@code cache/music/wav/<hash>.rev.wav}，供零卡顿真倒放）；没有则返回 null */
+    public static Fi reversedWav(String hash) {
+        if (!AudioTranscoder.isValidCacheKey(hash)) return null;
+        try {
+            Fi f = wavCacheFile(hash + ".rev.wav");
+            return (f != null && f.exists() && f.length() > 44) ? f : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     /** 当前曲目正在解码（转码）时返回本地化进度文本，否则 null。UI（悬浮条/弹窗）用它替代时间显示。 */
     public static String decodeProgressText() {
         MusicTrack t = currentTrack();
@@ -215,6 +226,9 @@ public class MusicPlayer {
             for (Fi f : files) {
                 if (files.size - removed <= CACHE_MAX_FILES && total <= CACHE_MAX_BYTES) break;
                 String baseHash = f.nameWithoutExtension();
+                if (baseHash != null && baseHash.endsWith(".rev")) {
+                    baseHash = baseHash.substring(0, baseHash.length() - 4);
+                }
                 if (isHashInUse(baseHash)) continue;
                 // 源缓存：仍被曲目引用的不动；转码产物（wav/）是派生文件，按 LRU 删（代价只是重新解码）
                 boolean isTranscode = "wav".equalsIgnoreCase(f.parent() == null ? "" : f.parent().name());
@@ -301,6 +315,8 @@ public class MusicPlayer {
     private static final ObjectMap<String, Float> lengthCache = new ObjectMap<>();
     /** 转码失败的曲目 hash：避免每次播放都重试（直接退回原生播放或提示） */
     private static final arc.struct.ObjectSet<String> transcodeFailed = new arc.struct.ObjectSet<>();
+    /** 倒序 WAV 生成失败的曲目 hash：该曲回退到低频 seek 倒放，不反复重试 */
+    private static final arc.struct.ObjectSet<String> reverseFailed = new arc.struct.ObjectSet<>();
 
     /** SoLoud 在**当前游戏版本**确实能播的格式。
      *  注意 flac 不在其中：SoLoud 20260903 已无 flac 解码器（实测 Music.create 直接失败），
@@ -318,7 +334,7 @@ public class MusicPlayer {
     /** 上一帧本地位置（秒），用于识别 LOOP_ONE 原生循环在曲末回绕到 0 的进度回退 */
     private static float lastPos = 0f;
     private static boolean initialized = false;
-    /** 待应用的恢复进度（秒）；<0 表示无。需等声源存活且距建源 ≥300ms 才应用 idSeek */
+    /** 待应用的恢复进度（秒，始终为逻辑正向时间）；<0 表示无。需等声源存活且距建源 ≥300ms 才应用 idSeek */
     private static float pendingResumeSeek = -1f;
     /** 恢复播放（pause→resume）给慢速加载流式声源延长的确认窗口截止时刻（毫秒） */
     private static long resumeGraceUntilMs = 0L;
@@ -328,12 +344,39 @@ public class MusicPlayer {
     private static final long VOICE_SEEK_GUARD_MS = 300L;
     /** 暂停发生前是否确实在播放（记录给 resume 决定是否延长加载确认窗口） */
     private static boolean wasPlayingBeforePause = false;
-    /** 倒放累积回退的目标位置（秒） */
+    /** 当前声源是否为帧级倒序 WAV（true 时由 SoLoud 原生顺播，零逐帧 seek 卡顿） */
+    private static boolean playingReversedStream = false;
+    /** 当前倒序 WAV 的总时长（秒），用于把声源原始位置映射回歌曲逻辑时间 */
+    private static float reversedStreamLen = -1f;
+    /** 降级倒放（无倒序 WAV 时，如无 FFmpeg 的 .ogg）累积回退的目标位置（秒） */
     private static float lastReversePos = 0f;
-    /** 上次倒放实际执行 idSeek 的时刻（毫秒），用于抽稀 */
+    /** 上次降级倒放实际执行 idSeek 的时刻（毫秒） */
     private static long lastReverseSeekAtMs = 0L;
-    /** 倒放抽稀计数（每 N 帧才 seek 一次） */
-    private static int reverseTick = 0;
+    /** 降级倒放 seek 最小间隔（毫秒）：仅在无法生成倒序 WAV 时兜底使用 */
+    private static final long FALLBACK_REVERSE_SEEK_MS = 120L;
+
+    /** 把倒序 WAV 声源原始进度 rawPos 映射为歌曲正向逻辑时间（len → 0） */
+    public static float reverseToLogical(float rawPos, float len) {
+        if (Float.isNaN(rawPos) || Float.isInfinite(rawPos)) return 0f;
+        if (Float.isNaN(len) || Float.isInfinite(len) || len <= 0f) return Math.max(0f, rawPos);
+        return clamp(len - rawPos, 0f, len);
+    }
+
+    /** 把歌曲正向逻辑时间 logicalPos 映射为倒序 WAV 声源原始 seek 位置（0 → len-0.05） */
+    public static float logicalToReverse(float logicalPos, float len) {
+        if (Float.isNaN(logicalPos) || Float.isInfinite(logicalPos)) return 0f;
+        if (Float.isNaN(len) || Float.isInfinite(len) || len <= 0f) return Math.max(0f, logicalPos);
+        return clamp(len - logicalPos, 0f, Math.max(0f, len - 0.05f));
+    }
+
+    /** 当前倒序流的有效总时长（秒） */
+    private static float effectiveReversedLen() {
+        if (reversedStreamLen > 0f && !Float.isNaN(reversedStreamLen) && !Float.isInfinite(reversedStreamLen)) {
+            return reversedStreamLen;
+        }
+        float l = trackLength();
+        return l > 0f ? l : 0f;
+    }
 
     /** seek 结果校验：目标位置（秒） */
     private static float seekVerifyTarget = -1f;
@@ -405,7 +448,7 @@ public class MusicPlayer {
 
         enabled = Core.settings.getBool(CFG_ENABLED, true);
         shareEnabled = Core.settings.getBool(CFG_SHARE, true);
-        volume = clamp(Core.settings.getFloat(CFG_VOLUME, 1f), 0f, 10f);
+        volume = clamp(Core.settings.getFloat(CFG_VOLUME, 1f), 0f, MAX_VOLUME);
         Core.settings.put(CFG_VOLUME, volume);
         // pitch 已无 UI 入口（旧的 0.1–10x 音高功能已移除，只保留倍速 speed）。
         // 历史版本曾把 pitch 持久化为 10（与旧 0.1-10x 范围上限一致），会让实际速率 pitch*speed 变成 10x
@@ -873,8 +916,8 @@ public class MusicPlayer {
                 seekVerifyAtMs = now + 500L;
             }
         }
-        // 倒放：进度按「帧时长(秒) × 实际播放速率(pitch*speed)」反向回退；从 0:00 新开播时自动从曲末开始倒放
-        if (reverse) {
+        // 降级倒放（仅在无法生成帧级倒序 WAV 时，如无 FFmpeg 的 .ogg）：按 120ms 间隔平滑回退
+        if (reverse && !playingReversedStream) {
             if (localVoiceId < 0) return;
             if (!Core.audio.isPlaying(localVoiceId) && !voiceEverPlayed) {
                 if (now - lastBlipMs < ADVANCE_DELAY_MS) return;
@@ -896,8 +939,7 @@ public class MusicPlayer {
             float target = lastReversePos - step;
             lastReversePos = target;
             lastSeekAtMs = now;
-            if (now - lastReverseSeekAtMs >= 25L && ++reverseTick >= 2) {
-                reverseTick = 0;
+            if (now - lastReverseSeekAtMs >= FALLBACK_REVERSE_SEEK_MS) {
                 lastReverseSeekAtMs = now;
                 if (target <= 0f) {
                     stopLocal();
@@ -908,17 +950,27 @@ public class MusicPlayer {
             }
             return;
         }
-        // A-B 区间循环：增加 250ms 冷却避免连续多帧重复 seek
+        // A-B 区间循环：增加 250ms 冷却避免连续多帧重复 seek（真倒放时由 hi 向 lo 播放，到 lo 回跳 hi）
         if (hasAb()) {
             float pos = currentTime();
             float lo = Math.min(abA, abB);
             float hi = Math.max(abA, abB);
-            if (pos >= hi && now - lastAbSeekAtMs >= 250L) {
-                lastAbSeekAtMs = now;
-                seek(lo);
-            } else if (now - lastSeekAtMs >= 1000L && now - lastAbSeekAtMs >= 250L && lastPos - pos > 0.5f) {
-                lastAbSeekAtMs = now;
-                seek(lo);
+            if (playingReversedStream) {
+                if (pos <= lo && now - lastAbSeekAtMs >= 250L) {
+                    lastAbSeekAtMs = now;
+                    seek(hi);
+                } else if (now - lastSeekAtMs >= 1000L && now - lastAbSeekAtMs >= 250L && pos - lastPos > 0.5f) {
+                    lastAbSeekAtMs = now;
+                    seek(hi);
+                }
+            } else {
+                if (pos >= hi && now - lastAbSeekAtMs >= 250L) {
+                    lastAbSeekAtMs = now;
+                    seek(lo);
+                } else if (now - lastSeekAtMs >= 1000L && now - lastAbSeekAtMs >= 250L && lastPos - pos > 0.5f) {
+                    lastAbSeekAtMs = now;
+                    seek(lo);
+                }
             }
             lastPos = currentTime();
         }
@@ -1333,7 +1385,10 @@ public class MusicPlayer {
         // 用户显式点播 → 清掉该曲的转码失败记录，给它一次重试机会
         // （transcodeFailed 原先只增不减：一次瞬时失败会让这首曲整局都播不了，只能重启游戏）
         MusicTrack re = tracks.get(index);
-        if (re != null) transcodeFailed.remove(re.cacheHash);
+        if (re != null) {
+            transcodeFailed.remove(re.cacheHash);
+            reverseFailed.remove(re.cacheHash);
+        }
         stopLocal();
         wasPlayingBeforePause = false;
         resumeGraceUntilMs = 0L;
@@ -1369,9 +1424,11 @@ public class MusicPlayer {
         if (index < 0 || index >= tracks.size) return;
         MusicTrack t = tracks.get(index);
         if (t == null) return;
-        // 新声源重置 seek 可靠性判定与当前时长热缓存
+        // 新声源重置 seek 可靠性判定、倒序流标记与当前时长热缓存
         seekUnreliable = false;
         streamSeekBroken = false;
+        playingReversedStream = false;
+        reversedStreamLen = -1f;
         seekVerifyAtMs = 0L;
         seekVerifyTarget = -1f;
         seekVerifyFails = 0;
@@ -1392,7 +1449,50 @@ public class MusicPlayer {
             toast("musicplayer.cannotPlay", t.name);
             return;
         }
-        if (t.isUrl() || t.isLocal()) {
+        // 内置曲目是 jar 打包资源，无真实磁盘路径，Soloud 与转码器无法直接流式读取 → 先提取为真实缓存文件
+        if (t.isInternal()) {
+            file = extractInternalToRealFile(file, t.source);
+            if (file == null) {
+                SiliconLog.log("Cannot extract internal track " + t.name);
+                return;
+            }
+        }
+        // 倒放开启时优先使用采样帧级倒序 WAV，由 SoLoud 原生顺播，彻底消除逐帧反向 seek 的卡顿/跳帧
+        if (reverse && !reverseFailed.contains(t.cacheHash)) {
+            Fi revWav = reversedWav(t.cacheHash);
+            if (revWav != null) {
+                file = revWav;
+                playingReversedStream = true;
+                reversedStreamLen = WavDownsampler.durationSeconds(revWav.file());
+            } else {
+                Fi decodeSrc = transcodedWav(t.cacheHash);
+                if (decodeSrc == null) {
+                    decodeSrc = file;
+                    if (t.isLocal()) {
+                        Fi orig = originalLocalFile(t);
+                        if (orig != null && orig.exists() && orig.length() > 0) decodeSrc = orig;
+                    }
+                }
+                if (AudioTranscoder.canProduceReverseWav(decodeSrc)) {
+                    final String hash = t.cacheHash;
+                    Log.info("[Music] reverse wav request hash=" + hash + " from=" + decodeSrc.absolutePath());
+                    toast("musicplayer.transcoding", t.name);
+                    AudioTranscoder.requestReverse(decodeSrc, hash, () -> {
+                        Log.info("[Music] reverse wav ready hash=" + hash);
+                        if (reversedWav(hash) == null) {
+                            reverseFailed.add(hash);
+                        }
+                        resumeAsyncPlaybackByHash(hash);
+                    }, msg -> {
+                        Log.warn("[Music] reverse wav failed hash=" + hash + " : " + msg);
+                        reverseFailed.add(hash);
+                        resumeAsyncPlaybackByHash(hash);
+                    });
+                    return;
+                }
+            }
+        }
+        if (!playingReversedStream && (t.isUrl() || t.isLocal())) {
             if (needsTranscode(file) && !transcodeFailed.contains(t.cacheHash)) {
                 Fi wav = transcodedWav(t.cacheHash);
                 Log.info("[Music] play idx=" + index + " name=" + t.name + " hash=" + t.cacheHash
@@ -1459,14 +1559,6 @@ public class MusicPlayer {
                 return;
             }
         }
-        // 内置曲目是 jar 打包资源，无真实磁盘路径，Soloud 无法流式读取 → 先提取为真实缓存文件
-        if (t.isInternal()) {
-            file = extractInternalToRealFile(file, t.source);
-            if (file == null) {
-                SiliconLog.log("Cannot extract internal track " + t.name);
-                return;
-            }
-        }
         Sound snd = null;
         try {
             if (!isAsciiPath(file.absolutePath())) {
@@ -1498,6 +1590,10 @@ public class MusicPlayer {
                 toast("musicplayer.playFail", t == null ? "?" : t.name);
                 return;
             }
+            if (playingReversedStream && reversedStreamLen <= 0f) {
+                float sl = snd.getLength();
+                if (sl > 0f && !Float.isNaN(sl) && !Float.isInfinite(sl)) reversedStreamLen = sl;
+            }
             // 修复（2026-09-03）：把音乐声源挂到 musicBus 而非默认 soundBus——游戏 ESC 暂停时
             // SoundControl 只 setPaused(soundBus)，音乐挂 musicBus 即可在暂停菜单下继续发声，
             // 实现「音乐完全独立于游戏暂停」（需求 Fix 9）。
@@ -1512,11 +1608,14 @@ public class MusicPlayer {
                 }
                 playing = false;
                 localVoiceId = -1;
+                playingReversedStream = false;
+                reversedStreamLen = -1f;
                 toast("musicplayer.playFail", t == null ? "?" : t.name);
                 return;
             }
             int musicVol = Core.settings.getInt("musicvol", -1);
             Log.info("[Music] voice started id=" + id + " len=" + snd.getLength() + "s file=" + file.name()
+                    + " reversed=" + playingReversedStream
                     + " volume=" + effectiveVolume() + " bus=music musicvol=" + musicVol + "%"
                     + (musicVol == 0 ? "  <== game music volume is 0, nothing audible!" : ""));
             Core.audio.setLooping(id, loopMode == LOOP_ONE);
@@ -1524,10 +1623,9 @@ public class MusicPlayer {
             playing = true;
             voiceEverPlayed = false; // 新声源尚未确认进入播放态前不推进
             lastBlipMs = nowMs();
-            lastPos = 0f; // 新播放从 0 起算，避免上一首的残留位置触发 A-B 回绕误判
-            lastReversePos = 0f; // 新播放重置倒放累积位置
+            lastPos = playingReversedStream ? effectiveReversedLen() : 0f; // 新播放初始化 A-B 回绕基线
+            lastReversePos = 0f; // 新播放重置降级倒放累积位置
             lastReverseSeekAtMs = 0L;
-            reverseTick = 0;
             unregisterLocalVoice();
             Voice v = new Voice();
             v.hash = t.cacheHash;
@@ -1646,9 +1744,10 @@ public class MusicPlayer {
         resumeGraceUntilMs = 0L;
         voiceEverPlayed = false;
         autoAdvancing = false;
+        playingReversedStream = false;
+        reversedStreamLen = -1f;
         lastReversePos = 0f;
         lastReverseSeekAtMs = 0L;
-        reverseTick = 0;
         // 清理 seek 校验状态（停播后无需再校验旧 seek）
         seekVerifyAtMs = 0L;
         seekVerifyTarget = -1f;
@@ -1673,9 +1772,14 @@ public class MusicPlayer {
         bcast("stop");
     }
 
+    /** 用户可调音量上限：2.0 表示 200%（100% 为标准档，100–200% 提供 +6 dB 无削波真实增益） */
+    public static final float MAX_VOLUME = 2.0f;
+    /** 应用到 SoLoud 的数字增益上限（0 dBFS = 1.0）：超过 1.0 会触发 SoLoud CLIP_ROUNDOFF 削波压缩，导致声音变糊且不再变响 */
+    private static final float MAX_EFF_VOL = 1.0f;
+
     public static void setVolume(float v) {
         if (Float.isNaN(v) || Float.isInfinite(v)) v = 1f;
-        volume = clamp(v, 0f, 10f); // 0–1000%（对数滑杆输入；本值直接作为 Soloud 音量倍数）
+        volume = clamp(v, 0f, MAX_VOLUME);
         Core.settings.put(CFG_VOLUME, volume);
         // 统一交给 refreshVolumes 按本地/远程口径应用（含 pan），避免重复 native 调用
         refreshVolumes();
@@ -1686,18 +1790,24 @@ public class MusicPlayer {
     }
 
     /**
-     * 应用到 Soloud 的实际音量倍数（0..MAX_EFF_VOL）。
-     * UI 允许滑到 0–1000%（volume 存原始 0..10），100% 即 1.0 倍属正常响度。
-     * 用户明确要求「1000% 真的放大一千倍」（即 10x 增益，对应 1000% = 10 倍），
-     * 故把应用上限放宽到 10.0，让 100%→1.0、1000%→10.0 的比例完整生效，不被削波封顶。
-     * 若个别声源实际爆音，可在此单独收紧（应用端已含 clamp 兜底）。
+     * 将用户音量（0..2.0，对应 0%..200%）映射为无削波的 SoLoud 线性增益（0..1.0）：
+     * - 0%..100%（0..1.0）：感知平方曲线 {@code 0.5 * v^2}，100% 落在 0.5（-6 dBFS），为 >100% 预留 +6 dB 动态余量；
+     * - 100%..200%（1.0..2.0）：指数平滑提升 {@code 0.5 * 2^(v - 1)}，150% ≈ 0.707（+3 dB），200% = 1.0（+6 dB 满幅无失真）。
+     * 增益永不超过 1.0（0 dBFS），因此拉高 >100% 会真实增大响度而不会触发削波发糊。
      */
-    static float effectiveVolume() {
-        if (Float.isNaN(volume) || Float.isInfinite(volume)) return 1f;
-        return clamp(volume, 0f, MAX_EFF_VOL);
+    public static float volumeToGain(float userVol) {
+        if (Float.isNaN(userVol) || Float.isInfinite(userVol)) return 0.5f;
+        float v = clamp(userVol, 0f, MAX_VOLUME);
+        if (v <= 1f) {
+            return 0.5f * v * v;
+        }
+        return clamp(0.5f * (float) Math.pow(2.0, v - 1.0), 0f, MAX_EFF_VOL);
     }
-    /** 应用音量上限：100% = 1.0，1000% = 10.0（用户要求真实的千倍放大） */
-    private static final float MAX_EFF_VOL = 10.0f;
+
+    /** 应用到 Soloud 的实际音量增益（0..1.0，0 dBFS 无削波上限） */
+    static float effectiveVolume() {
+        return volumeToGain(volume);
+    }
 
     public static void setPitch(float p) {
         if (Float.isNaN(p) || Float.isInfinite(p)) p = 1f;
@@ -1795,6 +1905,7 @@ public class MusicPlayer {
         if (localVoiceId >= 0) {
             float p = SoloudBridge.getPosition(localVoiceId);
             if (Float.isNaN(p) || Float.isInfinite(p)) return pausedPosition > 0f ? pausedPosition : 0f;
+            if (playingReversedStream) return reverseToLogical(p, effectiveReversedLen());
             return Math.max(0f, p);
         }
         // 播放器暂停后 localVoiceId=-1，返回保存的进度
@@ -2057,7 +2168,8 @@ public class MusicPlayer {
         if (reverse) lastReversePos = Math.max(0f, seconds);
         if (localVoiceId >= 0) {
             if (Core.audio.isPlaying(localVoiceId) && nowMs() - lastBlipMs >= VOICE_SEEK_GUARD_MS) {
-                SoloudBridge.seek(localVoiceId, seconds);
+                float rawTarget = playingReversedStream ? logicalToReverse(seconds, effectiveReversedLen()) : seconds;
+                SoloudBridge.seek(localVoiceId, rawTarget);
                 if (!reverse) scheduleSeekVerify(seconds);
             } else {
                 deferSeek(seconds);
@@ -2146,18 +2258,25 @@ public class MusicPlayer {
         return reverse;
     }
 
-    /** 切换倒放：开启后进度持续回退；关闭恢复正向。切换不影响当前播放 */
+    /** 切换倒放：正在播放时无缝切换到倒序/正向流并保持当前逻辑进度，避免逐帧 seek 卡顿 */
     public static void toggleReverse() {
+        float curLogical = (playing || pausedByUser) ? currentTime() : -1f;
+        boolean wasActive = playing || isStarting();
         reverse = !reverse;
         Core.settings.put(CFG_REVERSE, reverse);
-        if (reverse) {
-            // 从当前真实进度开始往回退；清空上次的抽稀状态
-            lastReversePos = currentTime();
+        if (wasActive && current >= 0 && current < tracks.size) {
+            pendingAsyncResumePos = curLogical > 0.05f ? curLogical : -1f;
+            stopLocal();
+            beginPlayback(current);
+            if (playing) {
+                pendingAsyncResumePos = -1f;
+                if (curLogical > 0.05f && !isSeekUnreliable()) {
+                    deferSeek(curLogical);
+                }
+            }
+        } else if (reverse) {
+            lastReversePos = Math.max(0f, curLogical);
             lastReverseSeekAtMs = 0L;
-            reverseTick = 0;
-            long now = nowMs();
-            lastBlipMs = now;
-            lastSeekAtMs = now;
         }
     }
 
