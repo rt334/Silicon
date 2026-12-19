@@ -16,13 +16,19 @@ import mindustry.ui.Styles;
 import mindustry.Vars;
 
 import java.io.File;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static mindustry.Vars.ui;
 
 /**
  * 自动检查 GitHub 更新并支持游戏内下载安装。
  * <p>
- * 启动后异步请求 GitHub releases 列表，解析最新 tag 与 jar 资产下载地址；
+ * 启动后异步请求 GitHub releases 列表（CDN 加速源优先、直连兜底，避免国内直连
+ * {@code api.github.com} 触发 TLS 握手 Connection reset），逐条解析 release 对象
+ * （兼容 {@code fork-latest} 滚动发布的标题/正文版本号，并忽略非版本独立分支预发布），
  * 对比当前模组版本（mod.hjson version），有更新时主界面显示更新弹窗。
  * 下载后写入游戏 mods 目录（替换旧 Silicon jar），提示玩家重启游戏。
  */
@@ -39,11 +45,21 @@ public class UpdateChecker {
     public static final String API_URL = "https://api.github.com/repos/" + REPO + "/releases";
     public static final String DOWNLOAD_PREFIX = "https://github.com/" + REPO + "/releases/download/";
 
+    /** 滚动发布 tag 名：tag 本身不含版本号，需从该 release 的标题/正文中提取 mod 版本号 */
+    private static final String ROLLING_TAG = "fork-latest";
+    private static final Pattern VERSION_IN_TEXT = Pattern.compile(
+            "(?<![A-Za-z0-9_.])(v?[a-zA-Z]?\\d+(?:\\.\\d+)+[A-Za-z]?)(?![A-Za-z0-9_.])");
+    private static final Pattern MOD_VERSION_IN_TEXT = Pattern.compile(
+            "(?i)mod\\s*(?:版本[：:]\\s*`?)?(v?[a-zA-Z]?\\d+(?:\\.\\d+)+[A-Za-z]?)");
+    private static final Pattern HAS_VERSION_NUMBER = Pattern.compile(".*\\d+\\.\\d+.*");
+
     /** 是否已检查（启动后只检查一次）。HTTP 线程写/UI 线程读，需 volatile 保证可见性 */
     public static volatile boolean checked = false;
+    /** 是否有检查请求正在进行中，防止重复并发检查 */
+    private static volatile boolean checking = false;
     /** 是否存在更新 */
     public static volatile boolean hasUpdate = false;
-    /** 最新版本号 tag（如 va0.10.0.0，下载 URL 用） */
+    /** 最新版本号（如 a0.14.1.9p 或 va0.13.0.1，用于展示与版本自校验） */
     public static volatile String latestVersion = "";
     /** 最新 jar 下载地址 */
     public static volatile String downloadUrl = "";
@@ -54,6 +70,19 @@ public class UpdateChecker {
     /** 上次检查时间（毫秒）：限制手动检查频率，避免触发 GitHub API 限流 */
     private static long lastCheckTime = 0;
 
+    /** 单条有效 release 候选（已绑定对应 release 内的 .jar 下载地址，不会跨 release 串包） */
+    static final class ReleaseCandidate {
+        final String tag;
+        final String version;
+        final String downloadUrl;
+
+        ReleaseCandidate(String tag, String version, String downloadUrl) {
+            this.tag = tag;
+            this.version = version;
+            this.downloadUrl = downloadUrl;
+        }
+    }
+
     /** 启动后检查一次（异步；失败静默，保持隐藏） */
     public static void check() {
         check(false);
@@ -61,6 +90,7 @@ public class UpdateChecker {
 
     /** 检查更新；force=true 时强制重新检查（用于设置页手动检查按钮） */
     public static void check(boolean force) {
+        if (checking) return;
         if (checked && !force) return;
         if (force && System.currentTimeMillis() - lastCheckTime < 30_000) {
             // 节流：30 秒内不重复手动检查（启动自动检查不占用手动额度）
@@ -69,6 +99,7 @@ public class UpdateChecker {
         }
         if (force) lastCheckTime = System.currentTimeMillis();
         checked = true;
+        checking = true;
         hasUpdate = false;
         latestVersion = "";
         downloadUrl = "";
@@ -83,18 +114,41 @@ public class UpdateChecker {
             dialogShown = false;
         }
         SiliconLog.info("Checking for updates...");
-        Http.get(API_URL, res -> {
+        checkFrom(0, force, false);
+    }
+
+    /** 依次尝试更新检查源：0..CDN_PREFIXES.length-1 为 CDN 加速源，最后一项为 GitHub API 直连 */
+    static void checkFrom(int index, boolean force, boolean sawRateLimit) {
+        if (index > CDN_PREFIXES.length) {
+            checking = false;
+            // 全部源均失败：清零手动节流，方便用户开代理/切网后立即重试
+            if (force) {
+                lastCheckTime = 0;
+                showInfoPopup(Core.bundle.get(sawRateLimit ? "updatecheck.rateLimited" : "updatecheck.failed"));
+            }
+            return;
+        }
+        String url = index < CDN_PREFIXES.length ? CDN_PREFIXES[index] + API_URL : API_URL;
+        Http.get(url).timeout(15000).error(err -> {
+            SiliconLog.info("Update check failed, trying next source: " + url + " (" + err + ")");
+            boolean rateLimited = sawRateLimit || (err instanceof Http.HttpStatusException
+                    && ((Http.HttpStatusException) err).status != null
+                    && ((Http.HttpStatusException) err).status.code == 403);
+            checkFrom(index + 1, force, rateLimited);
+        }).submit(res -> {
             String body = res.getResultAsString();
-            String tag = extractTag(body);
-            String current = currentVersion();
-            if (tag == null) {
-                // 响应异常（限流/格式变化）：手动检查时提示失败
-                if (force) showInfoPopup(Core.bundle.get("updatecheck.failed"));
+            ReleaseCandidate best = findLatestRelease(body);
+            if (best == null) {
+                // 反代抽风返回 HTML 错误页/空响应或截断 JSON 时继续回退下一个源，不误报「已是最新」
+                SiliconLog.info("Update check invalid response, trying next source: " + url);
+                checkFrom(index + 1, force, sawRateLimit);
                 return;
             }
-            if (isNewer(tag, current)) {
-                latestVersion = tag;
-                downloadUrl = findAssetUrl(body, tag);
+            checking = false;
+            String current = currentVersion();
+            if (isNewer(best.version, current)) {
+                latestVersion = best.version;
+                downloadUrl = best.downloadUrl;
                 hasUpdate = true;
                 if (force) {
                     // 手动检查：立即显示弹窗（不限于主界面）
@@ -106,18 +160,6 @@ public class UpdateChecker {
             } else if (force) {
                 // 手动检查且已是最新：居中弹窗提示
                 showInfoPopup(Core.bundle.get("updatecheck.none"));
-            }
-        }, err -> {
-            SiliconLog.info("Update check failed: " + err);
-            if (force) {
-                // GitHub API 限流（403）与普通网络失败区分提示
-                if (err instanceof Http.HttpStatusException
-                        && ((Http.HttpStatusException)err).status != null
-                        && ((Http.HttpStatusException)err).status.code == 403) {
-                    showInfoPopup(Core.bundle.get("updatecheck.rateLimited"));
-                } else {
-                    showInfoPopup(Core.bundle.get("updatecheck.failed"));
-                }
             }
         });
     }
@@ -134,8 +176,216 @@ public class UpdateChecker {
         return latestVersion != null && latestVersion.startsWith("v") ? latestVersion.substring(1) : latestVersion;
     }
 
-    /** 简易解析 JSON 中的 tag_name */
+    /** 从 GitHub /releases JSON 数组中选出版本号最高的有效主线/滚动 release */
+    static ReleaseCandidate findLatestRelease(String body) {
+        if (body == null) return null;
+        List<String> objs = splitTopLevelObjects(body);
+        if (objs.isEmpty()) return null;
+
+        ReleaseCandidate best = null;
+        for (int i = 0; i < objs.size(); i++) {
+            String obj = objs.get(i);
+            if (readTopLevelJsonBoolean(obj, "draft")) continue;
+            String tag = readTopLevelJsonString(obj, "tag_name");
+            if (tag == null || tag.isEmpty()) continue;
+
+            String version = resolveReleaseVersion(tag, obj);
+            if (version == null || version.isEmpty()) continue;
+
+            String asset = findJarUrlInObject(obj);
+            if (asset == null) asset = DOWNLOAD_PREFIX + tag + "/Silicon.jar";
+
+            if (best == null || isNewer(version, best.version)) {
+                best = new ReleaseCandidate(tag, version, asset);
+            }
+        }
+        return best;
+    }
+
+    /** 解析单条 release 对应的版本号：版本 tag 直接采用；fork-latest 从标题/正文提取 mod 版本；其余非版本独立分支预发布忽略 */
+    static String resolveReleaseVersion(String tag, String releaseObj) {
+        if (hasVersionNumber(tag)) return tag;
+        if (ROLLING_TAG.equals(tag)) {
+            String title = readTopLevelJsonString(releaseObj, "name");
+            String fromTitle = extractVersionFromText(title);
+            if (fromTitle != null) return fromTitle;
+            String releaseBody = readTopLevelJsonString(releaseObj, "body");
+            return extractVersionFromText(releaseBody);
+        }
+        return null;
+    }
+
+    static boolean hasVersionNumber(String s) {
+        return s != null && HAS_VERSION_NUMBER.matcher(s).matches();
+    }
+
+    static String extractVersionFromText(String text) {
+        if (text == null || text.isEmpty()) return null;
+        Matcher m = MOD_VERSION_IN_TEXT.matcher(text);
+        if (m.find()) return m.group(1);
+        Matcher g = VERSION_IN_TEXT.matcher(text);
+        return g.find() ? g.group(1) : null;
+    }
+
+    /** 拆分 JSON 顶层数组中的各个 release 对象（正确跳过字符串与转义字符） */
+    static List<String> splitTopLevelObjects(String json) {
+        List<String> out = new ArrayList<>();
+        int start = 0;
+        int len = json.length();
+        while (start < len && Character.isWhitespace(json.charAt(start))) start++;
+        if (start >= len || json.charAt(start) != '[') return out;
+
+        boolean inStr = false;
+        boolean esc = false;
+        int braceDepth = 0;
+        int objStart = -1;
+        for (int i = start + 1; i < len; i++) {
+            char c = json.charAt(i);
+            if (inStr) {
+                if (esc) {
+                    esc = false;
+                } else if (c == '\\') {
+                    esc = true;
+                } else if (c == '"') {
+                    inStr = false;
+                }
+                continue;
+            }
+            if (c == '"') {
+                inStr = true;
+            } else if (c == '{') {
+                if (braceDepth == 0) objStart = i;
+                braceDepth++;
+            } else if (c == '}') {
+                braceDepth--;
+                if (braceDepth == 0 && objStart >= 0) {
+                    out.add(json.substring(objStart, i + 1));
+                    objStart = -1;
+                }
+            }
+        }
+        return out;
+    }
+
+    /** 读取单个 JSON 对象顶层（braceDepth==1, bracketDepth==0）的字符串字段并反转义 */
+    static String readTopLevelJsonString(String obj, String targetKey) {
+        int valStart = findTopLevelValueStart(obj, targetKey);
+        if (valStart < 0 || valStart >= obj.length() || obj.charAt(valStart) != '"') return null;
+        return parseJsonString(obj, valStart);
+    }
+
+    /** 读取单个 JSON 对象顶层的布尔字段 */
+    static boolean readTopLevelJsonBoolean(String obj, String targetKey) {
+        int valStart = findTopLevelValueStart(obj, targetKey);
+        return valStart >= 0 && obj.startsWith("true", valStart);
+    }
+
+    /** 在单个 JSON 对象内定位顶层键 targetKey 对应的冒号后首个非空白字符下标 */
+    private static int findTopLevelValueStart(String obj, String targetKey) {
+        int len = obj.length();
+        int braceDepth = 0;
+        int bracketDepth = 0;
+        for (int i = 0; i < len; i++) {
+            char c = obj.charAt(i);
+            if (c == '"') {
+                int endQuote = findStringEnd(obj, i);
+                if (endQuote < 0) return -1;
+                if (braceDepth == 1 && bracketDepth == 0) {
+                    int k = endQuote + 1;
+                    while (k < len && Character.isWhitespace(obj.charAt(k))) k++;
+                    if (k < len && obj.charAt(k) == ':') {
+                        String key = parseJsonString(obj, i);
+                        if (targetKey.equals(key)) {
+                            int v = k + 1;
+                            while (v < len && Character.isWhitespace(obj.charAt(v))) v++;
+                            return v;
+                        }
+                    }
+                }
+                i = endQuote;
+            } else if (c == '{') {
+                braceDepth++;
+            } else if (c == '}') {
+                braceDepth--;
+            } else if (c == '[') {
+                bracketDepth++;
+            } else if (c == ']') {
+                bracketDepth--;
+            }
+        }
+        return -1;
+    }
+
+    private static int findStringEnd(String s, int openQuote) {
+        boolean esc = false;
+        for (int i = openQuote + 1; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (esc) {
+                esc = false;
+            } else if (c == '\\') {
+                esc = true;
+            } else if (c == '"') {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static String parseJsonString(String s, int openQuote) {
+        StringBuilder sb = new StringBuilder();
+        int len = s.length();
+        for (int i = openQuote + 1; i < len; i++) {
+            char c = s.charAt(i);
+            if (c == '"') return sb.toString();
+            if (c == '\\' && i + 1 < len) {
+                char n = s.charAt(++i);
+                switch (n) {
+                    case '"': sb.append('"'); break;
+                    case '\\': sb.append('\\'); break;
+                    case '/': sb.append('/'); break;
+                    case 'n': sb.append('\n'); break;
+                    case 'r': sb.append('\r'); break;
+                    case 't': sb.append('\t'); break;
+                    case 'u':
+                        if (i + 4 < len) {
+                            try {
+                                sb.append((char) Integer.parseInt(s.substring(i + 1, i + 5), 16));
+                                i += 4;
+                            } catch (NumberFormatException ignored) {
+                                sb.append('u');
+                            }
+                        }
+                        break;
+                    default: sb.append(n); break;
+                }
+            } else {
+                sb.append(c);
+            }
+        }
+        return null;
+    }
+
+    /** 在单条 release 对象内查找首个 .jar 资产下载链接 */
+    static String findJarUrlInObject(String releaseObj) {
+        if (releaseObj == null) return null;
+        int i = releaseObj.indexOf("\"browser_download_url\"");
+        while (i >= 0) {
+            int colon = releaseObj.indexOf(':', i + 22);
+            if (colon < 0) break;
+            int q = releaseObj.indexOf('"', colon + 1);
+            if (q < 0) break;
+            String url = parseJsonString(releaseObj, q);
+            if (url != null && url.endsWith(".jar")) return url;
+            i = releaseObj.indexOf("\"browser_download_url\"", q + 1);
+        }
+        return null;
+    }
+
+    /** 简易解析 JSON 中的 tag_name（保留兼容旧调用/测试） */
     static String extractTag(String body) {
+        if (body == null) return null;
+        ReleaseCandidate best = findLatestRelease(body);
+        if (best != null) return best.version;
         int i = body.indexOf("\"tag_name\"");
         if (i < 0) return null;
         int s = body.indexOf('"', i + 10);
@@ -143,23 +393,15 @@ public class UpdateChecker {
         return s >= 0 && e > s ? body.substring(s + 1, e) : null;
     }
 
-    /** 在 release JSON 中找第一个 .jar 资产地址 */
+    /** 在 release JSON 中找第一个 .jar 资产地址（保留兼容旧调用/测试） */
     static String findAssetUrl(String body, String tag) {
-        int i = body.indexOf("browser_download_url");
-        while (i >= 0) {
-            int s = body.indexOf('"', i + 22);
-            int e = body.indexOf('"', s + 1);
-            if (s >= 0 && e > s) {
-                String url = body.substring(s + 1, e);
-                if (url.endsWith(".jar")) return url;
-            }
-            i = body.indexOf("browser_download_url", i + 1);
-        }
-        return DOWNLOAD_PREFIX + tag + "/Silicon.jar";
+        String url = findJarUrlInObject(body);
+        return url != null ? url : DOWNLOAD_PREFIX + tag + "/Silicon.jar";
     }
 
     /** 版本比较（数字段逐段比）：latest 是否比 current 新 */
     public static boolean isNewer(String latest, String current) {
+        if (latest == null || latest.isEmpty()) return false;
         if (current == null || current.isEmpty()) return true;
         int[] a = parse(latest), b = parse(current);
         for (int i = 0; i < Math.max(a.length, b.length); i++) {
@@ -193,10 +435,11 @@ public class UpdateChecker {
         return out;
     }
 
-    /** CDN 加速前缀（验证可用；下载按 CDN 优先、直连兜底：gh-proxy.com → ghfast.top → 直连） */
+    /** CDN 加速前缀（检查更新与下载共用，CDN 优先、直连兜底：gh-proxy.com → gh-proxy.org → hk.gh-proxy.com → 直连） */
     public static final String[] CDN_PREFIXES = {
         "https://gh-proxy.com/",
-        "https://ghfast.top/",
+        "https://gh-proxy.org/",
+        "https://hk.gh-proxy.com/",
     };
 
     /** 下载新 jar 并安装到 mods 目录（替换旧 Silicon jar）；CDN 优先，直连兜底 */
@@ -282,19 +525,16 @@ public class UpdateChecker {
      * 下载内容是否属于目标版本。
      * <p>
      * 本仓库没有发布 SHA-256 资产，无法做密码学校验；这里用**内容自校验**补一道：
-     * 读 jar 内 {@code mod.hjson} 的 {@code version}，与 release tag 比对。
+     * 读 jar 内 {@code mod.hjson} 的 {@code version}，与目标版本号比对。
      * <ul>
-     *   <li>tag 形如 {@code va0.13.0.1}（带 v 前缀）→ 要求 jar 内 version 严格等于 {@code a0.13.0.1}。
-     *       这能挡住两类真实故障：第三方代理返回过期缓存、以及 {@link #REPO} 曾是上游仓库时
-     *       拿到的上游同名 jar（上游版本号不同，会被拒并降级到下一个源）。</li>
-     *   <li>tag 不是版本号（如滚动发布的 {@code fork-latest}）→ 跳过版本比对，只靠 PK 魔数与长度。</li>
-     *   <li>jar 内读不到 {@code mod.hjson} → 跳过版本比对，避免误杀非标准打包。</li>
+     *   <li>目标版本含数字段（如 {@code va0.13.0.1} 或从 {@code fork-latest} 提取的 {@code a0.14.1.9p}）
+     *       → 要求 jar 内 version 严格等于去 v 前缀后的目标版本，挡住第三方代理的过期缓存与错包。</li>
+     *   <li>目标版本不含数字段或 jar 内读不到 {@code mod.hjson} → 跳过版本比对，只靠 PK 魔数与长度。</li>
      * </ul>
      */
     static boolean jarMatchesTarget(byte[] data) {
-        String want = latestVersion != null && latestVersion.startsWith("v")
-                ? latestVersion.substring(1) : null;
-        if (want == null || want.isEmpty()) return true;
+        String want = latestDisplayVersion();
+        if (want == null || want.isEmpty() || !hasVersionNumber(want)) return true;
         String got = versionInJar(data);
         return got == null || got.equals(want);
     }
