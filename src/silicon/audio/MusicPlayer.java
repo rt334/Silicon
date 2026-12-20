@@ -49,13 +49,26 @@ public class MusicPlayer {
     private static final String CFG_ALBUMS = "musicplayer.albums";
     private static final String CFG_ALBUM = "musicplayer.album";
     private static final String CFG_PLAYLIST = "musicplayer.playlist";
+    private static final String CFG_FAVORITES = "musicplayer.favorites";
+    private static final String CFG_RECENT = "musicplayer.recent";
     private static final String CFG_SPEED = "musicplayer.speed";
     private static final String CFG_AB_A = "musicplayer.ab.a";
     private static final String CFG_AB_B = "musicplayer.ab.b";
     private static final String CFG_REVERSE = "musicplayer.reverse";
+    private static final String CFG_MUTED = "musicplayer.muted";
+    private static final String CFG_RESUME_POS = "musicplayer.resumePosEnabled";
+    private static final String CFG_LAST_POS = "musicplayer.lastPos";
+    private static final String CFG_FADE = "musicplayer.fadeEnabled";
+    private static final String CFG_DUCK_NATIVE = "musicplayer.duckNative";
+    private static final String CFG_HOTKEYS = "musicplayer.hotkeysEnabled";
+    private static final String CFG_LYRICS = "musicplayer.lyricsEnabled";
+    private static final String CFG_REMOTE_VOL = "musicplayer.remoteVolume";
+    private static final String CFG_MUTED_OWNERS = "musicplayer.mutedOwners";
 
-    /** 特殊作用域标识：当前按「播放列表」队列播放（与自建专辑名隔离） */
+    /** 特殊作用域标识：播放列表 / 收藏 / 最近播放（与自建专辑名隔离） */
     public static final String PLAYLIST_SCOPE = "__silicon_playlist__";
+    public static final String FAVORITES_SCOPE = "__silicon_favorites__";
+    public static final String RECENT_SCOPE = "__silicon_recent__";
 
     private static final String[] INTERNAL_KEYS = {
         "game1","game2","game3","game4","game5","game6","game7","game8","game9",
@@ -540,6 +553,49 @@ public class MusicPlayer {
     /** 远程播放者 owner → 其当前播放曲目 hash（mp-pos 到达时定位声源用） */
     private static final ObjectMap<String, String> ownerHash = new ObjectMap<>();
 
+    /** 收藏（我喜欢的音乐）与最近播放历史（存曲目 cacheHash） */
+    private static final Seq<String> favorites = new Seq<>();
+    private static final Seq<String> recent = new Seq<>();
+    /** 被屏蔽的联机玩家 key（uuid 或 id:N） */
+    private static final java.util.LinkedHashSet<String> mutedOwners = new java.util.LinkedHashSet<>();
+
+    /** 静音、断点续播、淡入淡出、原版 BGM 避让、快捷键、同步歌词、联机独立音量、睡眠定时器状态 */
+    private static boolean muted = false;
+    private static boolean resumePositionEnabled = true;
+    private static long lastPosPersistMs = 0L;
+    private static boolean fadeEnabled = true;
+    private static final long FADE_IN_MS = 320L;
+    private static final long FADE_OUT_MS = 180L;
+    private static long fadeStartMs = 0L;
+    private static boolean fadeActive = false;
+    private static boolean fadeInDir = true;
+    private static Runnable pendingAfterFade = null;
+    private static boolean duckNativeBgm = true;
+    private static boolean hotkeysEnabled = true;
+    private static boolean lyricsEnabled = true;
+    private static float remoteVolume = 1f;
+    private static long sleepEndMs = 0L;
+    private static boolean stopAfterCurrent = false;
+
+    /** 当前曲目的 .lrc 歌词缓存 */
+    private static String loadedLyricsHash = null;
+    private static java.util.List<MusicLyrics.Line> loadedLyrics = java.util.Collections.emptyList();
+
+    /** 缓存占用统计快照 */
+    public static final class CacheStats {
+        public final int fileCount;
+        public final long totalBytes;
+        public final int wavCount;
+        public final long wavBytes;
+
+        public CacheStats(int fileCount, long totalBytes, int wavCount, long wavBytes) {
+            this.fileCount = fileCount;
+            this.totalBytes = totalBytes;
+            this.wavCount = wavCount;
+            this.wavBytes = wavBytes;
+        }
+    }
+
     static String ownerPlayingHash(String ownerUuid) {
         return ownerHash.get(ownerUuid);
     }
@@ -580,28 +636,54 @@ public class MusicPlayer {
         Core.settings.put(CFG_AB_A, abA);
         Core.settings.put(CFG_AB_B, abB);
         reverse = Core.settings.getBool(CFG_REVERSE, false);
+        muted = Core.settings.getBool(CFG_MUTED, false);
+        resumePositionEnabled = Core.settings.getBool(CFG_RESUME_POS, true);
+        fadeEnabled = Core.settings.getBool(CFG_FADE, true);
+        duckNativeBgm = Core.settings.getBool(CFG_DUCK_NATIVE, true);
+        hotkeysEnabled = Core.settings.getBool(CFG_HOTKEYS, true);
+        lyricsEnabled = Core.settings.getBool(CFG_LYRICS, true);
+        remoteVolume = clamp(Core.settings.getFloat(CFG_REMOTE_VOL, 1f), 0f, MAX_VOLUME);
         loadTracks();
         loadAlbums();
         loadPlaylist();
+        loadFavorites();
+        loadRecent();
+        loadMutedOwners();
         String alb = Core.settings.getString(CFG_ALBUM, "");
         activeAlbum = (alb == null || alb.isEmpty()) ? null : alb;
         // 持久化专辑若已被删除则回退到全部，避免悬浮条显示幽灵专辑名且 next/prev 失效
-        if (activeAlbum != null && !PLAYLIST_SCOPE.equals(activeAlbum) && !existsAlbum(activeAlbum)) activeAlbum = null;
+        if (activeAlbum != null && !isSpecialScope(activeAlbum) && !existsAlbum(activeAlbum)) activeAlbum = null;
         if (PLAYLIST_SCOPE.equals(activeAlbum) && playlist.size == 0) activeAlbum = null;
+        if (FAVORITES_SCOPE.equals(activeAlbum) && favorites.size == 0) activeAlbum = null;
+        if (RECENT_SCOPE.equals(activeAlbum) && recent.size == 0) activeAlbum = null;
         // current 越界（含空库 tracks.size==0）时回退到 -1，避免 currentTrack/trackLength/resume 越界崩溃
         if (current < -1 || current >= tracks.size) {
             current = -1;
             Core.settings.put(CFG_LAST, current);
+            Core.settings.put(CFG_LAST_POS, 0f);
+        } else if (resumePositionEnabled && current >= 0) {
+            float savedPos = Core.settings.getFloat(CFG_LAST_POS, 0f);
+            if (!Float.isNaN(savedPos) && !Float.isInfinite(savedPos) && savedPos > 1f && savedPos < 12f * 3600f) {
+                pausedPosition = savedPos;
+            }
         }
 
         Events.run(EventType.Trigger.update, MusicPlayer::update);
-        // 退出地图（回到主菜单/进地图编辑器）时立刻停止播放（含 0:00 暂停态与转码中）
+        // 退出地图（回到主菜单/进地图编辑器）时先保存断点再立刻停止播放（含 0:00 暂停态与转码中）
         Events.on(EventType.StateChangeEvent.class, e -> {
             if (e.to == mindustry.core.GameState.State.menu && (isAudioActive() || pausedPosition > 0f)) {
                 Log.info("[Music] leaving map, stopping playback");
-                stop();
+                float savePos = playing ? currentTime() : pausedPosition;
+                if (resumePositionEnabled && savePos > 1f) {
+                    Core.settings.put(CFG_LAST_POS, savePos);
+                }
+                stopImmediate(false);
             }
         });
+    }
+
+    public static boolean isSpecialScope(String scope) {
+        return PLAYLIST_SCOPE.equals(scope) || FAVORITES_SCOPE.equals(scope) || RECENT_SCOPE.equals(scope);
     }
 
     private static void loadAlbums() {
@@ -659,6 +741,75 @@ public class MusicPlayer {
 
     private static void savePlaylist() {
         Core.settings.put(CFG_PLAYLIST, json.toJson(playlist, String[].class, String.class));
+    }
+
+    private static void loadFavorites() {
+        favorites.clear();
+        String raw = Core.settings.getString(CFG_FAVORITES, "");
+        if (raw != null && !raw.isEmpty()) {
+            try {
+                String[] arr = json.fromJson(String[].class, raw);
+                if (arr != null) {
+                    for (String h : arr) {
+                        if (h != null && !h.isEmpty() && !favorites.contains(h) && indexOfHash(h) >= 0) {
+                            favorites.add(h);
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                favorites.clear();
+            }
+        }
+    }
+
+    private static void saveFavorites() {
+        Core.settings.put(CFG_FAVORITES, json.toJson(favorites, String[].class, String.class));
+    }
+
+    private static void loadRecent() {
+        recent.clear();
+        String raw = Core.settings.getString(CFG_RECENT, "");
+        if (raw != null && !raw.isEmpty()) {
+            try {
+                String[] arr = json.fromJson(String[].class, raw);
+                if (arr != null) {
+                    for (String h : arr) {
+                        if (h != null && !h.isEmpty() && !recent.contains(h) && indexOfHash(h) >= 0) {
+                            recent.add(h);
+                            if (recent.size >= MusicLibraryUtils.MAX_RECENT_HISTORY) break;
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                recent.clear();
+            }
+        }
+    }
+
+    private static void saveRecent() {
+        Core.settings.put(CFG_RECENT, json.toJson(recent, String[].class, String.class));
+    }
+
+    private static void loadMutedOwners() {
+        mutedOwners.clear();
+        String raw = Core.settings.getString(CFG_MUTED_OWNERS, "");
+        if (raw != null && !raw.isEmpty()) {
+            try {
+                String[] arr = json.fromJson(String[].class, raw);
+                if (arr != null) {
+                    for (String o : arr) {
+                        if (o != null && !o.isEmpty()) mutedOwners.add(o);
+                    }
+                }
+            } catch (Exception e) {
+                mutedOwners.clear();
+            }
+        }
+    }
+
+    private static void saveMutedOwners() {
+        String[] arr = mutedOwners.toArray(new String[0]);
+        Core.settings.put(CFG_MUTED_OWNERS, json.toJson(arr, String[].class, String.class));
     }
 
     private static void loadTracks() {
@@ -851,31 +1002,42 @@ public class MusicPlayer {
     public static boolean addToPlaylist(String hash) {
         if (hash == null || hash.isEmpty()) return false;
         java.util.List<String> one = java.util.Collections.singletonList(hash);
-        return addToPlaylist(one) > 0;
+        return addToPlaylist(one).added > 0;
     }
 
-    /** 多选歌曲批量加入播放列表（保持顺序、自动去重、跳过曲库中不存在的条目），返回本次新增数量 */
-    public static int addToPlaylist(Iterable<String> hashes) {
-        if (hashes == null) return 0;
-        java.util.List<String> valid = new java.util.ArrayList<>();
+    /** 多选歌曲批量加入播放列表（保持顺序、自动去重、跳过曲库中不存在或本地缺失的条目），返回加入统计 */
+    public static EnqueueResult addToPlaylist(Iterable<String> hashes) {
+        if (hashes == null) return new EnqueueResult(0, 0, 0);
+        java.util.List<String> toAdd = new java.util.ArrayList<>();
+        java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<>();
+        int already = 0;
+        int missing = 0;
         for (String h : hashes) {
-            if (h == null || h.isEmpty()) continue;
+            if (h == null || h.isEmpty() || !seen.add(h)) continue;
             MusicTrack t = trackByHash(h);
-            if (t != null && isTrackAvailableLocally(t)) {
-                valid.add(h);
+            if (t == null || !isTrackAvailableLocally(t)) {
+                missing++;
+                continue;
+            }
+            if (playlist.contains(h)) {
+                already++;
+            } else {
+                toAdd.add(h);
             }
         }
-        if (valid.isEmpty()) return 0;
-        java.util.ArrayList<String> cur = new java.util.ArrayList<>(playlist.size);
-        for (int i = 0; i < playlist.size; i++) cur.add(playlist.get(i));
-        int added = MusicAlbumShare.mergeUnique(cur, valid);
-        if (added > 0) {
-            playlist.clear();
-            for (String h : cur) playlist.add(h);
-            savePlaylist();
-            shuffleDirty = true;
+        int added = 0;
+        if (!toAdd.isEmpty()) {
+            java.util.ArrayList<String> cur = new java.util.ArrayList<>(playlist.size + toAdd.size());
+            for (int i = 0; i < playlist.size; i++) cur.add(playlist.get(i));
+            added = MusicAlbumShare.mergeUnique(cur, toAdd);
+            if (added > 0) {
+                playlist.clear();
+                for (String h : cur) playlist.add(h);
+                savePlaylist();
+                shuffleDirty = true;
+            }
         }
-        return added;
+        return new EnqueueResult(added, already, missing);
     }
 
     /** 从播放列表移除指定曲目（不影响曲库与专辑） */
@@ -928,16 +1090,19 @@ public class MusicPlayer {
         shuffleDirty = true;
     }
 
-    /** 切换到播放列表作用域（正在播放时不打断当前曲目；若当前未播且 startIfIdle 为 true，自动起播列表首曲） */
-    public static void activatePlaylist(boolean startIfIdle) {
-        if (playlist.size == 0) return;
+    /** 切换到播放列表作用域（正在播放时不打断当前曲目；若当前未播且 startIfIdle 为 true，自动起播列表首曲）。
+     *  若列表为空或无本地可播曲目返回 false。 */
+    public static boolean activatePlaylist(boolean startIfIdle) {
+        if (playlist.size == 0) return false;
+        int first = firstTrackOfAlbum(PLAYLIST_SCOPE);
+        if (first < 0) return false;
         activeAlbum = PLAYLIST_SCOPE;
         Core.settings.put(CFG_ALBUM, PLAYLIST_SCOPE);
         shuffleDirty = true;
         if (startIfIdle && !playing && !isStarting()) {
-            int first = firstTrackOfAlbum(PLAYLIST_SCOPE);
-            if (first >= 0) play(first);
+            play(first);
         }
+        return true;
     }
 
     /** 一键将整个专辑内本地可用的曲目按顺序加入播放列表，并激活播放列表作用域 */
@@ -947,27 +1112,584 @@ public class MusicPlayer {
             return new EnqueueResult(0, 0, 0);
         }
         reconcileAlbumRefs(a);
-        java.util.List<String> toAdd = new java.util.ArrayList<>();
-        int already = 0;
-        int missing = 0;
+        java.util.List<String> ordered = new java.util.ArrayList<>(a.hashes.size);
         for (int i = 0; i < a.hashes.size; i++) {
-            String h = a.hashes.get(i);
-            MusicTrack t = trackByHash(h);
-            if (t == null || !isTrackAvailableLocally(t)) {
-                missing++;
-                continue;
-            }
-            if (playlist.contains(h)) {
-                already++;
-            } else {
-                toAdd.add(h);
-            }
+            ordered.add(a.hashes.get(i));
         }
-        int added = addToPlaylist(toAdd);
-        if (added > 0 || already > 0) {
+        EnqueueResult res = addToPlaylist(ordered);
+        if (res.added > 0 || res.alreadyInPlaylist > 0) {
             activatePlaylist(startIfIdle);
         }
-        return new EnqueueResult(added, already, missing);
+        return res;
+    }
+
+    // ------------------------------------------------------------------
+    // 下一首播放（插队）、收藏、最近播放、重命名与缺失文件重新定位
+    // ------------------------------------------------------------------
+
+    /** 插队「下一首播放」：将指定曲目插入播放列表当前播放曲目的紧邻下一位，不打断正在播放的歌曲 */
+    public static boolean playNext(String hash) {
+        if (hash == null || hash.isEmpty()) return false;
+        MusicTrack t = trackByHash(hash);
+        if (t == null || !isTrackAvailableLocally(t)) return false;
+
+        MusicTrack cur = currentTrack();
+        String curHash = (cur != null && (playing || isStarting() || pausedByUser)) ? cur.cacheHash : null;
+
+        java.util.ArrayList<String> list = new java.util.ArrayList<>(playlist.size + 2);
+        for (int i = 0; i < playlist.size; i++) list.add(playlist.get(i));
+
+        // 若正在播的曲目尚未在播放列表中，先把它放在队首，保证播完本曲后下一首恰好是插队曲
+        if (curHash != null && !curHash.equals(hash) && !list.contains(curHash)) {
+            list.add(0, curHash);
+        }
+        int pos = MusicLibraryUtils.insertPlayNext(list, curHash, hash);
+        if (pos < 0) return false;
+
+        playlist.clear();
+        for (String h : list) playlist.add(h);
+        savePlaylist();
+        activeAlbum = PLAYLIST_SCOPE;
+        Core.settings.put(CFG_ALBUM, PLAYLIST_SCOPE);
+        shuffleDirty = true;
+        if (!playing && !isStarting() && !pausedByUser) {
+            int idx = indexOfHash(hash);
+            if (idx >= 0) play(idx);
+        }
+        return true;
+    }
+
+    /** 收藏曲目列表（按添加顺序） */
+    public static Seq<String> favorites() {
+        return favorites;
+    }
+
+    public static boolean isFavoritesScope() {
+        return FAVORITES_SCOPE.equals(activeAlbum);
+    }
+
+    public static boolean isFavorite(String hash) {
+        return hash != null && !hash.isEmpty() && favorites.contains(hash);
+    }
+
+    /** 切换曲目收藏状态，返回切换后是否已收藏 */
+    public static boolean toggleFavorite(String hash) {
+        if (hash == null || hash.isEmpty()) return false;
+        if (favorites.contains(hash)) {
+            while (favorites.remove(hash)) {}
+            saveFavorites();
+            if (favorites.size == 0 && FAVORITES_SCOPE.equals(activeAlbum)) {
+                activeAlbum = null;
+                Core.settings.put(CFG_ALBUM, "");
+            }
+            shuffleDirty = true;
+            return false;
+        }
+        if (indexOfHash(hash) < 0) return false;
+        favorites.add(hash);
+        saveFavorites();
+        shuffleDirty = true;
+        return true;
+    }
+
+    /** 一键将全部收藏曲目加入播放列表 */
+    public static EnqueueResult addFavoritesToPlaylist(boolean startIfIdle) {
+        java.util.List<String> list = new java.util.ArrayList<>(favorites.size);
+        for (int i = 0; i < favorites.size; i++) list.add(favorites.get(i));
+        EnqueueResult res = addToPlaylist(list);
+        if (res.added > 0 || res.alreadyInPlaylist > 0) activatePlaylist(startIfIdle);
+        return res;
+    }
+
+    /** 最近播放历史（最近优先，上限 50 首） */
+    public static Seq<String> recentTracks() {
+        return recent;
+    }
+
+    public static boolean isRecentScope() {
+        return RECENT_SCOPE.equals(activeAlbum);
+    }
+
+    private static void recordRecentTrack(String hash) {
+        if (hash == null || hash.isEmpty()) return;
+        java.util.ArrayList<String> list = new java.util.ArrayList<>(recent.size + 1);
+        for (int i = 0; i < recent.size; i++) list.add(recent.get(i));
+        MusicLibraryUtils.recordRecent(list, hash, MusicLibraryUtils.MAX_RECENT_HISTORY);
+        recent.clear();
+        for (String h : list) recent.add(h);
+        saveRecent();
+    }
+
+    public static void clearRecentTracks() {
+        if (recent.size == 0) return;
+        recent.clear();
+        saveRecent();
+        if (RECENT_SCOPE.equals(activeAlbum)) {
+            activeAlbum = null;
+            Core.settings.put(CFG_ALBUM, "");
+        }
+        shuffleDirty = true;
+    }
+
+    /** 一键将最近播放曲目加入播放列表 */
+    public static EnqueueResult addRecentToPlaylist(boolean startIfIdle) {
+        java.util.List<String> list = new java.util.ArrayList<>(recent.size);
+        for (int i = 0; i < recent.size; i++) list.add(recent.get(i));
+        EnqueueResult res = addToPlaylist(list);
+        if (res.added > 0 || res.alreadyInPlaylist > 0) activatePlaylist(startIfIdle);
+        return res;
+    }
+
+    /** 重命名曲库中的曲目显示名 */
+    public static boolean renameTrack(String hash, String newName) {
+        if (hash == null || hash.isEmpty()) return false;
+        String clean = MusicAlbumShare.sanitizeText(newName, MAX_TRACK_NAME_LENGTH);
+        if (clean.isEmpty()) return false;
+        MusicTrack t = trackByHash(hash);
+        if (t == null) return false;
+        t.name = clean;
+        saveTracks();
+        boolean albumDirty = false;
+        for (Album a : albums) {
+            if (a == null) continue;
+            MusicAlbumShare.TrackRef ref = a.findRef(hash);
+            if (ref != null) {
+                ref.name = clean;
+                albumDirty = true;
+            }
+        }
+        if (albumDirty) saveAlbums();
+        return true;
+    }
+
+    /** 重命名已有自定义专辑（不允许重名或为空） */
+    public static boolean renameAlbum(String oldName, String newName) {
+        if (oldName == null || isSpecialScope(oldName)) return false;
+        String clean = MusicAlbumShare.sanitizeText(newName, MAX_ALBUM_NAME_LENGTH);
+        if (clean.isEmpty() || isSpecialScope(clean)) return false;
+        if (oldName.equals(clean)) return true;
+        if (findAlbum(clean) != null) return false;
+        Album a = findAlbum(oldName);
+        if (a == null) return false;
+        a.name = clean;
+        saveAlbums();
+        if (oldName.equals(activeAlbum)) {
+            activeAlbum = clean;
+            Core.settings.put(CFG_ALBUM, clean);
+        }
+        return true;
+    }
+
+    /**
+     * 为本地缺失（灰显）的曲目或分享专辑缺失条目重新指定本机音频文件。
+     * 自动迁移所有专辑、播放列表、收藏与最近播放历史中的旧 hash 引用，保留原有排序位置。
+     */
+    public static MusicTrack relinkLocalTrack(String oldHash, String newAbsolutePath) {
+        if (oldHash == null || oldHash.isEmpty() || newAbsolutePath == null || newAbsolutePath.trim().isEmpty()) {
+            return null;
+        }
+        String src = newAbsolutePath.trim();
+        if (src.length() > MAX_SOURCE_LENGTH || !EXT_WHITELIST.matcher(src).find()) return null;
+        Fi file;
+        try {
+            file = Core.files.absolute(src);
+        } catch (Exception e) {
+            return null;
+        }
+        if (file == null || !file.exists() || file.isDirectory()) return null;
+
+        String newHash = hashOf(src);
+        MusicTrack oldTrack = trackByHash(oldHash);
+        MusicTrack targetTrack = trackByHash(newHash);
+
+        if (oldTrack != null && oldTrack.isLocal()) {
+            if (targetTrack != null && targetTrack != oldTrack) {
+                // 目标新文件已在曲库中：迁移所有引用后移除失效旧条目
+                replaceHashReferences(oldHash, newHash);
+                int oldIdx = tracks.indexOf(oldTrack);
+                if (oldIdx >= 0) removeTrack(oldIdx);
+            } else {
+                // 原地更新旧 LOCAL 曲目的路径与 hash，保留用户自定义曲名
+                oldTrack.source = src;
+                oldTrack.cacheHash = newHash;
+                if (oldTrack.name == null || oldTrack.name.trim().isEmpty()) {
+                    oldTrack.name = file.name();
+                }
+                saveTracks();
+                targetTrack = oldTrack;
+                replaceHashReferences(oldHash, newHash);
+            }
+        } else {
+            // 分享专辑里的纯缺失 TrackRef（曲库中无对应条目）：导入新文件并替换专辑里的旧 hash
+            if (targetTrack == null) {
+                targetTrack = addTrack(MusicTrack.LOCAL, src, file.name());
+            }
+            if (targetTrack == null) return null;
+            replaceHashReferences(oldHash, targetTrack.cacheHash);
+        }
+
+        invalidateAvailabilityCache(oldHash);
+        invalidateAvailabilityCache(targetTrack.cacheHash);
+        sizeCache.remove(oldHash);
+        sizeCache.remove(targetTrack.cacheHash);
+        lengthCache.remove(oldHash);
+        lengthCache.remove(targetTrack.cacheHash);
+        transcodeFailed.remove(oldHash);
+        transcodeFailed.remove(targetTrack.cacheHash);
+        reverseFailed.remove(oldHash);
+        reverseFailed.remove(targetTrack.cacheHash);
+        reconcileAllAlbumRefs();
+        shuffleDirty = true;
+        return targetTrack;
+    }
+
+    /** 将所有专辑、播放列表、收藏与最近播放历史中的 oldHash 原位替换为 newHash（并自动去重） */
+    private static void replaceHashReferences(String oldHash, String newHash) {
+        if (oldHash == null || newHash == null || oldHash.isEmpty() || newHash.isEmpty()) return;
+        boolean albumsChanged = false;
+        for (Album a : albums) {
+            if (a == null || a.hashes == null) continue;
+            if (replaceHashInSeq(a.hashes, oldHash, newHash)) {
+                albumsChanged = true;
+            }
+            if (a.findRef(oldHash) != null) {
+                a.removeRef(oldHash);
+                albumsChanged = true;
+            }
+        }
+        if (albumsChanged) saveAlbums();
+        if (replaceHashInSeq(playlist, oldHash, newHash)) savePlaylist();
+        if (replaceHashInSeq(favorites, oldHash, newHash)) saveFavorites();
+        if (replaceHashInSeq(recent, oldHash, newHash)) saveRecent();
+    }
+
+    private static boolean replaceHashInSeq(Seq<String> seq, String oldHash, String newHash) {
+        if (seq == null || !seq.contains(oldHash)) return false;
+        Seq<String> out = new Seq<>(seq.size);
+        for (int i = 0; i < seq.size; i++) {
+            String h = seq.get(i);
+            String mapped = oldHash.equals(h) ? newHash : h;
+            if (!out.contains(mapped)) out.add(mapped);
+        }
+        seq.clear();
+        seq.addAll(out);
+        return true;
+    }
+
+    // ------------------------------------------------------------------
+    // 静音、断点续播、淡入淡出、原版 BGM 避让、快捷键、睡眠定时器、歌词、缓存、联机控制
+    // ------------------------------------------------------------------
+
+    public static boolean isMuted() {
+        return muted;
+    }
+
+    public static void setMuted(boolean m) {
+        if (muted == m) return;
+        muted = m;
+        Core.settings.put(CFG_MUTED, muted);
+        refreshVolumes();
+    }
+
+    public static boolean toggleMute() {
+        setMuted(!muted);
+        return muted;
+    }
+
+    public static boolean isResumePositionEnabled() {
+        return resumePositionEnabled;
+    }
+
+    public static void setResumePositionEnabled(boolean v) {
+        resumePositionEnabled = v;
+        Core.settings.put(CFG_RESUME_POS, v);
+        if (!v) Core.settings.put(CFG_LAST_POS, 0f);
+    }
+
+    public static boolean isFadeEnabled() {
+        return fadeEnabled;
+    }
+
+    public static void setFadeEnabled(boolean v) {
+        fadeEnabled = v;
+        Core.settings.put(CFG_FADE, v);
+        if (!v && fadeActive) {
+            fadeActive = false;
+            Runnable after = pendingAfterFade;
+            pendingAfterFade = null;
+            if (after != null) after.run();
+            refreshVolumes();
+        }
+    }
+
+    public static boolean isDuckNativeBgm() {
+        return duckNativeBgm;
+    }
+
+    public static void setDuckNativeBgm(boolean v) {
+        duckNativeBgm = v;
+        Core.settings.put(CFG_DUCK_NATIVE, v);
+    }
+
+    public static boolean isHotkeysEnabled() {
+        return hotkeysEnabled;
+    }
+
+    public static void setHotkeysEnabled(boolean v) {
+        hotkeysEnabled = v;
+        Core.settings.put(CFG_HOTKEYS, v);
+    }
+
+    public static boolean isLyricsEnabled() {
+        return lyricsEnabled;
+    }
+
+    public static void setLyricsEnabled(boolean v) {
+        lyricsEnabled = v;
+        Core.settings.put(CFG_LYRICS, v);
+    }
+
+    /** 睡眠定时器：设定多少分钟后自动停止（<=0 关闭定时） */
+    public static void setSleepTimerMinutes(int minutes) {
+        if (minutes <= 0) {
+            sleepEndMs = 0L;
+        } else {
+            int clamped = Math.min(minutes, 24 * 60);
+            sleepEndMs = nowMs() + clamped * 60_000L;
+            stopAfterCurrent = false;
+        }
+    }
+
+    public static void setStopAfterCurrent(boolean v) {
+        stopAfterCurrent = v;
+        if (v) sleepEndMs = 0L;
+    }
+
+    public static boolean isStopAfterCurrent() {
+        return stopAfterCurrent;
+    }
+
+    public static long sleepTimerRemainingMs() {
+        if (sleepEndMs <= 0L) return 0L;
+        return Math.max(0L, sleepEndMs - nowMs());
+    }
+
+    public static boolean isSleepTimerActive() {
+        return stopAfterCurrent || sleepEndMs > 0L;
+    }
+
+    public static void clearSleepTimer() {
+        sleepEndMs = 0L;
+        stopAfterCurrent = false;
+    }
+
+    /** 读取并缓存当前曲目对应的本地 .lrc 歌词（同目录同名 .lrc 或缓存目录 <hash>.lrc） */
+    private static void ensureLyricsLoaded(MusicTrack t) {
+        if (t == null || t.cacheHash == null) {
+            loadedLyricsHash = null;
+            loadedLyrics = java.util.Collections.emptyList();
+            return;
+        }
+        if (t.cacheHash.equals(loadedLyricsHash)) return;
+        loadedLyricsHash = t.cacheHash;
+        java.io.File lrc = null;
+        if (t.isLocal()) {
+            Fi orig = originalLocalFile(t);
+            if (orig != null) {
+                try { lrc = MusicLyrics.findSiblingLrc(orig.file()); } catch (Exception ignored) {}
+            }
+        }
+        if (lrc == null) {
+            try {
+                Fi cachedLrc = cacheFile(t.cacheHash + ".lrc");
+                if (cachedLrc != null && cachedLrc.exists()) lrc = cachedLrc.file();
+            } catch (Exception ignored) {}
+        }
+        loadedLyrics = (lrc != null) ? MusicLyrics.parseFile(lrc) : java.util.Collections.emptyList();
+    }
+
+    /** 返回当前曲目的全部解析歌词行（无歌词时为空列表） */
+    public static java.util.List<MusicLyrics.Line> currentLyrics() {
+        MusicTrack t = currentTrack();
+        ensureLyricsLoaded(t);
+        return loadedLyrics;
+    }
+
+    public static int currentLyricIndex() {
+        if (!lyricsEnabled) return -1;
+        java.util.List<MusicLyrics.Line> lines = currentLyrics();
+        if (lines.isEmpty()) return -1;
+        return MusicLyrics.indexAt(lines, currentTime());
+    }
+
+    /** 返回当前播放时间对应的单句歌词（关闭歌词或无 .lrc 时返回空串） */
+    public static String currentLyricLine() {
+        if (!lyricsEnabled) return "";
+        if (!playing && !pausedByUser) return "";
+        java.util.List<MusicLyrics.Line> lines = currentLyrics();
+        if (lines.isEmpty()) return "";
+        return MusicLyrics.lineAt(lines, currentTime());
+    }
+
+    /** 联机远端音源独立音量（0.0..2.0，1.0 = 100% 标准） */
+    public static float remoteVolume() {
+        return remoteVolume;
+    }
+
+    public static void setRemoteVolume(float v) {
+        if (Float.isNaN(v) || Float.isInfinite(v)) v = 1f;
+        remoteVolume = clamp(v, 0f, MAX_VOLUME);
+        Core.settings.put(CFG_REMOTE_VOL, remoteVolume);
+        refreshVolumes();
+    }
+
+    public static boolean isOwnerMuted(String owner) {
+        return owner != null && mutedOwners.contains(owner);
+    }
+
+    public static void setOwnerMuted(String owner, boolean mute) {
+        if (owner == null || owner.isEmpty()) return;
+        boolean changed = mute ? mutedOwners.add(owner) : mutedOwners.remove(owner);
+        if (changed) {
+            saveMutedOwners();
+            refreshVolumes();
+        }
+    }
+
+    public static Seq<String> mutedOwners() {
+        Seq<String> out = new Seq<>(mutedOwners.size());
+        for (String o : mutedOwners) out.add(o);
+        return out;
+    }
+
+    public static void clearMutedOwners() {
+        if (mutedOwners.isEmpty()) return;
+        mutedOwners.clear();
+        saveMutedOwners();
+        refreshVolumes();
+    }
+
+    /** 当前活跃的联机远程声源发送者 key 列表 */
+    public static Seq<String> activeRemoteOwners() {
+        Seq<String> out = new Seq<>();
+        for (Voice v : voices) {
+            if (!v.isLocalOwner && v.ownerUuid != null && !out.contains(v.ownerUuid)) {
+                out.add(v.ownerUuid);
+            }
+        }
+        return out;
+    }
+
+    /** 统计当前缓存目录（含 wav 转码子目录）的文件数量与占用字节 */
+    public static CacheStats cacheStats() {
+        int files = 0;
+        long total = 0L;
+        int wavFiles = 0;
+        long wavTotal = 0L;
+        try {
+            Fi root = cacheRoot();
+            if (root != null && root.isDirectory()) {
+                for (Fi f : root.list()) {
+                    if (f == null || f.isDirectory()) continue;
+                    files++;
+                    total += Math.max(0L, f.length());
+                }
+                Fi wavDir = root.child("wav");
+                if (wavDir.isDirectory()) {
+                    for (Fi f : wavDir.list()) {
+                        if (f == null || f.isDirectory()) continue;
+                        wavFiles++;
+                        long len = Math.max(0L, f.length());
+                        wavTotal += len;
+                        files++;
+                        total += len;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return new CacheStats(files, total, wavFiles, wavTotal);
+    }
+
+    /** 清理全部非当前在播曲目的缓存与转码 WAV 文件，返回释放字节数 */
+    public static long clearCache() {
+        long freed = 0L;
+        String keepHash = (playing || isStarting()) && currentTrack() != null ? currentTrack().cacheHash : null;
+        try {
+            Fi root = cacheRoot();
+            if (root != null && root.isDirectory()) {
+                for (Fi f : root.list()) {
+                    if (f == null || f.isDirectory()) continue;
+                    if (keepHash != null && f.name().startsWith(keepHash)) continue;
+                    long len = Math.max(0L, f.length());
+                    if (f.delete()) freed += len;
+                }
+                Fi wavDir = root.child("wav");
+                if (wavDir.isDirectory()) {
+                    for (Fi f : wavDir.list()) {
+                        if (f == null || f.isDirectory()) continue;
+                        if (keepHash != null && f.name().startsWith(keepHash)) continue;
+                        long len = Math.max(0L, f.length());
+                        if (f.delete()) freed += len;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        sizeCache.clear();
+        lengthCache.clear();
+        localAvailCache.clear();
+        loadedLyricsHash = null;
+        return freed;
+    }
+
+    /** 淡入淡出当前音量倍率（0..1）；未激活淡入淡出时恒为 1 */
+    private static float currentFadeMultiplier() {
+        if (!fadeEnabled || !fadeActive) return 1f;
+        long dur = fadeInDir ? FADE_IN_MS : FADE_OUT_MS;
+        return MusicLibraryUtils.computeFadeMultiplier(fadeStartMs, nowMs(), dur, fadeInDir);
+    }
+
+    private static boolean isFadingOut() {
+        return fadeActive && !fadeInDir && pendingAfterFade != null;
+    }
+
+    private static void startFadeIn() {
+        pendingAfterFade = null;
+        if (!fadeEnabled) {
+            fadeActive = false;
+            return;
+        }
+        fadeInDir = true;
+        fadeStartMs = nowMs();
+        fadeActive = true;
+    }
+
+    private static void cancelFade() {
+        fadeActive = false;
+        pendingAfterFade = null;
+    }
+
+    private static void tickFadeAndSleep() {
+        long now = nowMs();
+        if (fadeActive) {
+            long dur = fadeInDir ? FADE_IN_MS : FADE_OUT_MS;
+            if (now - fadeStartMs >= dur) {
+                fadeActive = false;
+                Runnable after = pendingAfterFade;
+                pendingAfterFade = null;
+                if (after != null) {
+                    after.run();
+                }
+            }
+        }
+        if (sleepEndMs > 0L && now >= sleepEndMs) {
+            sleepEndMs = 0L;
+            if (playing || isStarting() || pausedByUser) {
+                stop();
+                toast("musicplayer.sleepTimerTriggered", null);
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1265,6 +1987,16 @@ public class MusicPlayer {
                 int idx = indexOfHash(playlist.get(i));
                 if (idx >= 0 && isTrackAvailableLocally(tracks.get(idx))) out.add(idx);
             }
+        } else if (FAVORITES_SCOPE.equals(albumName)) {
+            for (int i = 0; i < favorites.size; i++) {
+                int idx = indexOfHash(favorites.get(i));
+                if (idx >= 0 && isTrackAvailableLocally(tracks.get(idx))) out.add(idx);
+            }
+        } else if (RECENT_SCOPE.equals(albumName)) {
+            for (int i = 0; i < recent.size; i++) {
+                int idx = indexOfHash(recent.get(i));
+                if (idx >= 0 && isTrackAvailableLocally(tracks.get(idx))) out.add(idx);
+            }
         } else {
             Album a = findAlbum(albumName);
             if (a != null && a.hashes != null) {
@@ -1287,6 +2019,8 @@ public class MusicPlayer {
     private static boolean scopeContainsHash(String scopeName, String hash) {
         if (scopeName == null || hash == null) return true;
         if (PLAYLIST_SCOPE.equals(scopeName)) return playlist.contains(hash);
+        if (FAVORITES_SCOPE.equals(scopeName)) return favorites.contains(hash);
+        if (RECENT_SCOPE.equals(scopeName)) return recent.contains(hash);
         return albumContainsByName(scopeName, hash);
     }
 
@@ -1396,6 +2130,7 @@ public class MusicPlayer {
         // 本机声源推进/暂停/倒放/音量刷新必须始终运行；enabled 只影响网络的收发（canReceive/canShare）。
         // 音乐独立于游戏暂停（Fix 9）：声源已挂 musicBus，ESC 暂停仅暂停 soundBus 不影响音乐，
         // 故不再做 pausedByGame 冻结 —— 进度实时跟随，游戏暂停时音乐照常播放与推进。
+        tickFadeAndSleep();
         tickLocal();
         refreshVolumes();
     }
@@ -1447,7 +2182,7 @@ public class MusicPlayer {
         try {
             mindustry.audio.SoundControl sc = mindustry.Vars.control == null ? null : mindustry.Vars.control.sound;
             if (sc == null) return;
-            boolean active = isAudioActive();
+            boolean active = duckNativeBgm && isAudioActive();
 
             if (!active) {
                 if (nativeState != 0) {
@@ -1591,6 +2326,13 @@ public class MusicPlayer {
         if (Core.audio.isPlaying(localVoiceId)) {
             autoAdvancing = false;
             voiceEverPlayed = true;
+            if (resumePositionEnabled && now - lastPosPersistMs >= 3000L) {
+                lastPosPersistMs = now;
+                float cp = currentTime();
+                if (!Float.isNaN(cp) && !Float.isInfinite(cp) && cp >= 0f) {
+                    Core.settings.put(CFG_LAST_POS, cp);
+                }
+            }
             return;
         }
         if (autoAdvancing) return;
@@ -1619,6 +2361,13 @@ public class MusicPlayer {
     }
 
     private static void autoAdvance() {
+        Core.settings.put(CFG_LAST_POS, 0f);
+        if (stopAfterCurrent) {
+            stopAfterCurrent = false;
+            stopImmediate(true);
+            toast("musicplayer.stoppedAfterCurrent", null);
+            return;
+        }
         if (loopMode == LOOP_ONE) {
             stopLocal();
             beginPlayback(current);
@@ -1716,7 +2465,7 @@ public class MusicPlayer {
             }
             float vol = v.isLocalOwner
                     ? effectiveVolume()
-                    : (player == null ? effectiveVolume() : calcListenVolume(v.lastX - player.x, v.lastY - player.y));
+                    : calcRemoteVoiceVolume(v.ownerUuid, v.lastX, v.lastY);
             float pan = calcListenPan(v.lastX);
             // set(voiceId, pan, volume) 同时更新左右声像与音量（arc 中第2参为 pan、第3参为 volume；
             // 反向传入会把 pan 当 volume，声源在屏幕中央(pan≈0)时音量≈0 → 听不到声音）
@@ -1724,10 +2473,19 @@ public class MusicPlayer {
         }
     }
 
+    /** 远程声源综合音量（结合本机静音、远端独立音量、单玩家屏蔽与 3D 距离衰减） */
+    static float calcRemoteVoiceVolume(String ownerUuid, float ownerX, float ownerY) {
+        if (muted || isOwnerMuted(ownerUuid)) return 0f;
+        float remoteScale = volumeToGain(remoteVolume) * 2f; // 100% -> 1.0x, 0% -> 0.0x, 200% -> 2.0x
+        if (remoteScale <= 0f) return 0f;
+        float base = (player == null) ? volumeToGain(volume) : calcListenVolume(ownerX - player.x, ownerY - player.y);
+        return clamp(base * remoteScale, 0f, MAX_EFF_VOL);
+    }
+
     /** 监听者在 (dx,dy) 相对播放者位移处应听到的音量。远程在 0 距离时与本机同响度（effectiveVolume），随距离线性衰减；
      *  修复：此前 `volume*BASE_VOLUME(0.12)*factor` 使远程在贴脸时也只有本机 12% 音量，1000%(10x) 最高仅 1.2，远达不到界面承诺的“真的千倍”。 */
     static float calcListenVolume(float dx, float dy) {
-        if (Float.isNaN(dx) || Float.isNaN(dy) || Float.isInfinite(dx) || Float.isInfinite(dy)) return 0f;
+        if (Float.isNaN(dx) || Float.isInfinite(dx) || Float.isNaN(dy) || Float.isInfinite(dy)) return 0f;
         float dist = (float) Math.sqrt(dx * dx + dy * dy);
         if (Float.isNaN(dist) || Float.isInfinite(dist)) return 0f;
         float factor = clamp(1f - dist / FALLOFF_RADIUS, 0f, 1f);
@@ -1972,6 +2730,24 @@ public class MusicPlayer {
                 Core.settings.put(CFG_ALBUM, "");
             }
         }
+        boolean favChanged = false;
+        while (favorites.remove(hash)) favChanged = true;
+        if (favChanged) {
+            saveFavorites();
+            if (favorites.size == 0 && FAVORITES_SCOPE.equals(activeAlbum)) {
+                activeAlbum = null;
+                Core.settings.put(CFG_ALBUM, "");
+            }
+        }
+        boolean recChanged = false;
+        while (recent.remove(hash)) recChanged = true;
+        if (recChanged) {
+            saveRecent();
+            if (recent.size == 0 && RECENT_SCOPE.equals(activeAlbum)) {
+                activeAlbum = null;
+                Core.settings.put(CFG_ALBUM, "");
+            }
+        }
         shuffleDirty = true; // 曲目库变化 → 随机播放顺序需重建
     }
 
@@ -1980,7 +2756,7 @@ public class MusicPlayer {
     // ------------------------------------------------------------------
 
     public static boolean isPlaying() {
-        return playing;
+        return playing && !isFadingOut();
     }
 
     /**
@@ -2006,8 +2782,10 @@ public class MusicPlayer {
     public static void play(int index) {
         if (index < 0 || index >= tracks.size) return;
         // 不再 gated by enabled：enabled 只控制网络收发（见 setEnabled），本地播放随时可用
+        cancelFade();
         pausedPosition = 0f;
         pausedLength = -1f;
+        Core.settings.put(CFG_LAST_POS, 0f);
         clearAb();
         // 修复：先设 current 再 stopLocal——stopLocal 可能触发 autoAdvance，若 current 仍是旧值
         // 会跳到「旧current+1」即下一首（如点外部歌曲却跳到 game2）。提前设新 current 防止错跳。
@@ -2244,7 +3022,8 @@ public class MusicPlayer {
             // 修复（2026-09-03）：把音乐声源挂到 musicBus 而非默认 soundBus——游戏 ESC 暂停时
             // SoundControl 只 setPaused(soundBus)，音乐挂 musicBus 即可在暂停菜单下继续发声，
             // 实现「音乐完全独立于游戏暂停」（需求 Fix 9）。
-            int id = snd.play(effectiveVolume(), pitch * speed, 0f, false, false, Core.audio.musicBus);
+            float initVol = fadeEnabled ? 0f : effectiveVolume();
+            int id = snd.play(initVol, pitch * speed, 0f, false, false, Core.audio.musicBus);
             // soloud 建源失败会返回 -1：此前照样置 playing=true + localVoiceId=-1，UI 显示「正在播放」
             // 而实际没有声音（要等 tick 里 isPlaying(-1) 判否、走完静默窗口才纠正）。这里直接当失败处理。
             if (id < 0) {
@@ -2273,6 +3052,9 @@ public class MusicPlayer {
             lastPos = playingReversedStream ? effectiveReversedLen() : 0f; // 新播放初始化 A-B 回绕基线
             lastReversePos = 0f; // 新播放重置降级倒放累积位置
             lastReverseSeekAtMs = 0L;
+            startFadeIn();
+            recordRecentTrack(t.cacheHash);
+            ensureLyricsLoaded(t);
             unregisterLocalVoice();
             Voice v = new Voice();
             v.hash = t.cacheHash;
@@ -2308,7 +3090,7 @@ public class MusicPlayer {
     }
 
     public static void toggle() {
-        if (playing || isStarting()) pause();
+        if (isPlaying() || isStarting()) pause();
         else resume();
     }
 
@@ -2324,10 +3106,27 @@ public class MusicPlayer {
             }
             return;
         }
+        // 开启淡入淡出且声源存活时：UI 即刻切为暂停态，音量在 180ms 内平滑淡出至 0 后正式停源
+        if (fadeEnabled && localVoiceId >= 0 && !isFadingOut()) {
+            fadeInDir = false;
+            fadeStartMs = nowMs();
+            fadeActive = true;
+            pendingAfterFade = MusicPlayer::finishPauseImmediate;
+            return;
+        }
+        cancelFade();
+        finishPauseImmediate();
+    }
+
+    private static void finishPauseImmediate() {
+        if (!playing) return;
         playbackGen++;
         // 记录「暂停前确实在播放」，供 resume 延长慢速外部声源的加载确认窗口
         wasPlayingBeforePause = true;
         if (localVoiceId >= 0) pausedPosition = currentTime();
+        if (resumePositionEnabled && pausedPosition > 0.5f) {
+            Core.settings.put(CFG_LAST_POS, pausedPosition);
+        }
         // 缓存暂停时声源长度：暂停后声源被 stop，trackLength() 无法再从 voice 读取，
         // 对「仅声源可知长度、曲目探测失败」的外部歌曲会回退 -1 → 暂停时进度显示变 0
         float cl = trackLength();
@@ -2341,7 +3140,14 @@ public class MusicPlayer {
     }
 
     public static void resume() {
+        // 若正在淡出暂停中再次点击播放：直接取消淡出并平滑淡回
+        if (playing && isFadingOut()) {
+            startFadeIn();
+            refreshVolumes();
+            return;
+        }
         if (playing) return;
+        cancelFade();
         playbackGen++;
         pausedByUser = false;
         // 从未选曲时优先从当前激活专辑首曲开始，无激活专辑则从全部第 0 首开始
@@ -2390,6 +3196,7 @@ public class MusicPlayer {
     }
 
     public static void stopLocal() {
+        cancelFade();
         pendingResumeSeek = -1f;
         resumeGraceUntilMs = 0L;
         voiceEverPlayed = false;
@@ -2412,12 +3219,25 @@ public class MusicPlayer {
         unregisterLocalVoice();
     }
 
-    /** 公开停止：停止本地、取消在途转码并广播给其他玩家 */
+    /** 公开停止：支持短暂淡出后停止本地、取消在途转码并广播给其他玩家 */
     public static void stop() {
+        if (fadeEnabled && playing && localVoiceId >= 0 && !isFadingOut()) {
+            fadeInDir = false;
+            fadeStartMs = nowMs();
+            fadeActive = true;
+            pendingAfterFade = () -> stopImmediate(true);
+            return;
+        }
+        stopImmediate(true);
+    }
+
+    private static void stopImmediate(boolean clearSavedPos) {
+        cancelFade();
         playbackGen++;
         pausedPosition = 0f;
         pausedLength = -1f;
         pendingAsyncResumePos = -1f;
+        if (clearSavedPos) Core.settings.put(CFG_LAST_POS, 0f);
         AudioTranscoder.cancelAll();
         stopLocal();
         bcast("stop");
@@ -2431,6 +3251,10 @@ public class MusicPlayer {
     public static void setVolume(float v) {
         if (Float.isNaN(v) || Float.isInfinite(v)) v = 1f;
         volume = clamp(v, 0f, MAX_VOLUME);
+        if (volume > 0f && muted) {
+            muted = false;
+            Core.settings.put(CFG_MUTED, false);
+        }
         Core.settings.put(CFG_VOLUME, volume);
         // 统一交给 refreshVolumes 按本地/远程口径应用（含 pan），避免重复 native 调用
         refreshVolumes();
@@ -2455,9 +3279,10 @@ public class MusicPlayer {
         return clamp(0.5f * (float) Math.pow(2.0, v - 1.0), 0f, MAX_EFF_VOL);
     }
 
-    /** 应用到 Soloud 的实际音量增益（0..1.0，0 dBFS 无削波上限） */
+    /** 应用到 Soloud 的实际音量增益（0..1.0，0 dBFS 无削波上限；静音时恒为 0，淡入淡出时平滑缩放） */
     static float effectiveVolume() {
-        return volumeToGain(volume);
+        if (muted) return 0f;
+        return clamp(volumeToGain(volume) * currentFadeMultiplier(), 0f, MAX_EFF_VOL);
     }
 
     public static void setPitch(float p) {
@@ -3559,7 +4384,7 @@ public class MusicPlayer {
             v.hash = hash;
             v.isLocalOwner = false;
             v.sound = snd;
-            float vol = (player == null) ? effectiveVolume() : calcListenVolume(ownerX - player.x, ownerY - player.y);
+            float vol = calcRemoteVoiceVolume(ownerUuid, ownerX, ownerY);
             int id = snd.play(vol, 1f, 0f, false, false, Core.audio.musicBus);
             // 与本地路径一致：soloud 建源失败返回 -1 时不能再把 -1 交给后续 setLooping/setVolume
             // （arc 的 Audio.set* 不校验 id，直接透传给 native），也不能留下 voiceId=-1 的僵尸 Voice
@@ -3596,7 +4421,7 @@ public class MusicPlayer {
             if (!v.isLocalOwner && ownerUuid.equals(v.ownerUuid) && v.voiceId >= 0) {
                 v.lastX = x;
                 v.lastY = y;
-                float vv = (player == null) ? effectiveVolume() : calcListenVolume(x - player.x, y - player.y);
+                float vv = calcRemoteVoiceVolume(ownerUuid, x, y);
                 Core.audio.set(v.voiceId, calcListenPan(x), vv);
                 return;
             }

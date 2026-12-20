@@ -51,7 +51,7 @@ public class MusicBar {
     /** 文字按钮统一高度（Scl 单位）：与弹窗内的 BTN_H 一致，避免同一套 UI 里按钮高矮不一 */
     private static final float TEXT_BTN_H = 34f;
     /** 展开态面板宽度（Scl 单位）：曲名/进度行以 growX 铺满，长曲名在固定宽内滚动裁剪 */
-    private static final float EXPANDED_WIDTH = 600f;
+    private static final float EXPANDED_WIDTH = 636f;
     /** 时长标签最小宽度（Scl 单位）：足够容纳「59:59 / 59:59」避免每秒跳宽，超长曲目再按真实字宽自动扩展 */
     private static final float TIME_MIN_WIDTH = 156f;
     /** 默认位置：贴左边缘（Scl 单位） */
@@ -269,8 +269,49 @@ public class MusicBar {
             });
             controls.add(loopBtn).width(100f).height(TEXT_BTN_H).pad(1f);
 
-            // 右端弹性留白：把设置与收起按钮贴齐悬浮条右沿，与下方时间标签及进度条右端对齐
+            // 右端弹性留白：把静音、设置与收起按钮贴齐悬浮条右沿，与下方时间标签及进度条右端对齐
             controls.add().growX();
+
+            // 一键静音 / 恢复音量按钮（独立 style 副本，静音时红色取消图标，正常时白色音量图标）
+            ImageButton.ImageButtonStyle muteSt = new ImageButton.ImageButtonStyle(Styles.cleari);
+            muteSt.imageChecked = null;
+            ImageButton muteBtn = new ImageButton(MusicPlayer.isMuted() ? Icon.cancel : Icon.chat, muteSt);
+            muteBtn.resizeImage(18f);
+            Runnable syncMuteIcon = () -> {
+                boolean muted = MusicPlayer.isMuted();
+                arc.scene.style.Drawable ic = muted ? Icon.cancel : Icon.chat;
+                Color col = muted ? Color.scarlet : Color.white;
+                ImageButton.ImageButtonStyle st = muteBtn.getStyle();
+                if (st != null) {
+                    st.imageUp = ic;
+                    st.imageOver = ic;
+                    st.imageDown = ic;
+                    st.imageUpColor = col;
+                    st.imageOverColor = col;
+                    st.imageDownColor = col;
+                }
+                if (muteBtn.getImage() != null) {
+                    muteBtn.getImage().setDrawable(ic);
+                    muteBtn.getImage().setColor(col);
+                }
+            };
+            syncMuteIcon.run();
+            final boolean[] lastMuted = {MusicPlayer.isMuted()};
+            muteBtn.update(() -> {
+                boolean m = MusicPlayer.isMuted();
+                if (m != lastMuted[0]) {
+                    lastMuted[0] = m;
+                    syncMuteIcon.run();
+                }
+            });
+            muteBtn.clicked(() -> {
+                MusicPlayer.toggleMute();
+                lastMuted[0] = MusicPlayer.isMuted();
+                syncMuteIcon.run();
+            });
+            addBarTooltip(muteBtn, t -> t.background(Styles.black6).margin(4f).label(
+                    () -> MusicPlayer.isMuted() ? bundleOr("musicplayer.unmute", "Unmute") : bundleOr("musicplayer.mute", "Mute")));
+            controls.add(muteBtn).size(32f).pad(1f);
 
             // 设置按钮：打开音乐播放器设置页
             ImageButton settingsBtn = new ImageButton(Icon.settings, Styles.cleari);
@@ -929,13 +970,23 @@ public class MusicBar {
             return bundleOr("musicplayer.none", "(none)");
         }
         String safe = escapeMarkup(t.name);
-        if (MusicPlayer.isPlaying()) return "[accent]> " + safe + "[]";
-        return safe;
+        String base = MusicPlayer.isPlaying() ? "[accent]> " + safe + "[]" : safe;
+        String lyric = MusicPlayer.currentLyricLine();
+        if (lyric != null && !lyric.isEmpty()) {
+            return base + "   [lightgray]| " + escapeMarkup(lyric) + "[]";
+        }
+        return base;
     }
 
     private static String albumScopeLabel() {
         if (MusicPlayer.isPlaylistScope()) {
             return bundleOr("musicplayer.playlist", "Playlist");
+        }
+        if (MusicPlayer.isFavoritesScope()) {
+            return bundleOr("musicplayer.favorites", "Favorites");
+        }
+        if (MusicPlayer.isRecentScope()) {
+            return bundleOr("musicplayer.recent", "Recent");
         }
         String active = MusicPlayer.activeAlbum();
         if (active == null) {
@@ -965,12 +1016,18 @@ public class MusicBar {
         try { String v = Core.bundle.get("musicplayer.loopmode." + MusicPlayer.loopMode()); return v != null && !v.contains("??") ? v : ("loop" + MusicPlayer.loopMode()); } catch (Exception e) { return "loop" + MusicPlayer.loopMode(); }
     }
 
-    /** 在「全部曲目」、「播放列表」（非空时）与各专辑间轮换激活作用域（点按悬浮条专辑按钮） */
+    /** 在「全部曲目」、「播放列表」、「收藏」、「最近」与各专辑间轮换激活作用域（点按悬浮条专辑按钮） */
     private static void cycleAlbumScope() {
         arc.struct.Seq<String> scopes = new arc.struct.Seq<>();
         scopes.add((String) null);
         if (MusicPlayer.playlist().size > 0 || MusicPlayer.isPlaylistScope()) {
             scopes.add(MusicPlayer.PLAYLIST_SCOPE);
+        }
+        if (MusicPlayer.favorites().size > 0 || MusicPlayer.isFavoritesScope()) {
+            scopes.add(MusicPlayer.FAVORITES_SCOPE);
+        }
+        if (MusicPlayer.recentTracks().size > 0 || MusicPlayer.isRecentScope()) {
+            scopes.add(MusicPlayer.RECENT_SCOPE);
         }
         arc.struct.Seq<MusicPlayer.Album> albums = MusicPlayer.albums();
         for (int i = 0; i < albums.size; i++) {

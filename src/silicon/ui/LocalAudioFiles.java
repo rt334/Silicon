@@ -163,6 +163,71 @@ public final class LocalAudioFiles {
         }
     }
 
+    /**
+     * 扫描指定目录内全部支持的音频文件（用于「整文件夹一键导入」）。
+     *
+     * @param dir       目标目录
+     * @param recursive 是否递归扫描子目录（自动防符号链接死循环、限制最大深度 12）
+     * @param maxFiles  单次最多收集文件数上限（防止误选根目录卡死）
+     */
+    public static List<File> collectAudioFiles(File dir, boolean recursive, int maxFiles) {
+        List<File> out = new ArrayList<>();
+        if (dir == null || !dir.isDirectory() || maxFiles <= 0) return out;
+        java.util.HashSet<String> visitedDirs = new java.util.HashSet<>();
+        collectRec(dir, recursive, maxFiles, 0, visitedDirs, out);
+        return out;
+    }
+
+    private static void collectRec(File dir, boolean recursive, int maxFiles, int depth,
+                                   java.util.HashSet<String> visitedDirs, List<File> out) {
+        if (depth > 12 || out.size() >= maxFiles) return;
+        String canon;
+        try {
+            canon = dir.getCanonicalPath();
+        } catch (Exception e) {
+            canon = dir.getAbsolutePath();
+        }
+        if (!visitedDirs.add(canon)) return;
+
+        File[] children;
+        try {
+            children = dir.listFiles();
+        } catch (SecurityException ignored) {
+            return;
+        }
+        if (children == null) return;
+
+        List<File> dirs = new ArrayList<>();
+        List<File> files = new ArrayList<>();
+        for (File f : children) {
+            if (f == null) continue;
+            String name = f.getName();
+            if (name == null || name.isEmpty()) continue;
+            try {
+                if (f.isHidden()) continue;
+                if (f.isFile() && isSupportedAudioName(name)) {
+                    files.add(f);
+                } else if (recursive && f.isDirectory()) {
+                    dirs.add(f);
+                }
+            } catch (SecurityException ignored) {
+            }
+        }
+        Comparator<File> byName = (a, b) -> a.getName().compareToIgnoreCase(b.getName());
+        files.sort(byName);
+        for (File f : files) {
+            if (out.size() >= maxFiles) return;
+            out.add(f);
+        }
+        if (recursive) {
+            dirs.sort(byName);
+            for (File d : dirs) {
+                if (out.size() >= maxFiles) return;
+                collectRec(d, true, maxFiles, depth + 1, visitedDirs, out);
+            }
+        }
+    }
+
     /** 格式化文件体积（与曲目列表口径一致） */
     public static String formatFileSize(long bytes) {
         if (bytes <= 0L) return "--";

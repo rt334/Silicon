@@ -119,13 +119,45 @@ public class Silicon extends Mod {
             // ClientLoadEvent 时确保内置曲目已载入（Musics.* 此时已 load）
             Events.on(EventType.ClientLoadEvent.class, e -> MusicPlayer.ensureInternalTracks());
 
-            // 音乐播放器快捷键（默认 F9，可在设置里通过 core settings 调整）
+            // 音乐播放器快捷键：F9 打开管理窗口；开启「播放快捷键」时支持 F8 / Ctrl+Alt+Space 播放暂停、
+            // Ctrl+Alt+Left/Right 切歌、Ctrl+Alt+M 静音、Ctrl+Alt+Up/Down 调节音量
             Events.run(EventType.Trigger.update, () -> {
                 if (ui == null || ui.settings == null || Core.scene == null) return;
                 if (!state.isGame() && !ui.settings.isShown()) return;
-                if (Core.scene.getKeyboardFocus() instanceof TextField) return;
+                if (isTypingInUi()) return;
                 if (Core.input.keyTap(musicKey())) {
                     MusicPlayerDialog.open();
+                    return;
+                }
+                if (!MusicPlayer.isEnabled() || !MusicPlayer.isHotkeysEnabled()) return;
+                boolean ctrlAlt = Core.input.ctrl() && Core.input.alt();
+                if (Core.input.keyTap(KeyCode.f8) || (ctrlAlt && Core.input.keyTap(KeyCode.space))) {
+                    MusicPlayer.toggle();
+                    if (ui.hudfrag != null) {
+                        ui.hudfrag.showToast(Core.bundle.get(MusicPlayer.isPlaying()
+                                ? "musicplayer.hotkeyPlaying" : "musicplayer.hotkeyPaused"));
+                    }
+                } else if (ctrlAlt && Core.input.keyTap(KeyCode.left)) {
+                    MusicPlayer.prev();
+                } else if (ctrlAlt && Core.input.keyTap(KeyCode.right)) {
+                    MusicPlayer.next();
+                } else if (ctrlAlt && Core.input.keyTap(KeyCode.m)) {
+                    MusicPlayer.toggleMute();
+                    if (ui.hudfrag != null) {
+                        ui.hudfrag.showToast(Core.bundle.get(MusicPlayer.isMuted()
+                                ? "musicplayer.mutedToast" : "musicplayer.unmutedToast"));
+                    }
+                } else if (ctrlAlt && Core.input.keyTap(KeyCode.up)) {
+                    if (MusicPlayer.isMuted()) MusicPlayer.setMuted(false);
+                    MusicPlayer.setVolume(Math.min(MusicPlayer.MAX_VOLUME, MusicPlayer.volume() + 0.1f));
+                    if (ui.hudfrag != null) {
+                        ui.hudfrag.showToast(Core.bundle.format("musicplayer.hotkeyVolToast", Math.round(MusicPlayer.volume() * 100f)));
+                    }
+                } else if (ctrlAlt && Core.input.keyTap(KeyCode.down)) {
+                    MusicPlayer.setVolume(Math.max(0f, MusicPlayer.volume() - 0.1f));
+                    if (ui.hudfrag != null) {
+                        ui.hudfrag.showToast(Core.bundle.format("musicplayer.hotkeyVolToast", Math.round(MusicPlayer.volume() * 100f)));
+                    }
                 }
             });
         }

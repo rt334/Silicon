@@ -60,6 +60,10 @@ public class MusicNetwork {
     private static final ObjectMap<String, String> ownerHash = new ObjectMap<>();
     /** ownerUuid → 最近已知坐标 */
     private static final ObjectMap<String, float[]> ownerPos = new ObjectMap<>();
+    /** ownerUuid → 玩家显示名缓存（用于联机音源控制面板显示可读名称） */
+    private static final ObjectMap<String, String> ownerNames = new ObjectMap<>();
+    /** ownerUuid → 当前远端正在播放的曲目名 */
+    private static final ObjectMap<String, String> ownerTrackNames = new ObjectMap<>();
     /** hash → 该 URL 下载完成/失败后的待执行回调；命中即表示该 hash 正在下载中（去重，防止对同一 URL 并发多次 Http） */
     private static final ObjectMap<String, arc.struct.Seq<DownloadWaiter>> pendingDownloads = new ObjectMap<>();
 
@@ -136,6 +140,7 @@ public class MusicNetwork {
             String uuid = e.player == null ? null : e.player.uuid();
             if (uuid == null || uuid.isEmpty()) return;
             ownerPos.remove(uuid);
+            ownerTrackNames.remove(uuid);
             String inFlight = ownerHash.remove(uuid); // 防离开玩家的在途下载/分块收齐后仍按旧挂账建立声源
             if (inFlight != null) {
                 ChunkRecv r = recvByHash(inFlight);
@@ -400,6 +405,34 @@ public class MusicNetwork {
         ownerPos.put(owner, new float[]{x, y});
     }
 
+    private static void putOwnerName(String owner, String displayName) {
+        if (owner == null || owner.isEmpty() || displayName == null || displayName.isEmpty()) return;
+        if (!ownerNames.containsKey(owner) && ownerNames.size >= MAX_OWNER_ENTRIES) return;
+        ownerNames.put(owner, displayName);
+    }
+
+    private static void putOwnerTrackName(String owner, String trackName) {
+        if (owner == null || owner.isEmpty() || trackName == null || trackName.isEmpty()) return;
+        if (!ownerTrackNames.containsKey(owner) && ownerTrackNames.size >= MAX_OWNER_ENTRIES) return;
+        ownerTrackNames.put(owner, MusicAlbumShare.sanitizeText(stripColorTags(trackName), 80));
+    }
+
+    /** 尝试从在线玩家列表中捕获 owner 的可读显示名 */
+    private static void rememberLiveOwnerName(String owner) {
+        if (owner == null || owner.isEmpty()) return;
+        try {
+            if (mindustry.gen.Groups.player != null) {
+                for (Player p : mindustry.gen.Groups.player) {
+                    if (p != null && owner.equals(playerKey(p))) {
+                        String clean = MusicAlbumShare.sanitizeText(stripColorTags(p.name), 48);
+                        if (!clean.isEmpty()) putOwnerName(owner, clean);
+                        return;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
     /** 本机作为播放者时，向服务端上报或直接广播 */
     private static void sendReliable(String type, String data) {
         if (net.server()) {
@@ -561,6 +594,7 @@ public class MusicNetwork {
 
             if ("stop".equals(op)) {
                 MusicPlayer.stopRemoteVoice(owner);
+                ownerTrackNames.remove(owner);
                 String oldHash = ownerHash.remove(owner);
                 if (oldHash != null && ownerOfHash(oldHash) == null) {
                     recvRemoveByHash(oldHash);
@@ -578,6 +612,8 @@ public class MusicNetwork {
             if (type != MusicTrack.INTERNAL && type != MusicTrack.URL && type != MusicTrack.LOCAL) return;
             if (url != null && !isHttpUrl(url)) return;
             putOwnerHash(owner, hash);
+            rememberLiveOwnerName(owner);
+            if (name != null && !name.isEmpty()) putOwnerTrackName(owner, name);
             MusicPlayer.stopRemoteVoice(owner); // 切换曲目时先停旧的
 
             if (type == MusicTrack.INTERNAL || MusicPlayer.hasCache(hash)) {
@@ -1094,6 +1130,7 @@ public class MusicNetwork {
 
             String sender = MusicAlbumShare.sanitizeText(stripColorTags(rawSender), 48);
             if (sender.isEmpty()) sender = "Player";
+            putOwnerName(owner, sender);
             sa.sender = sender;
             sa.receivedAtMs = System.currentTimeMillis();
 
@@ -1284,11 +1321,84 @@ public class MusicNetwork {
         return (int) (r.receivedCount * 100f / r.received.length);
     }
 
+    /** 返回远端玩家的可读显示名（优先查在线玩家，其次查历史缓存，最后截断 key） */
+    public static String ownerDisplayName(String ownerKey) {
+        if (ownerKey == null || ownerKey.isEmpty()) return "Player";
+        try {
+            if (mindustry.gen.Groups.player != null) {
+                for (Player p : mindustry.gen.Groups.player) {
+                    if (p != null && ownerKey.equals(playerKey(p))) {
+                        String clean = MusicAlbumShare.sanitizeText(stripColorTags(p.name), 48);
+                        if (!clean.isEmpty()) {
+                            putOwnerName(ownerKey, clean);
+                            return clean;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        String cached = ownerNames.get(ownerKey);
+        if (cached != null && !cached.isEmpty()) return cached;
+        return ownerKey.length() > 12 ? ownerKey.substring(0, 12) : ownerKey;
+    }
+
+    /** 返回远端玩家当前正在广播播放的曲目名（无则返回空串） */
+    public static String ownerPlayingTrackName(String ownerKey) {
+        if (ownerKey == null || ownerKey.isEmpty()) return "";
+        String tn = ownerTrackNames.get(ownerKey);
+        if (tn != null && !tn.isEmpty()) return tn;
+        String h = ownerHash.get(ownerKey);
+        if (h != null) {
+            MusicTrack t = MusicPlayer.trackByHash(h);
+            if (t != null && t.name != null) return t.name;
+        }
+        return "";
+    }
+
+    /** 该远端玩家当前是否在播放音乐（用于联机音源面板标注活跃状态） */
+    public static boolean isOwnerActiveRemote(String ownerKey) {
+        if (ownerKey == null || ownerKey.isEmpty()) return false;
+        return ownerHash.containsKey(ownerKey) || MusicPlayer.activeRemoteOwners().contains(ownerKey);
+    }
+
+    /**
+     * 汇总联机音源控制面板可显示的远端玩家 key 列表（不含自己）：
+     * 正在播放音乐的远端玩家 → 当前在线的其他玩家 → 已被屏蔽的历史玩家。
+     */
+    public static arc.struct.Seq<String> knownRemoteOwners() {
+        arc.struct.Seq<String> out = new arc.struct.Seq<>();
+        for (String k : MusicPlayer.activeRemoteOwners()) {
+            if (k != null && !k.isEmpty() && !isSelf(k) && !out.contains(k)) out.add(k);
+        }
+        for (ObjectMap.Entries<String, String> it = ownerHash.entries().iterator(); it.hasNext(); ) {
+            String k = it.next().key;
+            if (k != null && !k.isEmpty() && !isSelf(k) && !out.contains(k)) out.add(k);
+        }
+        try {
+            if (mindustry.gen.Groups.player != null) {
+                for (Player p : mindustry.gen.Groups.player) {
+                    if (p == null) continue;
+                    String k = playerKey(p);
+                    if (k != null && !k.isEmpty() && !"none".equals(k) && !isSelf(k) && !out.contains(k)) {
+                        String clean = MusicAlbumShare.sanitizeText(stripColorTags(p.name), 48);
+                        if (!clean.isEmpty()) putOwnerName(k, clean);
+                        out.add(k);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        for (String k : MusicPlayer.mutedOwners()) {
+            if (k != null && !k.isEmpty() && !isSelf(k) && !out.contains(k)) out.add(k);
+        }
+        return out;
+    }
+
     /** 世界加载/地图切换时清空网络残局 */
     public static void reset() {
         recv.clear();
         ownerHash.clear();
         ownerPos.clear();
+        ownerTrackNames.clear();
         pendingDownloads.clear();
         albumRelayCooldown.clear();
         closePending();
