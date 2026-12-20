@@ -43,7 +43,7 @@ public class MusicPlayerDialog extends BaseDialog {
 
     private Table trackTable;
     private Table scopeActionBar;
-    private Table batchBar;
+    private Table batchBarHost;
     private arc.scene.ui.Label countLbl;
     private int lastCountTotal = -1;
     private int lastCurrentIndex = -2;
@@ -54,16 +54,18 @@ public class MusicPlayerDialog extends BaseDialog {
     /** 曲库排序模式与来源/状态筛选模式 */
     private int sortMode = MusicLibraryUtils.SORT_DEFAULT;
     private int filterMode = MusicLibraryUtils.FILTER_ALL;
-    /** 主播放/暂停按钮的引用：供 MusicPlayer 每帧推送刷新（元素自身 update 不可靠，见 MusicBar.syncNow 注释） */
+    /** 主播放/暂停按钮与静音按钮引用：供 MusicPlayer 每帧推送刷新（元素自身 update 不可靠，见 MusicBar.syncNow 注释） */
     private ImageButton ppBtn;
+    private ImageButton dlgMuteBtn;
 
-    /** 由 MusicPlayer 每帧调用：把播放/起播态直接刷到主按钮上（弹窗没开时是无害的空操作）。
-     *  图标同步交给 {@link MusicBar#applyPlayIcon}：它改的是按钮**自己的 style 副本**——
+    /** 由 MusicPlayer 每帧调用：把播放/起播态与静音态直接刷到按钮上（弹窗没开时是无害的空操作）。
+     *  图标同步交给 {@link MusicBar#applyPlayIcon} / {@link MusicBar#applyMuteIcon}：改的是按钮**自己的 style 副本**——
      *  arc 的 ImageButton.draw() 每帧会用 style.imageUp 覆盖子 Image，光改子元素不生效（已实测）。 */
     public static void syncPlayButtonNow() {
         MusicPlayerDialog d = instance;
-        if (d == null || d.ppBtn == null || !d.isShown() || d.getScene() != Core.scene) return;
-        MusicBar.applyPlayIcon(d.ppBtn);
+        if (d == null || !d.isShown() || d.getScene() != Core.scene) return;
+        if (d.ppBtn != null) MusicBar.applyPlayIcon(d.ppBtn);
+        if (d.dlgMuteBtn != null) MusicBar.applyMuteIcon(d.dlgMuteBtn);
     }
     /** 当前视图作用域（null = 全部曲目，PLAYLIST_SCOPE / FAVORITES_SCOPE / RECENT_SCOPE 或自定义专辑名） */
     private String filterAlbum = null;
@@ -120,6 +122,43 @@ public class MusicPlayerDialog extends BaseDialog {
         return b;
     }
 
+    /**
+     * 创建带独立染色样式的图标按钮：Arc 的 ImageButton.draw() 每帧会用 style.imageUpColor /
+     * imageDisabledColor 覆盖子 Image 的颜色，直接调 btn.getImage().setColor(...) 在共享
+     * Styles.cleari 上会在首帧被刷回纯白。独立 style 副本可保证高亮/灰显/禁用态真实可见。
+     */
+    private static ImageButton tintedIconBtn(arc.scene.style.Drawable icon, Color color, Color disabledColor, float iconSize) {
+        ImageButton.ImageButtonStyle st = new ImageButton.ImageButtonStyle(Styles.cleari);
+        st.imageUp = icon;
+        st.imageOver = icon;
+        st.imageDown = icon;
+        st.imageDisabled = icon;
+        st.imageChecked = null;
+        st.imageUpColor = color != null ? color : Color.white;
+        st.imageOverColor = Color.white;
+        st.imageDownColor = Pal.accent;
+        st.imageDisabledColor = disabledColor != null ? disabledColor : Color.darkGray;
+        ImageButton btn = new ImageButton(icon, st);
+        btn.resizeImage(iconSize);
+        if (btn.getImage() != null) btn.getImage().setColor(st.imageUpColor);
+        return btn;
+    }
+
+    /** 主控制区快退/快进按钮独立 style（基于 Styles.flati，禁用时明确压暗为深灰） */
+    private static ImageButton.ImageButtonStyle flatSeekStyle(arc.scene.style.Drawable icon) {
+        ImageButton.ImageButtonStyle st = new ImageButton.ImageButtonStyle(Styles.flati);
+        st.imageUp = icon;
+        st.imageOver = icon;
+        st.imageDown = icon;
+        st.imageDisabled = icon;
+        st.imageChecked = null;
+        st.imageUpColor = Color.white;
+        st.imageOverColor = Pal.accent;
+        st.imageDownColor = Pal.accent;
+        st.imageDisabledColor = Color.darkGray;
+        return st;
+    }
+
     public static void open() {
         if (Core.scene == null) return;
         if (instance != null && instance.isShown() && instance.getScene() == Core.scene) {
@@ -163,11 +202,15 @@ public class MusicPlayerDialog extends BaseDialog {
             now.margin(12f);
             now.defaults().top();
 
-            // 左侧：状态图标圆盘
+            // 左侧：状态图标圆盘（支持直接点击切换播放/暂停）
             final arc.scene.ui.Image[] disc = new arc.scene.ui.Image[1];
             now.table(d -> {
                 d.background(Styles.grayPanelDark);
                 d.margin(9f);
+                d.touchable = arc.scene.event.Touchable.enabled;
+                d.clicked(this::togglePlay);
+                d.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(
+                        MusicBar.bundleOr("musicplayer.playpause", "Play/Pause"))));
                 disc[0] = new arc.scene.ui.Image(MusicPlayer.isPlaying() ? Icon.pause : Icon.play);
                 disc[0].setSize(Scl.scl(24f));
                 disc[0].setColor(MusicPlayer.isPlaying() ? Pal.accent : Color.lightGray);
@@ -191,15 +234,15 @@ public class MusicPlayerDialog extends BaseDialog {
                 nameLbl[0].setColor(MusicPlayer.isPlaying() ? Color.white : Color.lightGray);
                 float namePx = Math.min(Scl.scl(460f), Core.graphics.getWidth() * 0.28f);
                 nameLbl[0].maxPref = namePx;
-                info.add(nameLbl[0]).growX().width(namePx / Scl.scl(1f)).height(24f).padRight(6f);
+                info.add(nameLbl[0]).growX().minWidth(0f).height(26f).padRight(6f);
                 info.row();
                 lyricLbl[0] = new arc.scene.ui.Label("", Styles.defaultLabel);
                 lyricLbl[0].setColor(Color.lightGray);
                 lyricLbl[0].setFontScale(0.86f);
                 lyricLbl[0].setWrap(false);
                 lyricLbl[0].setEllipsis(true);
-                info.add(lyricLbl[0]).growX().width(namePx / Scl.scl(1f)).height(18f).padTop(1f);
-            }).growX();
+                info.add(lyricLbl[0]).growX().minWidth(0f).height(22f).padTop(1f);
+            }).growX().minWidth(0f);
 
             // 右端：查看同步歌词按钮（有 .lrc 歌词时高亮）
             TextButton lrcBtn = textBtn(MusicBar.bundleOr("musicplayer.lyricsBtn", "Lyrics"), this::lyricsDialog);
@@ -312,9 +355,11 @@ public class MusicPlayerDialog extends BaseDialog {
         cont.table(ctrl -> {
             ctrl.button(Icon.leftOpen, Styles.flati, MusicPlayer::prev)
                     .growX().height(48f).padRight(2f);
-            ImageButton rewindBtn = ctrl.button(Icon.leftSmall, Styles.flati, () -> MusicPlayer.seekRelative(-10f))
-                    .growX().height(48f).pad(2f).get();
+            ImageButton rewindBtn = new ImageButton(Icon.leftSmall, flatSeekStyle(Icon.leftSmall));
+            rewindBtn.resizeImage(22f);
             rewindBtn.update(() -> rewindBtn.setDisabled(!MusicBar.canSeekNow()));
+            rewindBtn.clicked(() -> MusicPlayer.seekRelative(-10f));
+            ctrl.add(rewindBtn).growX().height(48f).pad(2f);
             ImageButton pp = new ImageButton(MusicPlayer.isPlaying() ? Icon.pause : Icon.play, MusicBar.playStyle(Styles.flati));
             ppBtn = pp; // 供 MusicPlayer 每帧推送刷新（见 syncPlayButtonNow）
             pp.resizeImage(26f);
@@ -323,9 +368,11 @@ public class MusicPlayerDialog extends BaseDialog {
             pp.update(() -> MusicBar.applyPlayIcon(pp));
             pp.clicked(this::togglePlay);
             ctrl.add(pp).growX().height(48f).pad(2f);
-            ImageButton forwardBtn = ctrl.button(Icon.rightSmall, Styles.flati, () -> MusicPlayer.seekRelative(10f))
-                    .growX().height(48f).pad(2f).get();
+            ImageButton forwardBtn = new ImageButton(Icon.rightSmall, flatSeekStyle(Icon.rightSmall));
+            forwardBtn.resizeImage(22f);
             forwardBtn.update(() -> forwardBtn.setDisabled(!MusicBar.canSeekNow()));
+            forwardBtn.clicked(() -> MusicPlayer.seekRelative(10f));
+            ctrl.add(forwardBtn).growX().height(48f).pad(2f);
             ctrl.button(Icon.rightOpen, Styles.flati, MusicPlayer::next)
                     .growX().height(48f).padLeft(2f);
         }).growX().padTop(2f).row();
@@ -445,10 +492,10 @@ public class MusicPlayerDialog extends BaseDialog {
         actionScroll.setFadeScrollBars(true);
         cont.add(actionScroll).growX().height(BTN_H + 10f).padTop(2f).row();
 
-        // —— 音量 / 倍速（两个并排面板合为一行；2026-09-03 移除独立音高面板：Soloud 无独立音调控制、
+        // —— 音量 / 倍速（两个并排面板均分一行；2026-09-03 移除独立音高面板：Soloud 无独立音调控制、
         //    变速不变调需引入 ffmpeg，故只保留一个「倍速」控制，变速即变调，自然声学） ——
         cont.table(analog -> {
-            analog.defaults().pad(2f);
+            analog.defaults().pad(2f).uniformX();
             // 音量面板（0–200%，100% 居中；左侧图标可一键静音/恢复音量）
             analog.table(vp -> {
                 vp.background(Styles.grayPanel);
@@ -456,37 +503,20 @@ public class MusicPlayerDialog extends BaseDialog {
                 vp.defaults().pad(2f);
                 ImageButton.ImageButtonStyle muteStyle = new ImageButton.ImageButtonStyle(Styles.cleari);
                 muteStyle.imageChecked = null;
-                ImageButton muteBtn = new ImageButton(MusicPlayer.isMuted() ? Icon.cancel : Icon.chat, muteStyle);
+                ImageButton muteBtn = new ImageButton(MusicPlayer.isMuted() ? Icon.cancel : Icon.music, muteStyle);
                 muteBtn.resizeImage(16f);
-                Runnable syncMute = () -> {
-                    boolean m = MusicPlayer.isMuted();
-                    arc.scene.style.Drawable ic = m ? Icon.cancel : Icon.chat;
-                    Color col = m ? Color.scarlet : Color.white;
-                    ImageButton.ImageButtonStyle st = muteBtn.getStyle();
-                    if (st != null) {
-                        st.imageUp = ic;
-                        st.imageOver = ic;
-                        st.imageDown = ic;
-                        st.imageUpColor = col;
-                        st.imageOverColor = col;
-                        st.imageDownColor = col;
-                    }
-                    if (muteBtn.getImage() != null) {
-                        muteBtn.getImage().setDrawable(ic);
-                        muteBtn.getImage().setColor(col);
-                    }
-                };
-                syncMute.run();
+                dlgMuteBtn = muteBtn;
+                MusicBar.applyMuteIcon(muteBtn);
                 muteBtn.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).label(
                         () -> MusicPlayer.isMuted()
                                 ? MusicBar.bundleOr("musicplayer.unmute", "Unmute")
                                 : MusicBar.bundleOr("musicplayer.mute", "Mute"))));
                 muteBtn.clicked(() -> {
                     MusicPlayer.toggleMute();
-                    syncMute.run();
+                    MusicBar.applyMuteIcon(muteBtn);
                 });
                 vp.add(muteBtn).size(24f).padRight(2f);
-                vp.add(Core.bundle.get("musicplayer.volume")).left().width(42f).padRight(2f);
+                vp.add(Core.bundle.get("musicplayer.volume")).left().padRight(4f);
                 Slider vol = new Slider(0f, 200f, 1f, false);
                 final boolean[] syncingVol = {false};
                 vol.setValue(MusicPlayer.volume() * 100f);
@@ -508,7 +538,7 @@ public class MusicPlayerDialog extends BaseDialog {
                     if (curPct != lastVolPct[0] || curMuted != lastMutedState[0]) {
                         lastVolPct[0] = curPct;
                         lastMutedState[0] = curMuted;
-                        syncMute.run();
+                        MusicBar.applyMuteIcon(muteBtn);
                         if (curMuted) {
                             volVal.setText(MusicBar.bundleOr("musicplayer.mutedShort", "Muted"));
                             volVal.setColor(Color.scarlet);
@@ -524,8 +554,8 @@ public class MusicPlayerDialog extends BaseDialog {
                         MusicPlayer.setVolume(vol.getValue() / 100f);
                     }
                 });
-                vp.add(vol).growX().width(160f);
-                vp.add(volVal).width(62f).right().padLeft(4f);
+                vp.add(vol).growX().minWidth(90f);
+                vp.add(volVal).width(58f).right().padLeft(4f);
             }).growX();
             // 倍速面板
             analog.table(sp -> {
@@ -535,7 +565,7 @@ public class MusicPlayerDialog extends BaseDialog {
                 arc.scene.ui.Image spdIcon = new arc.scene.ui.Image(Icon.rightSmall);
                 spdIcon.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(MusicBar.bundleOr("musicplayer.tipSpeedRange", "Speed 1/16-16x"))));
                 sp.add(spdIcon).size(14f).padRight(2f);
-                sp.add(Core.bundle.get("musicplayer.speed")).left().width(38f).padRight(2f);
+                sp.add(Core.bundle.get("musicplayer.speed")).left().padRight(4f);
                 Slider spd = new Slider(0f, 1f, 0.001f, false);
                 final boolean[] syncingSpd = {false};
                 spd.setValue(speedToCursor(MusicPlayer.speed()));
@@ -558,8 +588,8 @@ public class MusicPlayerDialog extends BaseDialog {
                 spd.changed(() -> {
                     if (!syncingSpd[0]) MusicPlayer.setSpeed(cursorToSpeed(spd.getValue()));
                 });
-                sp.add(spd).growX().width(120f);
-                sp.add(spdVal).width(64f).right().padLeft(4f);
+                sp.add(spd).growX().minWidth(90f);
+                sp.add(spdVal).width(58f).right().padLeft(4f);
             }).growX();
         }).growX().padTop(2f).row();
 
@@ -571,9 +601,11 @@ public class MusicPlayerDialog extends BaseDialog {
             arc.scene.ui.Image abIcon = new arc.scene.ui.Image(Icon.book);
             abIcon.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(MusicBar.bundleOr("musicplayer.ab", "A-B Loop"))));
             abRow.add(abIcon).size(14f).padRight(2f);
-            abRow.add(Core.bundle.get("musicplayer.ab")).left().width(76f);
+            abRow.add(Core.bundle.get("musicplayer.ab")).left().padRight(4f);
             final arc.scene.ui.Label abStatus = new arc.scene.ui.Label(abStatusText(), Styles.outlineLabel);
             abStatus.setColor(MusicPlayer.hasAb() ? Pal.accent : Color.lightGray);
+            abStatus.setWrap(false);
+            abStatus.setEllipsis(true);
             final String[] lastAbTxt = {abStatusText()};
             abStatus.update(() -> {
                 // 仅内容/状态变化时更新（每帧 setText 触发整弹窗重排=按钮抖动）
@@ -584,27 +616,29 @@ public class MusicPlayerDialog extends BaseDialog {
                     abStatus.setColor(MusicPlayer.hasAb() ? Pal.accent : Color.lightGray);
                 }
             });
-            abRow.add(abStatus).growX().left().padLeft(2f);
+            abRow.add(abStatus).growX().minWidth(0f).left().padLeft(2f);
             TextButton abA = textBtn(Core.bundle.get("musicplayer.abSetA"), () -> MusicPlayer.setAbA(MusicPlayer.currentTime()));
-            abRow.add(abA).height(BTN_H).width(86f);
+            abRow.add(abA).height(BTN_H).width(80f);
             TextButton abB = textBtn(Core.bundle.get("musicplayer.abSetB"), () -> MusicPlayer.setAbB(MusicPlayer.currentTime()));
-            abRow.add(abB).height(BTN_H).width(86f);
+            abRow.add(abB).height(BTN_H).width(80f);
             TextButton abC = textBtn(Core.bundle.get("musicplayer.abClear"), MusicPlayer::clearAb);
-            abRow.add(abC).height(BTN_H).width(86f);
+            abRow.add(abC).height(BTN_H).width(78f);
         }).growX().padTop(2f).row();
 
-        // —— 底部：循环模式 / 倒放 / 停止 / 添加曲目（图标点缀提升可识别性） ——
-        // 四个按钮一律走 textBtn(BTN_H)：同一字号（此前循环/倒放单独设了 0.9 字号，明显比停止/添加曲目小）、
-        // 同一高度与间距、关闭换行与省略号。固定宽度而非 growX（不等长文本切换不会让按钮忽大忽小）。
-        cont.table(bottom -> {
+        // —— 底部：循环模式 / 倒放 / 停止 / 添加曲目 / 定时停止 / 远端音源（横向可滚，适配窄屏） ——
+        Table bottom = new Table();
+        bottom.left();
+        {
             arc.scene.ui.Image botIcon = new arc.scene.ui.Image(Icon.music);
             botIcon.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(MusicBar.bundleOr("musicplayer.tipControls", "Playback Controls"))));
             bottom.add(botIcon).size(14f).padRight(4f);
             TextButton loop = textBtn(loopModeText(), null);
-            // 点击即更新文案（固定宽 104f 容纳「单曲循环」/「Repeat 1」，3 档切换不致按钮忽大忽小）
+            loop.getLabel().setColor(MusicPlayer.loopMode() != MusicPlayer.LOOP_SEQUENTIAL ? Pal.accent : Color.white);
+            // 点击即更新文案（固定宽 100f 容纳「单曲循环」/「Repeat 1」，3 档切换不致按钮忽大忽小）
             loop.clicked(() -> {
                 MusicPlayer.cycleLoopMode();
                 loop.setText(loopModeText());
+                loop.getLabel().setColor(MusicPlayer.loopMode() != MusicPlayer.LOOP_SEQUENTIAL ? Pal.accent : Color.white);
             });
             // 外部改变循环模式时（悬浮条上的循环按钮）也要跟着变，否则弹窗里会停在旧文案
             final String[] lastLoopTxt = {loopModeText()};
@@ -613,19 +647,20 @@ public class MusicPlayerDialog extends BaseDialog {
                 if (!lastLoopTxt[0].equals(txt)) {
                     lastLoopTxt[0] = txt;
                     loop.setText(txt);
+                    loop.getLabel().setColor(MusicPlayer.loopMode() != MusicPlayer.LOOP_SEQUENTIAL ? Pal.accent : Color.white);
                 }
             });
-            bottom.add(loop).width(104f).height(BTN_H).pad(2f);
+            bottom.add(loop).width(100f).height(BTN_H).pad(2f);
 
             TextButton rev = textBtn(Core.bundle.get("musicplayer.reverse"), MusicPlayer::toggleReverse);
             rev.update(() -> rev.getLabel().setColor(MusicPlayer.isReverse() ? Pal.accent : Color.white));
-            bottom.add(rev).width(84f).height(BTN_H).pad(2f);
+            bottom.add(rev).width(80f).height(BTN_H).pad(2f);
 
             TextButton stop = textBtn(Core.bundle.get("musicplayer.stop"), MusicPlayer::stop);
-            bottom.add(stop).width(84f).height(BTN_H).pad(2f);
+            bottom.add(stop).width(78f).height(BTN_H).pad(2f);
 
             TextButton add = textBtn(Core.bundle.get("musicplayer.addTrack"), this::showAddDialog);
-            bottom.add(add).width(102f).height(BTN_H).pad(2f);
+            bottom.add(add).width(98f).height(BTN_H).pad(2f);
 
             // 定时停止 / 睡眠定时器按钮（激活时实时显示剩余时间或「本曲后停」）
             TextButton sleepBtn = textBtn(sleepButtonText(), this::sleepTimerDialog);
@@ -638,7 +673,7 @@ public class MusicPlayerDialog extends BaseDialog {
                 }
                 sleepBtn.getLabel().setColor(MusicPlayer.isSleepTimerActive() ? Pal.accent : Color.white);
             });
-            bottom.add(sleepBtn).width(96f).height(BTN_H).pad(2f);
+            bottom.add(sleepBtn).width(92f).height(BTN_H).pad(2f);
 
             // 联机远端音源控制按钮（独立远端音量 + 屏蔽特定玩家音乐）
             TextButton remoteBtn = textBtn(MusicBar.bundleOr("musicplayer.remoteAudio", "Remote Audio"), this::remoteAudioDialog);
@@ -647,8 +682,12 @@ public class MusicPlayerDialog extends BaseDialog {
                         || Math.abs(MusicPlayer.remoteVolume() - 1f) > 0.01f;
                 remoteBtn.getLabel().setColor(active ? Pal.accent : Color.white);
             });
-            bottom.add(remoteBtn).width(100f).height(BTN_H).pad(2f);
-        }).growX().padTop(2f).row();
+            bottom.add(remoteBtn).width(96f).height(BTN_H).pad(2f);
+        }
+        ScrollPane bottomScroll = new ScrollPane(bottom, Styles.defaultPane);
+        bottomScroll.setScrollingDisabled(false, true);
+        bottomScroll.setFadeScrollBars(true);
+        cont.add(bottomScroll).growX().height(BTN_H + 8f).padTop(2f).row();
 
         // —— 更多设置：播放选项勾选 + 缓存空间管理 + 悬浮条复位 ——
         cont.table(more -> {
@@ -656,25 +695,11 @@ public class MusicPlayerDialog extends BaseDialog {
             more.margin(4f, 8f, 4f, 8f);
             more.defaults().pad(2f).left();
 
-            more.table(row -> {
-                row.defaults().left().padRight(12f);
-                CheckBox share = new CheckBox(Core.bundle.get("musicplayer.share"));
-                final boolean[] syncingShare = {false};
-                share.setChecked(MusicPlayer.isShareEnabled());
-                share.update(() -> {
-                    boolean want = MusicPlayer.isShareEnabled();
-                    if (share.isChecked() != want) {
-                        syncingShare[0] = true;
-                        share.setChecked(want);
-                        syncingShare[0] = false;
-                    }
-                });
-                share.changed(() -> {
-                    if (!syncingShare[0]) MusicPlayer.setShareEnabled(share.isChecked());
-                });
-                share.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(Core.bundle.get("musicplayer.shareHint"))));
-                row.add(share);
-
+            // 第 1 行：核心总开关与联机分享（控制行宽，防止撑爆弹窗）
+            Table row1 = new Table();
+            row1.left();
+            row1.defaults().left().padRight(14f);
+            {
                 CheckBox enable = new CheckBox(Core.bundle.get("musicplayer.enable"));
                 final boolean[] syncingEnable = {false};
                 enable.setChecked(MusicPlayer.isEnabled());
@@ -690,8 +715,35 @@ public class MusicPlayerDialog extends BaseDialog {
                     if (!syncingEnable[0]) MusicPlayer.setEnabled(enable.isChecked());
                 });
                 enable.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(Core.bundle.get("musicplayer.enableHint"))));
-                row.add(enable);
+                row1.add(enable);
 
+                CheckBox share = new CheckBox(Core.bundle.get("musicplayer.share"));
+                final boolean[] syncingShare = {false};
+                share.setChecked(MusicPlayer.isShareEnabled());
+                share.update(() -> {
+                    boolean want = MusicPlayer.isShareEnabled();
+                    if (share.isChecked() != want) {
+                        syncingShare[0] = true;
+                        share.setChecked(want);
+                        syncingShare[0] = false;
+                    }
+                });
+                share.changed(() -> {
+                    if (!syncingShare[0]) MusicPlayer.setShareEnabled(share.isChecked());
+                });
+                share.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(Core.bundle.get("musicplayer.shareHint"))));
+                row1.add(share);
+            }
+            ScrollPane row1Scroll = new ScrollPane(row1, Styles.defaultPane);
+            row1Scroll.setScrollingDisabled(false, true);
+            row1Scroll.setFadeScrollBars(true);
+            more.add(row1Scroll).growX().height(30f).row();
+
+            // 第 2 行：增强播放开关（避让原版 BGM / 淡入淡出 / 记忆断点 / 同步歌词 / 快捷键；窄屏横向可滚）
+            Table row2 = new Table();
+            row2.left();
+            row2.defaults().left().padRight(10f);
+            {
                 CheckBox duck = new CheckBox(MusicBar.bundleOr("musicplayer.duckBgm", "Duck Vanilla BGM"));
                 final boolean[] syncingDuck = {false};
                 duck.setChecked(MusicPlayer.isDuckNativeBgm());
@@ -708,11 +760,8 @@ public class MusicPlayerDialog extends BaseDialog {
                 });
                 duck.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(
                         MusicBar.bundleOr("musicplayer.duckBgmHint", "Automatically silence vanilla game BGM while playing"))));
-                row.add(duck);
-            }).growX().left().row();
+                row2.add(duck);
 
-            more.table(row -> {
-                row.defaults().left().padRight(10f);
                 CheckBox fade = new CheckBox(MusicBar.bundleOr("musicplayer.fadeToggle", "Fade In/Out"));
                 final boolean[] syncingFade = {false};
                 fade.setChecked(MusicPlayer.isFadeEnabled());
@@ -727,7 +776,7 @@ public class MusicPlayerDialog extends BaseDialog {
                 fade.changed(() -> {
                     if (!syncingFade[0]) MusicPlayer.setFadeEnabled(fade.isChecked());
                 });
-                row.add(fade);
+                row2.add(fade);
 
                 CheckBox resumePos = new CheckBox(MusicBar.bundleOr("musicplayer.resumePosToggle", "Resume Pos"));
                 final boolean[] syncingRes = {false};
@@ -743,7 +792,7 @@ public class MusicPlayerDialog extends BaseDialog {
                 resumePos.changed(() -> {
                     if (!syncingRes[0]) MusicPlayer.setResumePositionEnabled(resumePos.isChecked());
                 });
-                row.add(resumePos);
+                row2.add(resumePos);
 
                 CheckBox lyricsCb = new CheckBox(MusicBar.bundleOr("musicplayer.lyricsToggle", "LRC Lyrics"));
                 final boolean[] syncingLrc = {false};
@@ -759,7 +808,7 @@ public class MusicPlayerDialog extends BaseDialog {
                 lyricsCb.changed(() -> {
                     if (!syncingLrc[0]) MusicPlayer.setLyricsEnabled(lyricsCb.isChecked());
                 });
-                row.add(lyricsCb);
+                row2.add(lyricsCb);
 
                 CheckBox hotkeysCb = new CheckBox(MusicBar.bundleOr("musicplayer.hotkeysToggle", "Hotkeys"));
                 final boolean[] syncingHk = {false};
@@ -778,20 +827,26 @@ public class MusicPlayerDialog extends BaseDialog {
                 hotkeysCb.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).add(
                         MusicBar.bundleOr("musicplayer.hotkeysHint",
                                 "F8 / Ctrl+Alt+Space: Play/Pause | Ctrl+Alt+Left/Right: Prev/Next | Ctrl+Alt+M: Mute | Ctrl+Alt+Up/Down: Vol"))));
-                row.add(hotkeysCb);
-            }).growX().left().row();
+                row2.add(hotkeysCb);
+            }
+            ScrollPane row2Scroll = new ScrollPane(row2, Styles.defaultPane);
+            row2Scroll.setScrollingDisabled(false, true);
+            row2Scroll.setFadeScrollBars(true);
+            more.add(row2Scroll).growX().height(30f).row();
 
             more.table(row -> {
                 final arc.scene.ui.Label cacheLbl = new arc.scene.ui.Label("", Styles.defaultLabel);
                 cacheLbl.setColor(Color.lightGray);
                 cacheLbl.setFontScale(0.88f);
+                cacheLbl.setWrap(false);
+                cacheLbl.setEllipsis(true);
                 Runnable refreshCacheLbl = () -> {
                     MusicPlayer.CacheStats st = MusicPlayer.cacheStats();
                     cacheLbl.setText(bundleFormat("musicplayer.cacheInfo",
                             "Cache: {0} files ({1})", st.fileCount, LocalAudioFiles.formatFileSize(st.totalBytes)));
                 };
                 refreshCacheLbl.run();
-                row.add(cacheLbl).growX().left();
+                row.add(cacheLbl).growX().minWidth(0f).left().padRight(6f);
                 row.add(textBtn(MusicBar.bundleOr("musicplayer.clearCache", "Clear Cache"),
                         () -> clearCacheConfirm(refreshCacheLbl))).height(BTN_H).width(114f).padRight(4f);
                 TextButton reset = textBtn(Core.bundle.get("musicplayer.resetPos"), () -> MusicBar.resetPosition());
@@ -810,7 +865,7 @@ public class MusicPlayerDialog extends BaseDialog {
         cont.table(s -> {
             TextField search = new TextField(filterText);
             search.setMessageText(MusicBar.bundleOr("musicplayer.search", "Search tracks"));
-            ImageButton clearBtn = new ImageButton(Icon.cancel, Styles.cleari);
+            ImageButton clearBtn = tintedIconBtn(Icon.cancel, Color.lightGray, Color.darkGray, 14f);
             clearBtn.visible = filterText != null && !filterText.isEmpty();
             clearBtn.clicked(() -> {
                 filterText = "";
@@ -824,7 +879,7 @@ public class MusicPlayerDialog extends BaseDialog {
                 rebuildRows();
             });
             s.image(Icon.zoom).size(14f).padRight(4f);
-            s.add(search).growX().height(32f);
+            s.add(search).growX().minWidth(80f).height(32f);
             s.add(clearBtn).size(28f).padLeft(4f);
 
             // 排序切换按钮
@@ -859,10 +914,10 @@ public class MusicPlayerDialog extends BaseDialog {
             h.addListener(new Tooltip(t -> t.background(Styles.black6).margin(4f).label(
                     () -> bundleFormat("musicplayer.totalCount", "{0} tracks total", MusicPlayer.tracks().size))));
         }).left().padBottom(2f).row();
-        // —— 多选批量操作条（仅 multiSelectMode 开启时填充内容） ——
-        batchBar = new Table();
+        // —— 多选批量操作条宿主（仅 multiSelectMode 开启时填充横向可滚栏） ——
+        batchBarHost = new Table();
         rebuildBatchBar();
-        cont.add(batchBar).growX().padBottom(2f).row();
+        cont.add(batchBarHost).growX().padBottom(2f).row();
         countLbl.update(() -> {
             int curTotal = MusicPlayer.tracks().size;
             int curIdx = MusicPlayer.currentIndex();
@@ -1157,11 +1212,13 @@ public class MusicPlayerDialog extends BaseDialog {
         scopeActionBar.add(importBtn);
     }
 
-    /** 重建多选批量操作栏（非多选态保持 0 高度不占空间） */
+    /** 重建多选批量操作栏（非多选态保持 0 高度不占空间；多选态内置横向滚动防窄屏溢出） */
     private void rebuildBatchBar() {
-        if (batchBar == null) return;
-        batchBar.clearChildren();
+        if (batchBarHost == null) return;
+        batchBarHost.clearChildren();
         if (!multiSelectMode || isViewingPlaylist()) return;
+        Table batchBar = new Table();
+        batchBar.left();
         batchBar.background(Styles.grayPanelDark);
         batchBar.margin(4f, 6f, 4f, 6f);
         batchBar.defaults().height(BTN_H - 2f).pad(2f);
@@ -1216,6 +1273,11 @@ public class MusicPlayerDialog extends BaseDialog {
             rebuildBatchBar();
             rebuildRows();
         }));
+
+        ScrollPane batchScroll = new ScrollPane(batchBar, Styles.defaultPane);
+        batchScroll.setScrollingDisabled(false, true);
+        batchScroll.setFadeScrollBars(true);
+        batchBarHost.add(batchScroll).growX().height(BTN_H + 10f);
     }
 
     private void showEnqueueToast(MusicPlayer.EnqueueResult res) {
@@ -1339,7 +1401,7 @@ public class MusicPlayerDialog extends BaseDialog {
                         rebuildRows();
                     }
                 });
-                row.add(name).height(44f).growX().padRight(8f);
+                row.add(name).height(44f).growX().minWidth(0f).padRight(8f);
 
                 String typeLabel = (t.typeKey != null && !t.typeKey.isEmpty())
                         ? MusicBar.bundleOr(t.typeKey, t.typeKey) : "?";
@@ -1350,8 +1412,7 @@ public class MusicPlayerDialog extends BaseDialog {
                 timeLbl.setColor(available ? Color.gray : Color.darkGray);
                 row.add(timeLbl).width(56f).right();
 
-                ImageButton upBtn = new ImageButton(Icon.up, Styles.cleari);
-                upBtn.resizeImage(15f);
+                ImageButton upBtn = tintedIconBtn(Icon.up, Color.lightGray, Color.darkGray, 15f);
                 upBtn.setDisabled(pos == 0 || !ft.isEmpty());
                 upBtn.addListener(new Tooltip(tbl -> tbl.background(Styles.black6).margin(4f).add(MusicBar.bundleOr("musicplayer.moveUp", "Move Up"))));
                 upBtn.clicked(() -> {
@@ -1359,8 +1420,7 @@ public class MusicPlayerDialog extends BaseDialog {
                 });
                 row.add(upBtn).size(28f).padLeft(2f);
 
-                ImageButton downBtn = new ImageButton(Icon.down, Styles.cleari);
-                downBtn.resizeImage(15f);
+                ImageButton downBtn = tintedIconBtn(Icon.down, Color.lightGray, Color.darkGray, 15f);
                 downBtn.setDisabled(pos == pl.size - 1 || !ft.isEmpty());
                 downBtn.addListener(new Tooltip(tbl -> tbl.background(Styles.black6).margin(4f).add(MusicBar.bundleOr("musicplayer.moveDown", "Move Down"))));
                 downBtn.clicked(() -> {
@@ -1368,8 +1428,7 @@ public class MusicPlayerDialog extends BaseDialog {
                 });
                 row.add(downBtn).size(28f);
 
-                ImageButton remBtn = new ImageButton(Icon.cancel, Styles.cleari);
-                remBtn.resizeImage(16f);
+                ImageButton remBtn = tintedIconBtn(Icon.cancel, Color.lightGray, Color.darkGray, 16f);
                 remBtn.addListener(new Tooltip(tbl -> tbl.background(Styles.black6).margin(4f).add(MusicBar.bundleOr("musicplayer.removeFromPlaylist", "Remove from Playlist"))));
                 remBtn.clicked(() -> {
                     MusicPlayer.removeFromPlaylistAt(rowPos);
@@ -1597,7 +1656,7 @@ public class MusicPlayerDialog extends BaseDialog {
                 rebuildRows();
             }
         });
-        row.add(name).height(44f).growX().padRight(6f);
+        row.add(name).height(44f).growX().minWidth(0f).padRight(6f);
 
         String typeLabel = (t.typeKey != null && !t.typeKey.isEmpty())
                 ? MusicBar.bundleOr(t.typeKey, t.typeKey) : "?";
@@ -1612,20 +1671,16 @@ public class MusicPlayerDialog extends BaseDialog {
         sizeLbl.setColor(available ? Color.gray : Color.darkGray);
         row.add(sizeLbl).width(56f).right().padLeft(2f);
 
-        // 1) 下一首播放（插队）或缺失本地曲一键重新定位
+        // 1) 下一首播放（插队）或缺失本地曲一键重新定位（独立 style 副本，避免 ImageButton.draw 覆盖颜色）
         if (!available && t.isLocal()) {
-            ImageButton relinkBtn = new ImageButton(Icon.folder, Styles.cleari);
-            relinkBtn.resizeImage(15f);
-            relinkBtn.getImage().setColor(Pal.accent);
+            ImageButton relinkBtn = tintedIconBtn(Icon.folder, Pal.accent, Color.darkGray, 15f);
             relinkBtn.addListener(new Tooltip(tbl -> tbl.background(Styles.black6).margin(4f).add(
                     MusicBar.bundleOr("musicplayer.relinkLocal", "Relink Local File"))));
             relinkBtn.clicked(() -> localSingleFilePickerDialog(hash, t.name));
             row.add(relinkBtn).size(28f).padLeft(4f);
         } else {
-            ImageButton nextBtn = new ImageButton(Icon.rightSmall, Styles.cleari);
-            nextBtn.resizeImage(15f);
+            ImageButton nextBtn = tintedIconBtn(Icon.rightSmall, available ? Color.lightGray : Color.darkGray, Color.darkGray, 15f);
             nextBtn.setDisabled(!available);
-            nextBtn.getImage().setColor(available ? Color.lightGray : Color.darkGray);
             nextBtn.addListener(new Tooltip(tbl -> tbl.background(Styles.black6).margin(4f).add(
                     MusicBar.bundleOr("musicplayer.playNext", "Play Next"))));
             nextBtn.clicked(() -> {
@@ -1640,10 +1695,9 @@ public class MusicPlayerDialog extends BaseDialog {
 
         // 2) 快捷加入/移出播放列表按钮
         boolean inPl = MusicPlayer.isInPlaylist(hash);
-        ImageButton plToggle = new ImageButton(inPl ? Icon.list : Icon.add, Styles.cleari);
-        plToggle.resizeImage(15f);
+        ImageButton plToggle = tintedIconBtn(inPl ? Icon.list : Icon.add,
+                !available ? Color.darkGray : (inPl ? Pal.accent : Color.lightGray), Color.darkGray, 15f);
         plToggle.setDisabled(!available);
-        plToggle.getImage().setColor(!available ? Color.darkGray : (inPl ? Pal.accent : Color.lightGray));
         plToggle.addListener(new Tooltip(tbl -> tbl.background(Styles.black6).margin(4f).add(
                 inPl ? MusicBar.bundleOr("musicplayer.removeFromPlaylist", "Remove from Playlist")
                      : MusicBar.bundleOr("musicplayer.addToPlaylist", "Add to Playlist"))));
@@ -1659,9 +1713,7 @@ public class MusicPlayerDialog extends BaseDialog {
         row.add(plToggle).size(28f).padLeft(2f);
 
         // 3) 收藏 / 取消收藏按钮
-        ImageButton favBtn = new ImageButton(Icon.save, Styles.cleari);
-        favBtn.resizeImage(15f);
-        favBtn.getImage().setColor(fav ? Pal.accent : Color.gray);
+        ImageButton favBtn = tintedIconBtn(Icon.save, fav ? Pal.accent : Color.gray, Color.darkGray, 15f);
         favBtn.addListener(new Tooltip(tbl -> tbl.background(Styles.black6).margin(4f).add(
                 fav ? MusicBar.bundleOr("musicplayer.unfavorite", "Remove Favorite")
                     : MusicBar.bundleOr("musicplayer.favorite", "Add to Favorites"))));
@@ -1672,8 +1724,7 @@ public class MusicPlayerDialog extends BaseDialog {
         row.add(favBtn).size(28f).padLeft(2f);
 
         // 4) 曲目更多操作菜单（重命名 / 专辑归属 / 下一首 / 重新定位 / 删除）
-        ImageButton moreBtn = new ImageButton(Icon.edit, Styles.cleari);
-        moreBtn.resizeImage(15f);
+        ImageButton moreBtn = tintedIconBtn(Icon.edit, Color.lightGray, Color.darkGray, 15f);
         moreBtn.addListener(new Tooltip(tbl -> tbl.background(Styles.black6).margin(4f).add(
                 MusicBar.bundleOr("musicplayer.trackActions", "More Actions"))));
         moreBtn.clicked(() -> trackActionsDialog(hash));
@@ -1699,7 +1750,7 @@ public class MusicPlayerDialog extends BaseDialog {
         name.maxPref = rowNameMaxPx;
         final String hintFile = (ref != null && ref.fileName != null && !ref.fileName.isEmpty()) ? ref.fileName : rawName;
         name.clicked(() -> showToast(bundleFormat("musicplayer.missingLocalToast", "Missing local audio: {0}", hintFile)));
-        row.add(name).height(44f).growX().padRight(8f);
+        row.add(name).height(44f).growX().minWidth(0f).padRight(8f);
 
         String missingLabel = MusicBar.bundleOr("musicplayer.missingLocal", "Missing locally");
         row.add("[gray](" + MusicBar.escapeMarkup(missingLabel) + ")[]")
@@ -1713,17 +1764,13 @@ public class MusicPlayerDialog extends BaseDialog {
         sizeLbl.setColor(Color.darkGray);
         row.add(sizeLbl).width(56f).right().padLeft(2f);
 
-        ImageButton relinkBtn = new ImageButton(Icon.folder, Styles.cleari);
-        relinkBtn.resizeImage(15f);
-        relinkBtn.getImage().setColor(Pal.accent);
+        ImageButton relinkBtn = tintedIconBtn(Icon.folder, Pal.accent, Color.darkGray, 15f);
         relinkBtn.addListener(new Tooltip(tbl -> tbl.background(Styles.black6).margin(4f).add(
                 MusicBar.bundleOr("musicplayer.relinkLocal", "Relink Local File"))));
         relinkBtn.clicked(() -> localSingleFilePickerDialog(hash, hintFile));
         row.add(relinkBtn).size(28f).padLeft(4f);
 
-        ImageButton rem = new ImageButton(Icon.cancel, Styles.cleari);
-        rem.resizeImage(16f);
-        rem.getImage().setColor(Color.gray);
+        ImageButton rem = tintedIconBtn(Icon.cancel, Color.gray, Color.darkGray, 16f);
         rem.addListener(new Tooltip(tbl -> tbl.background(Styles.black6).margin(4f).add(
                 MusicBar.bundleOr("musicplayer.removeFromAlbum", "Remove from Album"))));
         rem.clicked(() -> {
@@ -3243,6 +3290,9 @@ public class MusicPlayerDialog extends BaseDialog {
         Table list = new Table();
         list.top().left();
         list.defaults().pad(2f).left();
+        final ScrollPane pane = new ScrollPane(list, Styles.defaultPane);
+        pane.setScrollingDisabled(true, false);
+        pane.setFadeScrollBars(false);
         if (lines.isEmpty()) {
             arc.scene.ui.Label empty = new arc.scene.ui.Label(
                     MusicBar.bundleOr("musicplayer.lyricsEmpty",
@@ -3259,6 +3309,7 @@ public class MusicPlayerDialog extends BaseDialog {
                 String text = line.text == null || line.text.isEmpty() ? "..." : MusicBar.escapeMarkup(line.text);
                 arc.scene.ui.Label lbl = new arc.scene.ui.Label("[gray][[" + ts + "][]  " + text, Styles.outlineLabel);
                 lbl.setWrap(true);
+                lbl.setColor(Color.lightGray);
                 lbl.clicked(() -> {
                     if (MusicBar.canSeekNow()) {
                         MusicPlayer.seek(line.timeSec);
@@ -3273,13 +3324,16 @@ public class MusicPlayerDialog extends BaseDialog {
                 if (idx == lastHi[0]) return;
                 lastHi[0] = idx;
                 for (int i = 0; i < labels.size; i++) {
-                    labels.get(i).setColor(i == idx ? Pal.accent : Color.white);
+                    labels.get(i).setColor(i == idx ? Pal.accent : Color.lightGray);
+                }
+                if (idx >= 0 && idx < labels.size && pane.getHeight() > 0f && list.getHeight() > pane.getHeight()) {
+                    arc.scene.ui.Label active = labels.get(idx);
+                    float topFromListTop = list.getHeight() - (active.y + active.getHeight() * 0.5f);
+                    float targetY = Math.max(0f, Math.min(pane.getMaxY(), topFromListTop - pane.getHeight() * 0.45f));
+                    pane.setScrollY(targetY);
                 }
             });
         }
-        ScrollPane pane = new ScrollPane(list, Styles.defaultPane);
-        pane.setScrollingDisabled(true, false);
-        pane.setFadeScrollBars(false);
         dlg.cont.add(pane).width(paneW).height(340f).pad(4f).row();
         dlg.buttons.add(textBtn(Core.bundle.get("musicplayer.confirm"), dlg::hide)).width(120f).height(BTN_H);
         dlg.closeOnBack();

@@ -66,6 +66,7 @@ public class MusicBar {
     /** 当前展开/收起态播放按钮的引用：供 MusicPlayer 每帧推送刷新（元素自身 update 不可靠，见 syncNow） */
     private static ImageButton playBtn;
     private static ImageButton collapsedBtn;
+    private static ImageButton muteBtn;
     /** 当前悬浮条挂接的所有悬停提示：拖动开始/拆条时统一立即 hide，防止提示悬空残留在旧坐标 */
     private static final Seq<Tooltip> barTooltips = new Seq<>();
     /** 是否正处于拖动悬浮条过程中：为 true 时屏蔽一切悬停提示弹出 */
@@ -128,6 +129,7 @@ public class MusicBar {
         dragging = false;
         playBtn = null;
         collapsedBtn = null;
+        muteBtn = null;
         bar = new Table();
         // 整条接收点击事件：防止点到空白背景/边距穿透到地图选建筑或下达单位指令，同时支持拖空白区移动
         bar.touchable = Touchable.enabled;
@@ -174,8 +176,8 @@ public class MusicBar {
             prevBtn.clicked(MusicPlayer::prev);
             addBarTooltip(prevBtn, t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.prev", "Prev")));
             controls.add(prevBtn).size(32f).pad(1f);
-            // 快退（相对 -10s）：不可拖动曲目时同步禁用
-            ImageButton rewindBtn = new ImageButton(Icon.leftSmall, Styles.cleari);
+            // 快退（相对 -10s）：不可拖动曲目时同步禁用并压暗图标
+            ImageButton rewindBtn = new ImageButton(Icon.leftSmall, seekBtnStyle(Icon.leftSmall));
             rewindBtn.resizeImage(18f);
             rewindBtn.update(() -> rewindBtn.setDisabled(!canSeekNow()));
             rewindBtn.clicked(() -> MusicPlayer.seekRelative(-10f));
@@ -198,8 +200,8 @@ public class MusicBar {
             playButtonFrameSync(play);
             controls.add(play).size(40f).pad(1f);
 
-            // 快进（相对 +10s）：不可拖动曲目时同步禁用
-            ImageButton forwardBtn = new ImageButton(Icon.rightSmall, Styles.cleari);
+            // 快进（相对 +10s）：不可拖动曲目时同步禁用并压暗图标
+            ImageButton forwardBtn = new ImageButton(Icon.rightSmall, seekBtnStyle(Icon.rightSmall));
             forwardBtn.resizeImage(18f);
             forwardBtn.update(() -> forwardBtn.setDisabled(!canSeekNow()));
             forwardBtn.clicked(() -> MusicPlayer.seekRelative(10f));
@@ -211,107 +213,105 @@ public class MusicBar {
             addBarTooltip(nextBtn, t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.next", "Next")));
             controls.add(nextBtn).size(32f).pad(1f);
 
-            // 倍速快捷循环按钮（覆盖 1/16–16x 对数档的常用子集）：0.25 / 0.5 / 1 / 1.5 / 2 / 4 / 8；固定宽度完整显示
+            // 倍速快捷循环按钮（覆盖 1/16–16x 对数档的常用子集）：0.25 / 0.5 / 1 / 1.5 / 2 / 4 / 8；非 1x 时高亮提示
             final float[] speeds = {0.25f, 0.5f, 1f, 1.5f, 2f, 4f, 8f};
             TextButton speedBtn = new TextButton(speedLabel(), Styles.flatBordert);
             speedBtn.getLabel().setWrap(false);
             speedBtn.getLabel().setEllipsis(false);
-            speedBtn.setColor(Pal.accent);
+            speedBtn.setColor(Math.abs(MusicPlayer.speed() - 1f) > 0.01f ? Pal.accent : Color.white);
             addBarTooltip(speedBtn, t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipSpeed", "Click to cycle speed")));
             final String[] lastSpeed = {speedLabel()};
             speedBtn.update(() -> {
                 String lbl = speedLabel();
-                if (!lastSpeed[0].equals(lbl)) { lastSpeed[0] = lbl; speedBtn.setText(lbl); }
+                if (!lastSpeed[0].equals(lbl)) {
+                    lastSpeed[0] = lbl;
+                    speedBtn.setText(lbl);
+                    speedBtn.setColor(Math.abs(MusicPlayer.speed() - 1f) > 0.01f ? Pal.accent : Color.white);
+                }
             });
             speedBtn.clicked(() -> {
                 float cur = MusicPlayer.speed();
                 float next = speeds[0];
                 for (float s : speeds) if (s > cur + 0.01f) { next = s; break; }
                 MusicPlayer.setSpeed(next);
-                speedBtn.setText(speedLabel());
+                lastSpeed[0] = speedLabel();
+                speedBtn.setText(lastSpeed[0]);
+                speedBtn.setColor(Math.abs(MusicPlayer.speed() - 1f) > 0.01f ? Pal.accent : Color.white);
             });
             controls.add(speedBtn).width(76f).height(TEXT_BTN_H).pad(1f);
 
-            // 专辑作用域切换按钮：点按在「全部曲目」与各专辑间轮换；长按/双击由设置页管理
+            // 专辑作用域切换按钮：点按在「全部曲目」与各专辑/播放列表间轮换；限定作用域时高亮
             TextButton albumBtn = new TextButton(albumScopeLabel(), Styles.flatBordert);
             albumBtn.getLabel().setWrap(false);
             albumBtn.getLabel().setEllipsis(true);
-            albumBtn.setColor(Pal.accent);
+            albumBtn.setColor(MusicPlayer.activeAlbum() != null ? Pal.accent : Color.white);
             addBarTooltip(albumBtn, t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipAlbum", "Click to switch album")));
             final String[] lastScope = {albumScopeLabel()};
             albumBtn.update(() -> {
                 String lbl = albumScopeLabel();
-                if (!lastScope[0].equals(lbl)) { lastScope[0] = lbl; albumBtn.setText(lbl); }
+                if (!lastScope[0].equals(lbl)) {
+                    lastScope[0] = lbl;
+                    albumBtn.setText(lbl);
+                    albumBtn.setColor(MusicPlayer.activeAlbum() != null ? Pal.accent : Color.white);
+                }
             });
             albumBtn.clicked(() -> {
                 cycleAlbumScope();
                 lastScope[0] = albumScopeLabel();
                 albumBtn.setText(lastScope[0]);
+                albumBtn.setColor(MusicPlayer.activeAlbum() != null ? Pal.accent : Color.white);
             });
             controls.add(albumBtn).width(112f).height(TEXT_BTN_H).pad(1f);
 
-            // 循环模式快捷按钮：点击在 3 种模式间循环（顺序 / 随机 / 单曲循环）。
-            // 固定宽度（100f 足够完整容纳「单曲循环」与英文「Repeat 1」），切换文案时不致按钮忽大忽小或换行
+            // 循环模式快捷按钮：点击在 3 种模式间循环（顺序 / 随机 / 单曲循环）；非默认顺序模式时高亮
             TextButton loopBtn = new TextButton(loopModeLabel(), Styles.flatBordert);
             loopBtn.getLabel().setWrap(false);
             loopBtn.getLabel().setEllipsis(false);
-            loopBtn.setColor(Pal.accent);
+            loopBtn.setColor(MusicPlayer.loopMode() != MusicPlayer.LOOP_SEQUENTIAL ? Pal.accent : Color.white);
             addBarTooltip(loopBtn, t -> t.background(Styles.black6).margin(4f).add(bundleOr("musicplayer.tipLoop", "Click to cycle loop mode")));
             final String[] lastLoop = {loopModeLabel()};
             loopBtn.update(() -> {
                 String lbl = loopModeLabel();
-                if (!lastLoop[0].equals(lbl)) { lastLoop[0] = lbl; loopBtn.setText(lbl); }
+                if (!lastLoop[0].equals(lbl)) {
+                    lastLoop[0] = lbl;
+                    loopBtn.setText(lbl);
+                    loopBtn.setColor(MusicPlayer.loopMode() != MusicPlayer.LOOP_SEQUENTIAL ? Pal.accent : Color.white);
+                }
             });
             loopBtn.clicked(() -> {
                 MusicPlayer.cycleLoopMode();
                 lastLoop[0] = loopModeLabel();
                 loopBtn.setText(lastLoop[0]);
+                loopBtn.setColor(MusicPlayer.loopMode() != MusicPlayer.LOOP_SEQUENTIAL ? Pal.accent : Color.white);
             });
             controls.add(loopBtn).width(100f).height(TEXT_BTN_H).pad(1f);
 
             // 右端弹性留白：把静音、设置与收起按钮贴齐悬浮条右沿，与下方时间标签及进度条右端对齐
             controls.add().growX();
 
-            // 一键静音 / 恢复音量按钮（独立 style 副本，静音时红色取消图标，正常时白色音量图标）
+            // 一键静音 / 恢复音量按钮（独立 style 副本，静音时红色取消图标，正常时白色音符图标）
             ImageButton.ImageButtonStyle muteSt = new ImageButton.ImageButtonStyle(Styles.cleari);
             muteSt.imageChecked = null;
-            ImageButton muteBtn = new ImageButton(MusicPlayer.isMuted() ? Icon.cancel : Icon.chat, muteSt);
-            muteBtn.resizeImage(18f);
-            Runnable syncMuteIcon = () -> {
-                boolean muted = MusicPlayer.isMuted();
-                arc.scene.style.Drawable ic = muted ? Icon.cancel : Icon.chat;
-                Color col = muted ? Color.scarlet : Color.white;
-                ImageButton.ImageButtonStyle st = muteBtn.getStyle();
-                if (st != null) {
-                    st.imageUp = ic;
-                    st.imageOver = ic;
-                    st.imageDown = ic;
-                    st.imageUpColor = col;
-                    st.imageOverColor = col;
-                    st.imageDownColor = col;
-                }
-                if (muteBtn.getImage() != null) {
-                    muteBtn.getImage().setDrawable(ic);
-                    muteBtn.getImage().setColor(col);
-                }
-            };
-            syncMuteIcon.run();
+            ImageButton mBtn = new ImageButton(MusicPlayer.isMuted() ? Icon.cancel : Icon.music, muteSt);
+            mBtn.resizeImage(18f);
+            muteBtn = mBtn;
+            applyMuteIcon(mBtn);
             final boolean[] lastMuted = {MusicPlayer.isMuted()};
-            muteBtn.update(() -> {
+            mBtn.update(() -> {
                 boolean m = MusicPlayer.isMuted();
                 if (m != lastMuted[0]) {
                     lastMuted[0] = m;
-                    syncMuteIcon.run();
+                    applyMuteIcon(mBtn);
                 }
             });
-            muteBtn.clicked(() -> {
+            mBtn.clicked(() -> {
                 MusicPlayer.toggleMute();
                 lastMuted[0] = MusicPlayer.isMuted();
-                syncMuteIcon.run();
+                applyMuteIcon(mBtn);
             });
-            addBarTooltip(muteBtn, t -> t.background(Styles.black6).margin(4f).label(
+            addBarTooltip(mBtn, t -> t.background(Styles.black6).margin(4f).label(
                     () -> MusicPlayer.isMuted() ? bundleOr("musicplayer.unmute", "Unmute") : bundleOr("musicplayer.mute", "Mute")));
-            controls.add(muteBtn).size(32f).pad(1f);
+            controls.add(mBtn).size(32f).pad(1f);
 
             // 设置按钮：打开音乐播放器设置页
             ImageButton settingsBtn = new ImageButton(Icon.settings, Styles.cleari);
@@ -543,13 +543,50 @@ public class MusicBar {
         return st;
     }
 
+    /** 同步静音按钮图标与颜色（改按钮自身 style 副本，防止 ImageButton.draw 覆写） */
+    public static void applyMuteIcon(ImageButton btn) {
+        if (btn == null) return;
+        boolean muted = MusicPlayer.isMuted();
+        arc.scene.style.Drawable ic = muted ? Icon.cancel : Icon.music;
+        Color col = muted ? Color.scarlet : Color.white;
+        ImageButton.ImageButtonStyle st = btn.getStyle();
+        if (st != null) {
+            st.imageUp = ic;
+            st.imageOver = ic;
+            st.imageDown = ic;
+            st.imageUpColor = col;
+            st.imageOverColor = col;
+            st.imageDownColor = col;
+        }
+        if (btn.getImage() != null) {
+            btn.getImage().setDrawable(ic);
+            btn.getImage().setColor(col);
+        }
+    }
+
+    /** 快退/快进图标按钮独立 style：禁用时明确压暗为深灰，避免仍显得可点击 */
+    private static ImageButton.ImageButtonStyle seekBtnStyle(arc.scene.style.Drawable icon) {
+        ImageButton.ImageButtonStyle st = new ImageButton.ImageButtonStyle(Styles.cleari);
+        st.imageUp = icon;
+        st.imageOver = icon;
+        st.imageDown = icon;
+        st.imageDisabled = icon;
+        st.imageChecked = null;
+        st.imageUpColor = Color.white;
+        st.imageOverColor = Pal.accent;
+        st.imageDownColor = Pal.accent;
+        st.imageDisabledColor = Color.darkGray;
+        return st;
+    }
+
     /**
      * 由 {@link silicon.audio.MusicPlayer} 每帧直接推送刷新（不依赖元素自身的 update，见那边的注释）。
-     * 收起/展开两个播放按钮都在这里统一刷，切换状态立刻反映到图标与颜色。
+     * 收起/展开两个播放按钮与静音按钮都在这里统一刷，切换状态立刻反映到图标与颜色。
      */
     public static void syncNow() {
         if (playBtn != null) applyPlayIcon(playBtn);
         if (collapsedBtn != null) applyPlayIcon(collapsedBtn);
+        if (muteBtn != null) applyMuteIcon(muteBtn);
     }
 
     /** 每帧把播放态同步到按钮图标（相比只在变化时更新，能兜底一切异步建源/暂停/停止路径） */
@@ -608,26 +645,43 @@ public class MusicBar {
 
         @Override
         public void draw() {
-            // 先画滑块本体（背景/旋钮），再叠 A-B 色带：反过来的话色带会被滑杆背景的九宫格盖住
+            // 先画滑块本体（背景/旋钮），再叠 A-B 色带与端点刻度：反过来的话色带会被滑杆背景的九宫格盖住
             // （审查指出 sliderBack 中间透明、边框不透明，画在下面时会显得断断续续）。
             super.draw();
+            float len = MusicPlayer.trackLength();
+            if (len <= 0f) return;
+            float pad = Scl.scl(4f);
+            float trackW = Math.max(0f, this.width - pad * 2f);
+            if (trackW <= 0f) return;
+            float mid = this.y + this.height / 2f;
+            float a = MusicPlayer.abA();
+            float b = MusicPlayer.abB();
+            float alpha = parentAlpha * color.a;
             if (MusicPlayer.hasAb()) {
-                float len = MusicPlayer.trackLength();
-                if (len > 0f) {
-                    float lo = Mathf.clamp(Math.min(MusicPlayer.abA(), MusicPlayer.abB()) / len, 0f, 1f);
-                    float hi = Mathf.clamp(Math.max(MusicPlayer.abA(), MusicPlayer.abB()) / len, 0f, 1f);
-                    float pad = Scl.scl(4f);
-                    float trackW = Math.max(0f, this.width - pad * 2f);
-                    if (hi > lo && trackW > 0f) {
-                        float x0 = this.x + pad + lo * trackW;
-                        float x1 = this.x + pad + hi * trackW;
-                        float mid = this.y + this.height / 2f;
-                        float th = Math.max(Scl.scl(3f), Math.min(Scl.scl(6f), this.height * 0.5f));
-                        Draw.color(Pal.accent, 0.45f * parentAlpha * color.a);
-                        Fill.crect(x0, mid - th / 2f, x1 - x0, th);
-                        Draw.reset();
-                    }
+                float lo = Mathf.clamp(Math.min(a, b) / len, 0f, 1f);
+                float hi = Mathf.clamp(Math.max(a, b) / len, 0f, 1f);
+                if (hi > lo) {
+                    float x0 = this.x + pad + lo * trackW;
+                    float x1 = this.x + pad + hi * trackW;
+                    float th = Math.max(Scl.scl(3f), Math.min(Scl.scl(6f), this.height * 0.5f));
+                    float tickW = Math.max(1.5f, Scl.scl(2f));
+                    float tickH = Math.min(this.height, th + Scl.scl(6f));
+                    Draw.color(Pal.accent, 0.45f * alpha);
+                    Fill.crect(x0, mid - th / 2f, x1 - x0, th);
+                    Draw.color(Pal.accent, 0.9f * alpha);
+                    Fill.crect(x0 - tickW / 2f, mid - tickH / 2f, tickW, tickH);
+                    Fill.crect(x1 - tickW / 2f, mid - tickH / 2f, tickW, tickH);
+                    Draw.reset();
                 }
+            } else if (a >= 0f || b >= 0f) {
+                float mark = a >= 0f ? a : b;
+                float frac = Mathf.clamp(mark / len, 0f, 1f);
+                float mx = this.x + pad + frac * trackW;
+                float tickW = Math.max(1.5f, Scl.scl(2f));
+                float tickH = Math.min(this.height, Scl.scl(10f));
+                Draw.color(Pal.accent, 0.85f * alpha);
+                Fill.crect(mx - tickW / 2f, mid - tickH / 2f, tickW, tickH);
+                Draw.reset();
             }
         }
     }
@@ -646,6 +700,7 @@ public class MusicBar {
         public float maxPref = 0f;
         private float scroll = 0f;
         private final Vec2 tmpStagePos = new Vec2();
+        private final Vec2 tmpStageEnd = new Vec2();
         private final Rect tmpClip = new Rect();
         /** 滚动回绕间隙（48dp 更易读） */
         private static final float GAP = 48f;
@@ -690,7 +745,7 @@ public class MusicBar {
             delta = Math.min(delta, 0.1f);
             if (Float.isNaN(scroll) || Float.isInfinite(scroll)) scroll = 0f;
             float cw = this.width;
-            float gw = Scl.scl(8f);
+            float gw = Scl.scl(4f);
             float real = realWidth();
             if (cw > Scl.scl(1f) && real > cw + gw) {
                 // 真实文本溢出 → 以「真实文本宽 + 间隙」为周期持续滚动，实现无缝全名循环
@@ -705,24 +760,35 @@ public class MusicBar {
             float cw = this.width;
             if (cw <= Scl.scl(1f) || this.height <= 0f) return;
             float tw = realWidth();
-            if (tw <= cw + Scl.scl(8f)) {
+            if (tw <= cw + 0.5f) {
                 super.draw();
                 return;
             }
+            boolean shouldScroll = tw > cw + Scl.scl(4f);
             float ox = this.x;
             float period = tw + Scl.scl(GAP);
-            float ph = scroll % period;
+            float ph = shouldScroll ? (scroll % period) : 0f;
             Draw.flush();
-            // 裁剪矩形必须是**舞台/屏幕坐标**：ScissorStack.push 直接把矩形喂给 glScissor（不乘矩阵），
-            // 而 this.x/this.y 在弹窗里是「对话框局部坐标」（Dialog.show 会 setTransform(true)）。
+            // 裁剪矩形必须是**舞台/屏幕坐标**：两端点都经 localToStageCoordinates 变换，
+            // 这样在 Dialog 缩放打开/关闭动画期间也不会因 scale!=1 导致裁剪框错位。
             localToStageCoordinates(tmpStagePos.set(0f, 0f));
-            tmpClip.set(tmpStagePos.x, tmpStagePos.y, cw, this.height);
+            localToStageCoordinates(tmpStageEnd.set(cw, this.height));
+            float clipX = Math.min(tmpStagePos.x, tmpStageEnd.x);
+            float clipY = Math.min(tmpStagePos.y, tmpStageEnd.y);
+            float clipW = Math.abs(tmpStageEnd.x - tmpStagePos.x);
+            float clipH = Math.abs(tmpStageEnd.y - tmpStagePos.y);
+            if (clipW <= 0.5f || clipH <= 0.5f) return;
+            tmpClip.set(clipX, clipY, clipW, clipH);
             if (!ScissorStack.push(tmpClip)) return;
             try {
-                this.x = ox - ph;
-                super.draw();
-                this.x = ox - ph + period;
-                super.draw();
+                if (shouldScroll) {
+                    this.x = ox - ph;
+                    super.draw();
+                    this.x = ox - ph + period;
+                    super.draw();
+                } else {
+                    super.draw();
+                }
             } finally {
                 this.x = ox;
                 Draw.flush();
@@ -933,6 +999,7 @@ public class MusicBar {
         bar = null;
         playBtn = null;
         collapsedBtn = null;
+        muteBtn = null;
     }
 
     /** 重置悬浮条位置到默认：贴左边缘 + 屏幕高度 {@link #DEFAULT_TOP_FRAC} 处（清除记忆位置设置） */
