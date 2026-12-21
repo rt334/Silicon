@@ -1,16 +1,17 @@
 # 方块搜索（Block Search）实现文档
 
-> 适用版本：Mindustry **v159.7**（steam build 159.7）
-> 实现文件：`src/silicon/ui/BlockSearch.java`（独立模组中为 `src/blocksearch/ui/BlockSearch.java`，逻辑相同）
+> 适用版本：Mindustry **v160.5+**
+> 实现文件：`src/silicon/ui/BlockSearch.java` + 纯逻辑模块 `src/silicon/ui/BlockSearchLogic.java`
 
 ## 1. 概述
 
-在原版**方块选单**（v159.7 起为 HUD 右下角的 `PlacementFragment`，不再是旧版的 `BlockSelectDialog` 弹窗）顶部注入一个搜索栏，支持：
+在原版**方块选单**（HUD 右下角的 `PlacementFragment`）顶部注入一个搜索栏，支持：
 
-- 跨**全部分类**搜索所有**合法方块**（与原版菜单判定规则一致）
-- 内部名 / 显示名 / **中文拼音模糊搜索**（全拼、首字母、子序列）
-- **历史记录**下拉（最多 4 条，持久化，可一键重复搜索）
-- 不破坏原版交互：数字键选块、分类切换、鼠标中键取色、悬停信息等均保持原样
+- 跨**全部分类**搜索所有**合法方块**（与原版菜单判定规则一致），按**匹配相关度**分层排序
+- 内部名（含连字符分段前缀）/ 显示名 / **空格多关键词（AND）** / **多音字中文拼音搜索**（首字母、音节边界前缀、无噪音模糊链）
+- **键盘快捷流**：默认 `/` 聚焦搜索框（可在按键设置重绑定）、`Enter` 选中首个结果、`Esc` 清空并退出焦点（不误触暂停菜单）
+- **历史记录**下拉（最多 8 条，持久化，支持单条删除与一键清空）
+- 不破坏原版交互：点击右侧分类按钮或使用热键切分类时自动退出搜索，数字键选块、鼠标中键取色、悬停信息等均保持原样
 
 ## 2. 整体集成方式
 
@@ -111,68 +112,28 @@ blockCatTable.add(categories).fillY().bottom().touchable(Touchable.enabled);
 
 `applyFilter()` 核心：
 
-1. **查询归一化**：`trim().replaceAll(" +", " ").toLowerCase()`（与官方编辑器搜索一致，压缩连续空格）；
-2. **候选收集**：遍历 `Vars.content.blocks()`，过滤条件与原版菜单完全一致：
+1. **查询归一化与多词拆分**：由 `BlockSearchLogic.normalizeQuery` / `splitTokens` 去首尾空白、压连续空白、转小写并按空格拆分为多关键词（AND 语义，如 `卫星 发射`、`wx 中枢`）；
+2. **语言切换检测与负缓存**：检测当前语言/bundle 变化自动失效 `pinyinCache`；无中文方块缓存共享 `PinyinEntry.EMPTY`，避免重复扫描；
+3. **候选收集与相关度打分**：遍历 `Vars.content.blocks()`（沿用原版 `unlocked()` 规则），调用 `BlockSearchLogic.scoreBlock()` 按档打分：
+   - 展示名精确 > 内部名精确 > 展示名前缀 > 内部名前缀 / 连字符分段前缀 > 展示名包含 > 内部名包含 > 拼音首字母精确/前缀 > 全拼精确/音节边界前缀 > 首字母包含 > 音节边界子串 > 全拼包含（≥2 字母） > 音节前缀跳字链 / 首字母子序列；
+   - 严格禁止全拼跨音节散乱子序列（例如 `si` 不会再误命中 `沙石` `sha shi`）；
+   - 同分档下再按「分类顺序 → 可放置优先 → 本地化名称」稳定排序；
+4. **渲染与防死循环**：清空原版 `blockTable`，按 4 列铺搜索结果按钮（46px、`Styles.selecti`）；无结果时的提示标签同样打上 `resultName` 标记，防止 `update()` 每帧重复重建；
+5. **键盘快捷流**：
+   - `Silicon.keyBlockSearch`（默认 `/`）通过 `Core.app.post` 聚焦输入框并全选文本，避免触发字符被输入；
+   - 输入框通过 capture `InputListener` 拦截 `Enter`（选中首项并失焦）与 `Esc`（清空并退出焦点），延后到下一帧释放焦点以防止同帧误触聊天框或暂停菜单。
 
-   ```java
-   if(!block.isVisible() || !unlocked(block)) continue;
-   if(matches(block, q)) results.add(block);
-   ```
+### 3.5 多音字与拼音异步预加载
 
-   其中 `unlocked()` 复刻原版 `PlacementFragment.unlocked()`（该方法是包私有，无法直接调用）：
-
-   ```java
-   return block.unlockedNowHost() && block.placeablePlayer &&
-          block.environmentBuildable() && block.supportsEnv(state.rules.env);
-   ```
-
-3. **排序**：分类顺序 → 可放置优先 → 显示名排序；
-4. **渲染**：清空原版 `blockTable`，按 4 列铺搜索结果按钮（46px、`Styles.selecti`、与原版相同的按钮组、成本染色、悬停联动 `menuHoverBlock`、置顶滚动）。按钮命名 `silicon-search-result`，供自愈检查使用；
-5. 无结果时显示一行提示文案（`silicon.blocksearch.noresults`）。
-
-### 3.5 匹配与拼音模糊搜索
-
-```java
-static boolean matches(Block block, String q){
-    if(block.name.toLowerCase().contains(q)) return true;        // 内部名（英文）
-    if(block.localizedName.toLowerCase().contains(q)) return true; // 显示名（本地化语言）
-
-    String[] py = pinyinOf(block); // [全拼, 首字母]
-    if(py != null){
-        if(py[0].contains(q) || py[1].contains(q)) return true;   // 直接包含
-        if(q.length() >= 2 && (isSubsequence(q, py[0]) || isSubsequence(q, py[1])))
-            return true;                                          // 子序列模糊（如 jzq → 建造器）
-    }
-    return false;
-}
-```
-
-示例（中文界面下）：
-
-| 输入 | 命中依据 | 示例 |
-|---|---|---|
-| `copper` | 内部名 | 铜 |
-| `电` / `drill` | 显示名/内部名 | 机械钻头等 |
-| `dian` | 全拼包含 | 电力相关 |
-| `dy` | 首字母包含 | 电厂（dian chang → dc…） |
-| `jzq` | 首字母子序列 | 加载器（jia zai qi → jzq） |
-
-**拼音数据**：
-
-- 资源文件 `/pinyin.txt`（jar 根目录，约 44,435 行，每行 `HEX pinyin`），来源 mozillazg/pinyin-data，已去声调、ü→v、多音字取首读音；
-- 首次使用时懒加载解析为 `String[0x10000]`（BMP 字符直接按下标索引，无装箱开销）；
-- 每个方块的 `[全拼, 首字母]` 结果用 `ObjectMap<Block, String[]>` 缓存，避免每次按键重复转换。
+- 资源文件 `/pinyin.txt`（约 44,435 行）在 `init()` 中由守护线程 `silicon-pinyin-loader` 异步预加载，消除首次按键时的 UI 线程卡顿；加载完成后若已处于搜索中会自动刷新结果；
+- `BlockSearchLogic.POLYPHONES` 为高频多音字（如 重/长/传/弹/调/行/率/校/削/给/系/塞/降/壳/脉/模/数/参/差 等）补充多读音，支持 `chonggou` / `cg` 命中「重构工厂」等场景。
 
 ### 3.6 历史记录（重复搜索）
 
-- **持久化**：`Core.settings.getJson / putJson`，键 `silicon-blocksearch-history`（独立模组为 `blocksearch-history`），`Seq<String>`，最多 4 条、去重、新条目置顶；
-- **记录时机**：在搜索结果上**点击选中方块**时记录当前查询词（而不是每敲一个字符都记录）；
-- **展示**：点击搜索栏的 `▾` 按钮弹出下拉列表（`Tex.pane2` 面板 + `Styles.flatBordert` 通栏按钮，避免小按钮重叠、难点击）；
-- **交互细节**：
-  - 搜索框**为空时不展开任何内容**（`toggleHistory()` 先检查文本）；
-  - 悬停 `▾` 按钮显示 tooltip「历史记录」；
-  - 点击某条历史 → 填入文本并**显式调用 `applyFilter()`**（arc 的 `TextField.setText()` **不会**触发 change 监听，不能依赖它）；
-  - 点击外部 / 开始输入 → 自动收起。
+- **持久化**：`Core.settings.getJson / putJson`，键 `blocksearch-history`，`Seq<String>`，最多 **8 条**、去重、新条目置顶；
+- **记录时机**：在搜索结果上点击（或按 `Enter`）选中方块时记录当前查询词；
+- **展示与管理**：点击 `▾` 展开下拉列表，每条记录支持点击直接搜索或点右侧 `×` 单条删除，底部提供「清空历史」按钮；
+- **点击外部与切分类**：`toggler` 使用舞台坐标 `event.stageX / stageY` 做命中检测；点击右侧 `categories` 分类按钮或快捷键切分类时自动退出搜索模式，不再与原版分类切换冲突。
 
 ### 3.7 选中与恢复
 
@@ -246,9 +207,10 @@ Silicon.jar / BlockSearch.jar
 
 | 文件 | 说明 |
 |---|---|
-| `src/silicon/ui/BlockSearch.java` | 全部实现逻辑（单文件，约 470 行） |
+| `src/silicon/ui/BlockSearch.java` | UI 注入、快捷键、异步拼音加载与历史交互 |
+| `src/silicon/ui/BlockSearchLogic.java` | 纯逻辑模块（分词、多音字拼音、相关度评分、历史管理，零运行时依赖） |
+| `tests/BlockSearchLogicTest.java` | 纯逻辑无头单元测试 |
 | `pinyin.txt` | 汉字→拼音表（构建时随 jar 打包） |
-| `assets/bundles/bundle.properties` | 英文文案（hint / noresults / history / nohistory） |
+| `assets/bundles/bundle.properties` | 英文文案（含按键与历史删除/清空键） |
 | `assets/bundles/bundle_zh_CN.properties` | 中文文案 |
 | `build.gradle` | jar 打包规则（含 pinyin.txt，不含重复 icon.png） |
-| `C:\dsh\build-mods.ps1` | 手动打包脚本（输出到 `C:\dsh\new`） |

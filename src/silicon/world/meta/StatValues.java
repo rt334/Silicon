@@ -4,6 +4,7 @@ import arc.graphics.g2d.TextureRegion;
 import arc.scene.ui.Image;
 import arc.scene.ui.layout.Stack;
 import arc.scene.ui.layout.Table;
+import arc.struct.Seq;
 import arc.util.Nullable;
 import arc.util.Scaling;
 import arc.util.Strings;
@@ -16,6 +17,29 @@ import mindustry.world.meta.StatValue;
 import java.util.TreeMap;
 
 public class StatValues extends mindustry.world.meta.StatValues {
+    public static class ScaledItem {
+        public final Item item;
+        public final float amount;
+
+        public ScaledItem(Item item, float amount) {
+            this.item = item;
+            this.amount = amount;
+        }
+    }
+
+    public static StatValue itemsScaled(boolean displayName, Seq<ScaledItem> scaled) {
+        return table -> {
+            for (int i = 0; i < scaled.size; i++) {
+                ScaledItem entry = scaled.get(i);
+                if (i == scaled.size - 1) {
+                    table.add(displayItemsScaled(entry.item, entry.amount, displayName, ""));
+                } else {
+                    table.add(displayItemsScaled(entry.item, entry.amount, displayName, ":")).padRight(5);
+                }
+            }
+        };
+    }
+
     public static StatValue itemsScaled(boolean displayName, TreeMap<Float, Item> scaled) {
         return table -> {
             // 末位条目只取一次（原先在 forEach 内对每个元素重复 lastKey()+get()）
@@ -51,7 +75,7 @@ public class StatValues extends mindustry.world.meta.StatValues {
         if (amount != 0) {
             stack.add(new Table(t -> {
                 t.left().bottom();
-                t.add((amount >= 1000 ? UI.formatAmount((long) amount) : Strings.fixed(amount, 2) + spacing)).name("stack amount").style(Styles.outlineLabel);
+                t.add((amount >= 1000 ? UI.formatAmount((long) amount) : Strings.fixed(amount, 2)) + spacing).name("stack amount").style(Styles.outlineLabel);
                 t.pack();
             }));
         }

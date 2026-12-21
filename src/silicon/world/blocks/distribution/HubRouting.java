@@ -145,4 +145,17 @@ public class HubRouting {
             || b instanceof GenericCrafter.GenericCrafterBuild
             || b instanceof MineConverter.MineConverterBuild;
     }
+
+    /**
+     * 判定指定物品是否属于该生产建筑的合法产出（允许被中枢拉取/推走）。
+     * 对 MineConverter 特判：其 itemFilter 包含全图矿种（用于接料），但运行时的唯一产出是 craft，
+     * 其余矿物均属输入原料，不可外运。
+     */
+    public static boolean isProducerOutput(Building b, Item item) {
+        if (b == null || item == null) return false;
+        if (b instanceof MineConverter.MineConverterBuild mc) {
+            return item == mc.craft;
+        }
+        return !b.block.consumesItem(item);
+    }
 }

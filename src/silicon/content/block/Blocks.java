@@ -95,6 +95,7 @@ public class Blocks {
         mineConverter = new MineConverter("mine-converter") {{
             requirements(Category.crafting, BuildVisibility.shown,
                     ItemStack.with(Items.graphite, 200, Items.silicon, 250, Items.thorium, 250, Items.plastanium, 100));
+            alwaysUnlocked = true;
             consumePower(200f / 60);
             size = 3;
             frame = 18;

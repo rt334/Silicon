@@ -1,27 +1,28 @@
 package silicon.world.blocks.power;
 
 import arc.Core;
+import arc.Events;
 import arc.graphics.Color;
 import arc.graphics.g2d.Draw;
 import arc.graphics.g2d.Lines;
 import arc.math.Mathf;
+import arc.struct.ObjectMap;
 import arc.struct.Seq;
-import arc.util.Interval;
 import arc.util.Strings;
 import arc.util.Time;
 import arc.util.io.Reads;
 import arc.util.io.Writes;
+import mindustry.game.EventType;
+import mindustry.game.Team;
 import mindustry.gen.Building;
 import mindustry.graphics.Pal;
 import mindustry.logic.LAccess;
 import mindustry.ui.Bar;
 import mindustry.world.blocks.power.PowerGenerator;
+import mindustry.world.blocks.power.PowerGraph;
 import mindustry.world.blocks.sandbox.PowerVoid;
 import mindustry.world.meta.Env;
 import mindustry.world.meta.Stat;
-
-import static silicon.Vars.powerChanged;
-import static silicon.Vars.powerStored;
 
 /**
  * RollGenerator - A dynamic power generator that produces power based on
@@ -29,6 +30,131 @@ import static silicon.Vars.powerStored;
  * Power generation scales with network conditions and has adaptive limits
  */
 public class RollGenerator extends PowerGenerator {
+    private static final Color EFFECT_COLOR = Color.valueOf("f8c266");
+    private static final float INV_60 = 1f / 60f;
+    private static final int MAX_POOL_SIZE = 64;
+
+    private static final ObjectMap<PowerGraph, GraphSnapshot> graphCache = new ObjectMap<>();
+    private static final Seq<GraphSnapshot> activeSnaps = new Seq<>(false, 16);
+    private static final Seq<GraphSnapshot> snapPool = new Seq<>(false, 16);
+    private static final GraphSnapshot scratchSnap = new GraphSnapshot();
+    private static GraphSnapshot hotSnap = null;
+    private static float lastCachedTime = Float.NaN;
+    private static boolean cacheHooksRegistered = false;
+
+    /**
+     * Per-tick cached snapshot of a PowerGraph's RollGenerator count, PowerVoid presence,
+     * stored battery energy, and net power delta. Reduces per-tick cost from O(R * (G + B))
+     * to O(G + B + R) with zero steady-state allocations.
+     */
+    private static final class GraphSnapshot {
+        PowerGraph graph;
+        Team team;
+        int rollCount;
+        boolean hasPowerVoid;
+        float stored;
+        float changed;
+
+        void reset() {
+            graph = null;
+            team = null;
+            rollCount = 0;
+            hasPowerVoid = false;
+            stored = 0f;
+            changed = 0f;
+        }
+    }
+
+    private static void registerCacheHooks() {
+        if (cacheHooksRegistered) return;
+        cacheHooksRegistered = true;
+        Events.run(EventType.Trigger.update, RollGenerator::beginTick);
+        Events.on(EventType.ResetEvent.class, e -> clearGraphCache());
+        Events.on(EventType.WorldLoadEvent.class, e -> clearGraphCache());
+    }
+
+    private static void beginTick() {
+        lastCachedTime = Time.time;
+        if (hotSnap == null && activeSnaps.size == 0) {
+            scratchSnap.graph = null;
+            scratchSnap.team = null;
+            return;
+        }
+        hotSnap = null;
+        scratchSnap.reset();
+        if (graphCache.size > 0) {
+            graphCache.clear();
+        }
+        for (int k = 0, n = activeSnaps.size; k < n; k++) {
+            GraphSnapshot snap = activeSnaps.get(k);
+            snap.reset();
+            if (snapPool.size < MAX_POOL_SIZE) {
+                snapPool.add(snap);
+            }
+        }
+        activeSnaps.clear();
+    }
+
+    private static void clearGraphCache() {
+        beginTick();
+        lastCachedTime = Float.NaN;
+    }
+
+    private static GraphSnapshot getGraphSnapshot(PowerGraph graph, Team team) {
+        if (lastCachedTime != Time.time) {
+            beginTick();
+        }
+        GraphSnapshot hot = hotSnap;
+        if (hot != null && hot.graph == graph && hot.team == team) {
+            return hot;
+        }
+        GraphSnapshot cached = graphCache.get(graph);
+        if (cached != null) {
+            if (cached.team == team) {
+                hotSnap = cached;
+                return cached;
+            }
+            // Rare fallback when multiple teams share a PowerGraph instance
+            fillSnapshot(scratchSnap, graph, team);
+            return scratchSnap;
+        }
+        GraphSnapshot snap = snapPool.size > 0 ? snapPool.pop() : new GraphSnapshot();
+        fillSnapshot(snap, graph, team);
+        graphCache.put(graph, snap);
+        activeSnaps.add(snap);
+        hotSnap = snap;
+        return snap;
+    }
+
+    private static void fillSnapshot(GraphSnapshot snap, PowerGraph graph, Team team) {
+        snap.graph = graph;
+        snap.team = team;
+        int rollCount = 0;
+        boolean hasVoid = false;
+
+        Seq<Building> all = graph.all;
+        for (int k = 0, n = all.size; k < n; k++) {
+            Building b = all.get(k);
+            if (b.team != team) continue;
+            if (b.block instanceof RollGenerator) {
+                rollCount++;
+            } else if (b.block instanceof PowerVoid) {
+                hasVoid = true;
+                break;
+            }
+        }
+
+        snap.rollCount = rollCount;
+        snap.hasPowerVoid = hasVoid;
+        if (hasVoid) {
+            snap.stored = 0f;
+            snap.changed = 0f;
+        } else {
+            snap.stored = graph.getBatteryStored();
+            snap.changed = graph.getLastScaledPowerIn() - graph.getLastScaledPowerOut();
+        }
+    }
+
     /**
      * Percentage of stored power used for base power generation per second
      */
@@ -49,6 +175,7 @@ public class RollGenerator extends PowerGenerator {
      */
     public RollGenerator(String name) {
         super(name);
+        registerCacheHooks();
         // Basic properties setup
         update = true;           // Needs updating
         solid = true;            // Is solid
@@ -94,18 +221,14 @@ public class RollGenerator extends PowerGenerator {
      * Manages dynamic power generation based on network conditions
      */
     public class RollGeneratorBuild extends GeneratorBuild {
-        /**
-         * Interval timer for periodic updates
-         */
-        private final Interval interval = new Interval();
         /** Current power production rate */
         private float currentPowerProduction = 0f;
         /** Maximum allowed power generation */
-        private float maxPowerGeneration = 0;
+        private float maxPowerGeneration = 0f;
         /** Previous power production value for smooth transitions */
-        private float lastCurrentPowerProduction = 0;
-        private float warmupProgress = 0;
-        private float roll = 0;
+        private float lastCurrentPowerProduction = 0f;
+        private float warmupProgress = 0f;
+        private float roll = 0f;
 
         /**
          * Updates the tile each frame
@@ -118,60 +241,51 @@ public class RollGenerator extends PowerGenerator {
             // 该值还会随存档读写（见本类 write/read），读档后直接成为电网看到的初值。
             // 注:断电不等于停止 updateTile（引擎只在 !enabled && block.noUpdateDisabled 时才跳过），
             // 所以只需覆盖 enabled 与 PowerVoid 这两个显式出口。
-            if (!enabled) {
+            if (!enabled || power == null || power.graph == null) {
                 currentPowerProduction = 0f;
                 return;
             }
-            // 单遍 graph.all 扫描:此前两轮"按类型取全队列表 × Seq.contains(逐个线性查图)"
-            // 是 O(R²G)/O(V²G)——图越大、同类越多每帧开销越差;图成员直接遍历一次即得,
-            // 语义不变(仍只统计本队、本图内的同类建筑)
-            int i = 0;
-            for (Building b : power.graph.all) {
-                if (b.team != team) continue;
-                if (b.block instanceof RollGenerator) {
-                    i++;
-                } else if (b.block instanceof PowerVoid) {
-                    currentPowerProduction = 0f;
-                    return;
-                }
+
+            // 按 (PowerGraph, Team) 每帧共享一次快照: 将大量利滚利同网时的 O(R*(G+B)) 降至 O(G+B+R)
+            GraphSnapshot snap = getGraphSnapshot(power.graph, team);
+            if (snap.hasPowerVoid) {
+                currentPowerProduction = 0f;
+                return;
             }
-            if (Float.isNaN(currentPowerProduction)) {
-                lastCurrentPowerProduction = 0f;
-            } else {
-                lastCurrentPowerProduction = currentPowerProduction;
-            }
-            if (Float.isNaN(maxPowerGeneration)) {
+
+            lastCurrentPowerProduction = Float.isFinite(currentPowerProduction) ? currentPowerProduction : 0f;
+            if (!Float.isFinite(maxPowerGeneration)) {
                 maxPowerGeneration = 0f;
             }
             currentPowerProduction = 0f;
 
-            roll = powerStored.get(self()) * powerStoredProductionPercentage / 60 +
-                    powerChanged.get(self()) * 60 * powerChangedProductionPercentage / 60;
+            float changed = snap.changed;
+            roll = snap.stored * powerStoredProductionPercentage * INV_60 +
+                    changed * powerChangedProductionPercentage;
 
-            float add = roll * 60;
-            if (powerChanged.get(self()) < 0.01 * add && maxPowerGeneration <= roll) {
-                maxPowerGeneration += Time.delta / 60f;
-                interval.clear();
-            } else if (powerChanged.get(self()) > 0.02 * add && powerChanged.get(self()) >= 0) {
-                if (interval.get(60f)) {
-                    if (maxPowerGeneration > 0 && i > 0) {
-                        maxPowerGeneration -= (powerChanged.get(self()) - 0.015f * add) / i * warmup();
+            float add = roll * 60f;
+            if (changed < 0.01f * add && maxPowerGeneration <= roll) {
+                maxPowerGeneration += Time.delta * INV_60;
+            } else if (changed > 0.02f * add && changed >= 0f) {
+                // 等价于原 Interval(0) 在触发后立即 clear() 的语义（仅在开局首秒内跳过，避免每实例分配 Interval + float[1]）
+                if (Time.time >= 60f || Time.time < 0f) {
+                    int rollCount = snap.rollCount;
+                    if (maxPowerGeneration > 0f && rollCount > 0) {
+                        maxPowerGeneration -= (changed - 0.015f * add) / rollCount * warmupProgress;
                     }
-                    if (maxPowerGeneration < 0) {
-                        maxPowerGeneration = 0;
+                    if (maxPowerGeneration < 0f) {
+                        maxPowerGeneration = 0f;
                     }
-                    interval.clear();
-
                 }
             }
 
             // Update warmup progress
             float target = Math.min(roll, maxPowerGeneration);
-            warmupProgress = Mathf.approachDelta(warmupProgress, target > 0 ? 1f : 0f, warmupSpeed);
+            warmupProgress = Mathf.approachDelta(warmupProgress, target > 0f ? 1f : 0f, warmupSpeed);
 
             // Calculate new power generation: 1% per second = 1% / 60 per tick
             // Limit minimum power generation to avoid stopping
-            currentPowerProduction = Mathf.lerp(lastCurrentPowerProduction, Math.min(roll, maxPowerGeneration), warmupProgress);
+            currentPowerProduction = Mathf.lerp(lastCurrentPowerProduction, target, warmupProgress);
         }
 
         /**
@@ -181,7 +295,7 @@ public class RollGenerator extends PowerGenerator {
         @Override
         public float getPowerProduction() {
             // Return current power generation
-            return (currentPowerProduction > 0) ? currentPowerProduction : 0f;
+            return (currentPowerProduction > 0f) ? currentPowerProduction : 0f;
         }
 
         /**
@@ -189,7 +303,7 @@ public class RollGenerator extends PowerGenerator {
          * @return Negative power consumption when producing power
          */
         public float getPowerConsumptionPerTick() {
-            return (currentPowerProduction < 0) ? -currentPowerProduction : 0f;
+            return (currentPowerProduction < 0f) ? -currentPowerProduction : 0f;
         }
 
         /**
@@ -218,8 +332,8 @@ public class RollGenerator extends PowerGenerator {
             super.draw();
 
             // Draw generation effect
-            if (enabled && currentPowerProduction > 0) {
-                Draw.color(Color.valueOf("f8c266"));
+            if (enabled && currentPowerProduction > 0f) {
+                Draw.color(EFFECT_COLOR);
                 Lines.stroke(0.8f);
                 Lines.circle(x, y, 3f + Mathf.absin(Time.time, 10f, 1f));
                 Draw.reset();
@@ -231,7 +345,9 @@ public class RollGenerator extends PowerGenerator {
          */
         @Override
         public void onProximityUpdate() {
-            power.status = 1;
+            if (power != null) {
+                power.status = 1;
+            }
             super.onProximityUpdate();
         }
 
@@ -242,8 +358,10 @@ public class RollGenerator extends PowerGenerator {
          */
         @Override
         public double sense(LAccess sensor) {
-            if (sensor == LAccess.powerNetStored) return power.graph.getBatteryStored();
-            if (sensor == LAccess.powerNetCapacity) return power.graph.getBatteryCapacity();
+            if (power != null && power.graph != null) {
+                if (sensor == LAccess.powerNetStored) return power.graph.getBatteryStored();
+                if (sensor == LAccess.powerNetCapacity) return power.graph.getBatteryCapacity();
+            }
             return super.sense(sensor);
         }
 
@@ -270,6 +388,9 @@ public class RollGenerator extends PowerGenerator {
             currentPowerProduction = read.f();
             maxPowerGeneration = read.f();
             lastCurrentPowerProduction = read.f();
+            if (!Float.isFinite(currentPowerProduction)) currentPowerProduction = 0f;
+            if (!Float.isFinite(maxPowerGeneration)) maxPowerGeneration = 0f;
+            if (!Float.isFinite(lastCurrentPowerProduction)) lastCurrentPowerProduction = 0f;
         }
     }
 }

@@ -3,6 +3,7 @@ package silicon.world.blocks;
 import arc.Core;
 import arc.graphics.g2d.Draw;
 import arc.graphics.g2d.TextureRegion;
+import arc.math.Mathf;
 import arc.util.Time;
 import mindustry.gen.Building;
 import mindustry.world.Block;
@@ -27,11 +28,15 @@ public class FrameBlock extends Block {
 
     public class FrameBuild extends Building {
 
+        protected int frameIndex() {
+            return Mathf.mod((int) (Time.time * frameTime / 60f), frame);
+        }
+
         @Override
         public void draw() {
             super.draw();
-            if (frame <= 0) return;
-            int idx = ((int) (Time.time * frameTime / 60f)) % frame;
+            if (frame <= 0 || frames == null || frames.length < frame) return;
+            int idx = Mathf.mod(frameIndex(), frame);
             Draw.rect(frames[idx], x, y);
         }
     }

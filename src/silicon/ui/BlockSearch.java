@@ -7,14 +7,15 @@ import arc.input.KeyCode;
 import arc.scene.Element;
 import arc.scene.event.ClickListener;
 import arc.scene.event.InputEvent;
+import arc.scene.event.InputListener;
 import arc.scene.event.Touchable;
 import arc.scene.style.TextureRegionDrawable;
 import arc.scene.ui.ButtonGroup;
 import arc.scene.ui.ImageButton;
 import arc.scene.ui.ScrollPane;
-import arc.scene.ui.TextButton;
 import arc.scene.ui.TextField;
 import arc.scene.ui.layout.Table;
+import arc.struct.ObjectIntMap;
 import arc.struct.ObjectMap;
 import arc.struct.Seq;
 import arc.util.Log;
@@ -27,12 +28,12 @@ import mindustry.type.Category;
 import mindustry.ui.Styles;
 import mindustry.ui.fragments.PlacementFragment;
 import mindustry.world.Block;
+import silicon.Silicon;
 
-import java.io.BufferedReader;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.lang.reflect.Field;
-import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 
 import static mindustry.Vars.*;
 
@@ -40,9 +41,11 @@ import static mindustry.Vars.*;
  * Adds a search bar to the vanilla block select menu (PlacementFragment).
  * Features:
  * - searches every legal block (same rules as the vanilla menu) across all categories,
- *   matching the internal name, the display name, and (for Chinese names) fuzzy pinyin
- *   (full pinyin or initials, with subsequence fuzziness);
- * - remembers the last few used queries as clickable chips, so searches can be repeated.
+ *   matching internal name, display name, multi-keyword AND queries, and polyphone-aware
+ *   pinyin (initials / syllable boundaries) ranked by match relevance;
+ * - supports keyboard-first workflow: shortcut key (default '/') to focus, Enter to pick
+ *   the top match, Escape to clear and unfocus without triggering the pause menu;
+ * - remembers recent queries (up to 8) with one-click replay, per-item delete, and clear-all.
  */
 public class BlockSearch{
     private static final String resultName = "silicon-search-result";
@@ -51,16 +54,22 @@ public class BlockSearch{
     //reflected private fields of PlacementFragment
     private static Field blockCatTableF, blockTableF, blockPaneF, togglerF, selectedBlocksF, menuHoverBlockF;
     private static Table lastToggler;
+    private static Table lastCategories;
 
     private static Table searchRow, historyList;
     private static Element historyButton;
+    private static ImageButton clearButton;
     private static TextField field;
     private static boolean searching;
+    private static Category lastCategory;
     private static final Seq<Block> results = new Seq<>();
+    private static final ObjectIntMap<Block> scores = new ObjectIntMap<>();
 
-    //pinyin: BMP char -> plain pinyin, lazily loaded from /pinyin.txt
-    private static String[] pinyin;
-    private static final ObjectMap<Block, String[]> pinyinCache = new ObjectMap<>();
+    //pinyin: BMP char -> plain pinyin, asynchronously preloaded from /pinyin.txt
+    private static volatile String[] pinyin;
+    private static volatile boolean pinyinLoading;
+    private static final ObjectMap<Block, BlockSearchLogic.PinyinEntry> pinyinCache = new ObjectMap<>();
+    private static String cachedLocale = "";
 
     //recent queries, persisted in settings
     private static Seq<String> history = new Seq<>();
@@ -86,14 +95,18 @@ public class BlockSearch{
             return;
         }
 
+        if(!headless){
+            preloadPinyinAsync();
+        }
+
         //the vanilla fragment rebuilds its whole UI on world load / block unlock — re-inject afterwards
         Events.on(EventType.WorldLoadEvent.class, e -> Core.app.post(() -> Core.app.post(BlockSearch::inject)));
         Events.on(EventType.UnlockEvent.class, e -> {
             if(e.content instanceof Block) Core.app.post(() -> Core.app.post(BlockSearch::inject));
         });
 
-        //self-healing: keeps the search bar alive across fragment rebuilds, and re-applies
-        //the filter if a vanilla rebuild overwrote the result grid while searching
+        //self-healing: keeps the search bar alive across fragment rebuilds, handles focus hotkey,
+        //and re-applies the filter if a vanilla rebuild overwrote the result grid while searching
         Events.run(Trigger.update, BlockSearch::update);
     }
 
@@ -129,6 +142,33 @@ public class BlockSearch{
             if(!showHistoryEnabled()) closeHistory();
         }
 
+        //shortcut key (default '/') focuses the search input without typing the trigger char into it
+        if(state.isGame()
+                && Silicon.keyBlockSearch != null
+                && Core.input.keyTap(Silicon.keyBlockSearch)
+                && Core.scene != null
+                && !Core.scene.hasKeyboard()
+                && !Core.scene.hasDialog()
+                && field != null
+                && field.getScene() != null
+                && searchRow.visible){
+            Core.app.post(() -> {
+                if(field != null && field.getScene() != null && Core.scene != null){
+                    closeHistory();
+                    Core.scene.setKeyboardFocus(field);
+                    field.selectAll();
+                }
+            });
+            return;
+        }
+
+        //if the player switched categories externally (e.g. category hotkey after losing focus),
+        //exit search cleanly instead of fighting the category switch
+        if(searching && lastCategory != null && frag.currentCategory != lastCategory){
+            exitSearchKeepCurrentGrid();
+            return;
+        }
+
         //a blank search box drops any stale result grid; the history list may still be
         //opened explicitly via the history button, so it is not force-closed here
         if(field != null && field.getText().trim().isEmpty()){
@@ -136,7 +176,7 @@ public class BlockSearch{
             return;
         }
 
-        //if the vanilla grid clobbered our result grid while searching (e.g. hotkeys used after losing focus), re-apply
+        //if the vanilla grid clobbered our result grid while searching, re-apply
         if(searching && field != null){
             Table blockTable = getField(blockTableF, frag);
             if(blockTable != null && blockTable.find(resultName) == null){
@@ -159,9 +199,11 @@ public class BlockSearch{
         }
         if(blockCatTable.getChildren().size != 2) return;
 
+        searching = false;
+        lastCategory = null;
+
         //search row: magnifier + text field + clear button + history button,
         //and a collapsible history list below (empty = blank, no layout gap);
-        //hovering the history button shows its tooltip; clicking toggles the list.
         //the panel background (Tex.pane2) and margin match the vanilla block grid so the
         //search bar blends into the original item bar
         searchRow = new Table(Tex.pane2);
@@ -171,7 +213,39 @@ public class BlockSearch{
         field = searchRow.field("", BlockSearch::onChanged).growX().height(38f)
             .name("silicon-search-field").maxTextLength(64).get();
         field.setMessageText(Core.bundle.get("blocksearch.hint"));
-        searchRow.button(Icon.cancel, Styles.clearNoneTogglei, BlockSearch::clearSearch).size(38f).padLeft(6f).name("silicon-search-clear");
+
+        //keyboard-first flow: Enter picks the top result, Escape clears & exits without opening pause menu
+        field.addCaptureListener(new InputListener(){
+            @Override
+            public boolean keyDown(InputEvent event, KeyCode keycode){
+                if(keycode == KeyCode.enter){
+                    event.stop();
+                    //defer to next frame so hasKeyboard() stays true this frame (prevents chat from opening)
+                    Core.app.post(() -> {
+                        PlacementFragment f = fragment();
+                        if(f != null && searching && !results.isEmpty()){
+                            select(f, results.first());
+                        }
+                        if(Core.scene != null && Core.scene.getKeyboardFocus() == field){
+                            Core.scene.setKeyboardFocus(null);
+                        }
+                    });
+                    return true;
+                }
+                if(keycode == KeyCode.escape){
+                    event.stop();
+                    //defer to next frame so hasKeyboard() stays true this frame (prevents pause menu)
+                    Core.app.post(BlockSearch::clearSearch);
+                    return true;
+                }
+                return false;
+            }
+        });
+
+        clearButton = searchRow.button(Icon.cancel, Styles.clearNonei, BlockSearch::clearSearch)
+            .size(38f).padLeft(6f).name("silicon-search-clear").get();
+        clearButton.update(() -> clearButton.setDisabled(field == null || field.getText().isEmpty()));
+
         historyButton = searchRow.button(Icon.downOpen, Styles.clearNonei, BlockSearch::toggleHistory).size(38f).padLeft(4f)
             .name("silicon-search-history").tooltip(Core.bundle.get("blocksearch.history")).get();
         historyButton.visible = showHistoryEnabled(); //hot-applied every frame in update()
@@ -191,6 +265,20 @@ public class BlockSearch{
         blockCatTable.add(blocksSelect).fillY().bottom().touchable(Touchable.enabled);
         blockCatTable.add(categories).fillY().bottom().touchable(Touchable.enabled);
 
+        //clicking any vanilla category button while searching cleanly exits search mode
+        if(categories != lastCategories){
+            lastCategories = categories;
+            categories.addCaptureListener(new ClickListener(){
+                @Override
+                public boolean touchDown(InputEvent event, float x, float y, int pointer, KeyCode button){
+                    if(searching){
+                        exitSearchForCategorySwitch();
+                    }
+                    return false; //never swallow — let the category button process the click
+                }
+            });
+        }
+
         //clicking anywhere outside the search bar releases the field's keyboard focus,
         //so the vanilla block-select hotkeys keep working right after searching
         Table toggler = getField(togglerF, frag);
@@ -199,7 +287,7 @@ public class BlockSearch{
             toggler.addListener(new ClickListener(){
                 @Override
                 public boolean touchDown(InputEvent event, float x, float y, int pointer, KeyCode button){
-                    Element target = Core.scene.hit(x, y, true);
+                    Element target = Core.scene.hit(event.stageX, event.stageY, true);
                     //clicking outside the search bar closes the history list and releases the field's keyboard focus,
                     //so the vanilla block-select hotkeys keep working right after searching
                     if(target == null || !target.isDescendantOf(searchRow)){
@@ -231,22 +319,32 @@ public class BlockSearch{
         Table blockTable = getField(blockTableF, frag);
         if(blockTable == null) return;
 
-        String q = text.trim().replaceAll(" +", " ").toLowerCase();
-        if(q.isEmpty()){
+        String q = BlockSearchLogic.normalizeQuery(text);
+        String[] tokens = BlockSearchLogic.splitTokens(q);
+        if(q.isEmpty() || tokens.length == 0){
             restore();
             return;
         }
 
+        ensureLocaleCache();
         searching = true;
+        lastCategory = frag.currentCategory;
 
-        //collect every legal block (same rules as the vanilla menu) whose name matches, across all categories
+        //collect every legal block (same rules as the vanilla menu) whose name/pinyin matches, across all categories
         results.clear();
+        scores.clear();
         for(Block block : content.blocks()){
             if(!block.isVisible() || !unlocked(block)) continue;
-            if(matches(block, q)) results.add(block);
+            int score = BlockSearchLogic.scoreBlock(block.name, block.localizedName, pinyinOf(block), q, tokens);
+            if(score > BlockSearchLogic.SCORE_NONE){
+                results.add(block);
+                scores.put(block, score);
+            }
         }
         results.sort((a, b) -> {
-            int c = Integer.compare(a.category.ordinal(), b.category.ordinal());
+            int c = Integer.compare(scores.get(b, 0), scores.get(a, 0));
+            if(c != 0) return c;
+            c = Integer.compare(a.category.ordinal(), b.category.ordinal());
             if(c != 0) return c;
             c = Boolean.compare(!a.isPlaceable(), !b.isPlaceable());
             if(c != 0) return c;
@@ -257,7 +355,9 @@ public class BlockSearch{
         blockTable.top().margin(5);
 
         if(results.isEmpty()){
-            blockTable.add(Core.bundle.get("blocksearch.noresults")).color(Color.lightGray).pad(10f).left();
+            //tag the empty-state label with resultName so update() won't re-run applyFilter() every frame
+            blockTable.add(Core.bundle.get("blocksearch.noresults"))
+                .color(Color.lightGray).pad(10f).left().get().name = resultName;
             blockTable.act(0f);
             return;
         }
@@ -275,7 +375,7 @@ public class BlockSearch{
 
             button.update(() -> { //mirrors the vanilla coloring: gray when unaffordable, dark gray when unplaceable
                 Building core = player.core();
-                Color color = (state.rules.infiniteResources || (core != null && (core.items.has(block.requirements, state.rules.buildCostMultiplier) || state.rules.infiniteResources))) && player.isBuilder() ? Color.white : Color.gray;
+                Color color = (state.rules.infiniteResources || (core != null && core.items.has(block.requirements, state.rules.buildCostMultiplier))) && player.isBuilder() ? Color.white : Color.gray;
                 button.forEach(elem -> elem.setColor(color));
                 button.setChecked(control.input.block == block);
                 if(!block.isPlaceable()){
@@ -298,75 +398,59 @@ public class BlockSearch{
         if(pane != null) pane.setScrollYForce(0f);
     }
 
-    static boolean matches(Block block, String q){
-        if(block.name.toLowerCase().contains(q)) return true;
-        if(block.localizedName.toLowerCase().contains(q)) return true;
-
-        //fuzzy pinyin matching (only meaningful for Chinese display names)
-        String[] py = pinyinOf(block);
-        if(py != null){
-            if(py[0].contains(q) || py[1].contains(q)) return true;
-            if(q.length() >= 2 && (isSubsequence(q, py[0]) || isSubsequence(q, py[1]))) return true;
+    /** Clears pinyinCache whenever the active game locale/bundle changes. */
+    static void ensureLocaleCache(){
+        String loc = Core.settings.getString("locale", "") + "|" + Core.bundle.get("blocksearch.hint", "");
+        if(!loc.equals(cachedLocale)){
+            cachedLocale = loc;
+            pinyinCache.clear();
         }
-        return false;
     }
 
-    /** Full pinyin (lowercase, no tones) and initials for the display name; null if it has no Chinese characters. */
-    static String[] pinyinOf(Block block){
-        String[] cached = pinyinCache.get(block);
+    /** Returns cached pinyin entry for the block (uses PinyinEntry.EMPTY as negative cache for non-Chinese names). */
+    static BlockSearchLogic.PinyinEntry pinyinOf(Block block){
+        BlockSearchLogic.PinyinEntry cached = pinyinCache.get(block);
         if(cached != null) return cached;
 
-        String[] table = pinyinMap();
-        if(table == null) return null;
-
-        StringBuilder full = new StringBuilder(), init = new StringBuilder();
-        for(char c : block.localizedName.toCharArray()){
-            String py = table[c];
-            if(py == null) continue;
-            full.append(py);
-            init.append(py.charAt(0));
+        String[] table = pinyin;
+        if(table == null){
+            //async loader hasn't finished yet — don't negative-cache before the table is ready
+            if(!pinyinLoading) preloadPinyinAsync();
+            return BlockSearchLogic.PinyinEntry.EMPTY;
         }
-        if(full.length() == 0) return null;
 
-        String[] result = {full.toString(), init.toString()};
-        pinyinCache.put(block, result);
-        return result;
+        BlockSearchLogic.PinyinEntry entry = BlockSearchLogic.buildPinyin(block.localizedName, table);
+        pinyinCache.put(block, entry);
+        return entry;
     }
 
-    static boolean isSubsequence(String q, String s){
-        int i = 0;
-        for(int j = 0; j < s.length() && i < q.length(); j++){
-            if(s.charAt(j) == q.charAt(i)) i++;
-        }
-        return i == q.length();
-    }
-
-    /** Lazily loads the bundled hanzi -> pinyin table (resource /pinyin.txt, one "HEX pinyin" per line). */
-    static String[] pinyinMap(){
-        if(pinyin == null){
-            String[] table = new String[0x10000];
+    /** Asynchronously preloads /pinyin.txt on a daemon thread so the first keystroke never hitches the UI thread. */
+    static void preloadPinyinAsync(){
+        if(pinyin != null || pinyinLoading) return;
+        pinyinLoading = true;
+        Thread loader = new Thread(() -> {
+            String[] loaded = new String[0x10000];
             try(InputStream in = BlockSearch.class.getResourceAsStream("/pinyin.txt")){
                 if(in == null){
                     Log.warn("BlockSearch: pinyin table not found, pinyin search disabled.");
                 }else{
-                    BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
-                    String line;
-                    while((line = r.readLine()) != null){
-                        int sp = line.indexOf(' ');
-                        if(sp <= 0) continue;
-                        try{
-                            int cp = Integer.parseInt(line.substring(0, sp), 16);
-                            if(cp < table.length) table[cp] = line.substring(sp + 1).trim();
-                        }catch(Exception ignored){
-                        }
-                    }
+                    loaded = BlockSearchLogic.parsePinyinTable(in);
                 }
             }catch(Exception e){
                 Log.err("BlockSearch: failed to load pinyin table", e);
             }
-            pinyin = table;
-        }
-        return pinyin;
+            pinyin = loaded;
+            pinyinLoading = false;
+            //if the user already started typing before preload finished, refresh results with pinyin enabled
+            Core.app.post(() -> {
+                if(searching && field != null && !field.getText().trim().isEmpty()){
+                    pinyinCache.clear();
+                    applyFilter(field.getText());
+                }
+            });
+        }, "silicon-pinyin-loader");
+        loader.setDaemon(true);
+        loader.start();
     }
 
     /** Same rules as the vanilla menu: the block is unlocked, placeable by the player and valid in this environment. */
@@ -395,14 +479,35 @@ public class BlockSearch{
     static void clearSearch(){
         if(field != null) field.setText("");
         closeHistory();
-        if(Core.scene != null) Core.scene.setKeyboardFocus(null);
+        if(Core.scene != null && Core.scene.getKeyboardFocus() == field){
+            Core.scene.setKeyboardFocus(null);
+        }
         restore();
+    }
+
+    /** Exits search mode when the user clicks a category button; next frame rebuild renders the clicked category. */
+    static void exitSearchForCategorySwitch(){
+        if(field != null) field.setText("");
+        closeHistory();
+        if(Core.scene != null && Core.scene.getKeyboardFocus() == field){
+            Core.scene.setKeyboardFocus(null);
+        }
+        restore();
+    }
+
+    /** Exits search mode when category was already switched externally without triggering an extra rebuild. */
+    static void exitSearchKeepCurrentGrid(){
+        searching = false;
+        lastCategory = null;
+        if(field != null) field.setText("");
+        closeHistory();
     }
 
     /** Restores the vanilla category grid by rebuilding the whole fragment (deferred to the next frame). */
     static void restore(){
         if(!searching) return;
         searching = false;
+        lastCategory = null;
         PlacementFragment frag = fragment();
         if(frag == null) return;
         Core.app.post(() -> {
@@ -440,19 +545,43 @@ public class BlockSearch{
         return history;
     }
 
-    static void addHistory(String q){
-        if(!showHistoryEnabled()) return;
-        Seq<String> h = history();
-        if(q.isEmpty()) return;
-        h.remove(q);
-        h.insert(0, q);
-        while(h.size > 4) h.pop();
+    static void saveHistory(Seq<String> h){
         try{
             Core.settings.putJson("blocksearch-history", String.class, h);
         }catch(Exception ignored){
         }
+    }
+
+    static void addHistory(String q){
+        if(!showHistoryEnabled()) return;
+        Seq<String> h = history();
+        List<String> tmp = new ArrayList<>(h.size + 1);
+        for(String s : h) tmp.add(s);
+        if(!BlockSearchLogic.addHistoryEntry(tmp, q, BlockSearchLogic.DEFAULT_MAX_HISTORY)) return;
+        h.clear();
+        for(String s : tmp) h.add(s);
+        saveHistory(h);
         //refresh the list if it is currently open
-        if(historyList != null && historyList.getChildren().size > 0) rebuildHistoryList();
+        if(historyList != null && historyList.visible) rebuildHistoryList();
+    }
+
+    static void removeHistory(String q){
+        Seq<String> h = history();
+        List<String> tmp = new ArrayList<>(h.size);
+        for(String s : h) tmp.add(s);
+        if(!BlockSearchLogic.removeHistoryEntry(tmp, q)) return;
+        h.clear();
+        for(String s : tmp) h.add(s);
+        saveHistory(h);
+        if(historyList != null && historyList.visible) rebuildHistoryList();
+    }
+
+    static void clearAllHistory(){
+        Seq<String> h = history();
+        if(h.isEmpty()) return;
+        h.clear();
+        saveHistory(h);
+        closeHistory();
     }
 
     static void toggleHistory(){
@@ -461,7 +590,7 @@ public class BlockSearch{
             closeHistory();
             return;
         }
-        if(historyList.getChildren().size > 0){
+        if(historyList.visible){
             closeHistory();
         }else{
             rebuildHistoryList();
@@ -490,17 +619,24 @@ public class BlockSearch{
 
         for(String q : h){
             String fq = q;
-            historyList.button(q, Styles.flatBordert, () -> {
-                if(field != null){
-                    field.setText(fq);
-                    //keep the keyboard on the field so typing can continue right away
-                    if(Core.scene != null) Core.scene.setKeyboardFocus(field);
-                }
-                applyFilter(fq); //apply directly — TextField.setText does not fire the change listener
-                closeHistory();
-            }).growX().pad(3f);
+            historyList.table(row -> {
+                row.button(fq, Styles.flatBordert, () -> {
+                    if(field != null){
+                        field.setText(fq);
+                        //keep the keyboard on the field so typing can continue right away
+                        if(Core.scene != null) Core.scene.setKeyboardFocus(field);
+                    }
+                    applyFilter(fq); //apply directly — TextField.setText does not fire the change listener
+                    closeHistory();
+                }).growX().height(32f).padRight(2f);
+                row.button(Icon.cancel, Styles.clearNonei, () -> removeHistory(fq))
+                    .size(32f).tooltip(Core.bundle.get("blocksearch.removeHistory"));
+            }).growX().pad(2f);
             historyList.row();
         }
+
+        historyList.button(Core.bundle.get("blocksearch.clearHistory"), Styles.flatBordert, BlockSearch::clearAllHistory)
+            .growX().height(30f).padTop(4f).padLeft(2f).padRight(2f);
     }
 
     static void setMenuHover(PlacementFragment frag, Block block){

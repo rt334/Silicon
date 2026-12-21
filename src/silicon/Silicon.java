@@ -51,6 +51,8 @@ public class Silicon extends Mod {
     public static MessagePanel messagePanel;
     /** 消息面板开关按键绑定（默认 I，可在按键设置中重绑定） */
     public static KeyBind keyToggleMessagePanel;
+    /** 方块搜索聚焦按键绑定（默认 /，可在按键设置中重绑定） */
+    public static KeyBind keyBlockSearch;
 
     /**
      * 自定义设置项：在设置表中插入任意内容（分隔线、按钮等）。
@@ -101,6 +103,7 @@ public class Silicon extends Mod {
         if (!headless) {
             keySignalView = KeyBind.add("silicon_signal_view", KeyCode.h, "silicon");
             keyToggleMessagePanel = KeyBind.add("silicon_toggle_panel", KeyCode.i, "silicon");
+            keyBlockSearch = KeyBind.add("silicon_block_search", KeyCode.slash, "silicon");
         }
         // 信号源/中继器按队缓存也在世界加载时失效重建（读档后建筑重新加入 Groups.build）。
         // 注:hub network id 计数器不再在此 reset——读档顺序是构造(占号)→read 用存档 id

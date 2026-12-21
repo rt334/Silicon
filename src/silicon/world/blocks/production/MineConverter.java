@@ -8,6 +8,7 @@ import arc.struct.EnumSet;
 import arc.struct.ObjectFloatMap;
 import arc.struct.Seq;
 import arc.util.Strings;
+import arc.util.Time;
 import arc.util.io.Reads;
 import arc.util.io.Writes;
 import mindustry.game.EventType;
@@ -33,23 +34,21 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
-import java.util.Objects;
-import java.util.TreeMap;
 
 import static mindustry.Vars.*;
 import static mindustry.content.Blocks.blastDrill;
 import static silicon.Vars.costs;
 
 public class MineConverter extends FrameBlock {
+    private static final float RECOUNT_INTERVAL = 60f * 5f;
+
     public float craftTime = 60;
     public float consumeTime = 60;
     public float consumptionMultiples = 0.1f;
     private static long lastCostsWorldChange = -1;
+    private static float lastRecountTime = -RECOUNT_INTERVAL;
     private static boolean costsDirty = true;
-    TreeMap<Float, Item> scaled = new TreeMap<>((o1, o2) -> {
-        if (Objects.equals(o1, o2)) return 0;
-        return o1 > o2 ? 1 : -1;
-    });
+    final Seq<StatValues.ScaledItem> scaled = new Seq<>();
 
     // The world costs must be identical on every machine, otherwise the host and the other
     // players show different bars/selection lists and even simulate the machine differently.
@@ -83,10 +82,11 @@ public class MineConverter extends FrameBlock {
         // last picked (Block.lastConfig would otherwise be applied to newly placed converters).
         // The server immediately recomputes and pushes the fresh data to every client.
         Events.on(EventType.WorldLoadEvent.class, e -> onWorldLoad());
+        Events.on(EventType.ResetEvent.class, e -> clearCosts());
 
         config(Item.class, (MineConverterBuild b, Item item) -> {
+            // 不再直接丢弃已在炉内扣除库存的 b.consume，允许其融完当前周期再按新 craft 重新挑选
             b.craft = item;
-            if (b.consume == item) b.consume = null;
         });
         configClear((MineConverterBuild b) -> b.craft = null);
     }
@@ -98,14 +98,6 @@ public class MineConverter extends FrameBlock {
 
         if (netServer != null) registerServerHandler();
         if (netClient != null) registerClientHandler();
-
-        // client side: ask the server for the current world costs right after every world
-        // load (this also covers the case where the server's broadcast raced ahead of us)
-        Events.on(EventType.ClientLoadEvent.class, e -> {
-            if (net.client()) {
-                Call.serverBinaryPacketReliable(costsRequestPacket, new byte[0]);
-            }
-        });
 
         // players joining mid-game need the current costs immediately
         Events.on(EventType.PlayerJoin.class, e -> {
@@ -135,8 +127,15 @@ public class MineConverter extends FrameBlock {
         if (net.server()) {
             // The server recomputes for the new map and pushes the fresh data (even an empty
             // result must be broadcast so clients stop using their local fallback).
-            countWorldCosts();
+            countWorldCosts(true);
             broadcastCosts();
+            setStats();
+        } else if (net.client()) {
+            // 客机加载完新地图后主动向服务端请求当前权威成本，覆盖 PlayerJoin/广播早于 WorldLoadEvent 到达的竞态
+            Call.serverBinaryPacketReliable(costsRequestPacket, new byte[0]);
+        } else {
+            // 单人模式在加载地图时立即计算，确保未建转换器前图鉴换算表与 itemFilter 已就绪
+            countWorldCosts(true);
             setStats();
         }
     }
@@ -144,12 +143,15 @@ public class MineConverter extends FrameBlock {
     static void clearCosts() {
         if (instance != null) {
             for (Item i : costs.keys()) {
-                instance.itemFilter[i.id] = false;
+                if (i != null && i.id >= 0 && i.id < instance.itemFilter.length) {
+                    instance.itemFilter[i.id] = false;
+                }
             }
             instance.scaled.clear();
         }
         costs.clear();
         lastCostsWorldChange = -1;
+        lastRecountTime = -RECOUNT_INTERVAL;
         costsDirty = true;
     }
 
@@ -159,7 +161,7 @@ public class MineConverter extends FrameBlock {
         addBar("mine-progress", (MineConverterBuild b) -> new Bar(
                 () -> Core.bundle.get("bar.mine-progress"),
                 () -> Pal.accent,
-                () -> b.consume != null ? Math.min(b.consumeProgress / consumeTime, 1f) : 0f)
+                () -> b.consume != null && consumeTime > 0f ? Math.min(b.consumeProgress / consumeTime, 1f) : 0f)
         );
         addBar("craft-progress", (MineConverterBuild b) -> new Bar(
                 () -> {
@@ -186,34 +188,61 @@ public class MineConverter extends FrameBlock {
     public void setStats() {
         stats = new Stats();
         super.setStats();
-        stats.add(Stat.productionTime, "1s");
+        stats.add(Stat.productionTime, Strings.autoFixed(craftTime / 60f, 2) + "s");
         stats.add(silicon.world.meta.Stat.itemsScaled, StatValues.itemsScaled(false, scaled));
     }
 
     /** Recomputes the map's mineral costs from the current world; returns whether they changed. */
     public boolean countWorldCosts() {
-        if (!costsDirty && lastCostsWorldChange == world.tileChanges) return false;
+        return countWorldCosts(false);
+    }
+
+    /**
+     * Recomputes the map's mineral costs from the current world; returns whether they changed.
+     * When {@code force} is false, tileChanges-driven rescans are throttled to avoid full-map scans
+     * on every placed or destroyed block during gameplay.
+     */
+    public boolean countWorldCosts(boolean force) {
+        if (world == null || world.tiles == null) return false;
+        if (!force) {
+            if (!costsDirty && lastCostsWorldChange == world.tileChanges) return false;
+            if (!costsDirty && Time.time - lastRecountTime < RECOUNT_INTERVAL && Time.time >= lastRecountTime) {
+                return false;
+            }
+        }
         costsDirty = false;
         lastCostsWorldChange = world.tileChanges;
+        lastRecountTime = Time.time;
+
         ObjectFloatMap<Item> oldCosts = new ObjectFloatMap<>(costs);
         for (Item i : oldCosts.keys()) {
-            itemFilter[i.id] = false;
+            if (i != null && i.id >= 0 && i.id < itemFilter.length) {
+                itemFilter[i.id] = false;
+            }
         }
         costs.clear();
         world.tiles.eachTile(tile -> {
-            if (tile.drop() == null) return;
-            costs.increment(tile.drop(), 0, 1);
+            Item drop = tile.drop();
+            if (drop == null) drop = tile.wallDrop();
+            if (drop == null) return;
+            costs.increment(drop, 0f, 1f);
         });
         ObjectFloatMap<Item> newCosts = new ObjectFloatMap<>();
         Drill drill = blastDrill instanceof Drill d ? d : null;
         costs.each((o) -> {
+            if (o.value <= 0f) return;
             float drillTime = drill != null ? drill.getDrillTime(o.key) : 1f;
-            newCosts.put(o.key, 1e4f / o.value * drillTime);
+            float cost = 1e4f / o.value * drillTime;
+            if (Float.isFinite(cost) && cost > 0f) {
+                newCosts.put(o.key, cost);
+            }
         });
         costs.clear();
         newCosts.each((o) -> costs.put(o.key, o.value));
         for (Item i : costs.keys()) {
-            itemFilter[i.id] = true;
+            if (i != null && i.id >= 0 && i.id < itemFilter.length) {
+                itemFilter[i.id] = true;
+            }
         }
         rebuildScaled();
         boolean changed = !oldCosts.equals(costs);
@@ -224,17 +253,21 @@ public class MineConverter extends FrameBlock {
     /** Rebuilds the scaled display values (used by the stats screen) from the current costs. */
     void rebuildScaled() {
         scaled.clear();
-        float max = 0;
-        for (float i : costs.values().toSeq().toArray()) {
-            if (i > max) max = i;
+        float max = 0f;
+        for (ObjectFloatMap.Entry<Item> entry : costs.entries()) {
+            if (Float.isFinite(entry.value) && entry.value > max) {
+                max = entry.value;
+            }
         }
-        float finalMax = max;
-        if (finalMax > 0) {
-            costs.each((i) -> {
-                float key = finalMax / i.value;
-                if (!scaled.containsKey(key)) {
-                    scaled.put(key, i.key);
+        if (max > 0f) {
+            for (ObjectFloatMap.Entry<Item> entry : costs.entries()) {
+                if (entry.key != null && Float.isFinite(entry.value) && entry.value > 0f) {
+                    scaled.add(new StatValues.ScaledItem(entry.key, max / entry.value));
                 }
+            }
+            scaled.sort((a, b) -> {
+                int cmp = Float.compare(a.amount, b.amount);
+                return cmp != 0 ? cmp : Short.compare(a.item.id, b.item.id);
             });
         }
     }
@@ -268,23 +301,32 @@ public class MineConverter extends FrameBlock {
                 float value = in.readFloat();
                 if (id >= 0 && id < content.items().size) {
                     Item item = content.items().get(id);
-                    if (item != null && value > 0) map.put(item, value);
+                    if (item != null && Float.isFinite(value) && value > 0f) {
+                        map.put(item, value);
+                    }
                 }
             }
             MineConverter mc = instance;
             for (Item i : costs.keys()) {
-                if (mc != null) mc.itemFilter[i.id] = false;
+                if (mc != null && i != null && i.id >= 0 && i.id < mc.itemFilter.length) {
+                    mc.itemFilter[i.id] = false;
+                }
             }
             costs.clear();
             map.each((entry) -> costs.put(entry.key, entry.value));
             if (mc != null) {
-                for (Item i : costs.keys()) mc.itemFilter[i.id] = true;
+                for (Item i : costs.keys()) {
+                    if (i != null && i.id >= 0 && i.id < mc.itemFilter.length) {
+                        mc.itemFilter[i.id] = true;
+                    }
+                }
                 mc.rebuildScaled();
                 mc.setStats();
             }
             costsSynced = true;
             costsDirty = false;
-            lastCostsWorldChange = world.tileChanges;
+            lastCostsWorldChange = world != null ? world.tileChanges : -1;
+            lastRecountTime = Time.time;
         } catch (Exception e) {
             SiliconLog.info("Failed to apply world costs: " + e);
         }
@@ -302,8 +344,8 @@ public class MineConverter extends FrameBlock {
     /** Sends the current world costs to one player (server side only). */
     public static void sendCostsTo(Player p) {
         if (!net.server() || p == null) return;
-        if (costs.size == 0 && instance != null) {
-            instance.countWorldCosts();
+        if (costsDirty && instance != null) {
+            instance.countWorldCosts(true);
         }
         if (p.con != null) {
             Call.clientBinaryPacketReliable(p.con, costsPacket, serializeCosts());
@@ -317,88 +359,167 @@ public class MineConverter extends FrameBlock {
         public float warmup;
         public Item craft = null, consume = null;
         public int lastChange;
+        private float animProgress = 0f;
+
+        private boolean hasValidInput() {
+            if (items.empty()) return false;
+            for (int i = 0, len = items.length(); i < len; i++) {
+                if (items.get(i) <= 0) continue;
+                Item item = content.item(i);
+                if (item != null && item != craft && costs.get(item, 0f) > 0f) {
+                    return true;
+                }
+            }
+            return false;
+        }
 
         @Override
         public void updateTile() {
             super.updateTile();
-            if (!enabled) return;
+            if (!enabled) {
+                warmup = Mathf.approachDelta(warmup, 0f, 0.05f);
+                animProgress += Time.delta * warmup;
+                return;
+            }
 
-            if (lastChange != world.tileChanges) {
-                lastChange = world.tileChanges;
+            if (lastCostsWorldChange != world.tileChanges) {
                 if (net.server()) {
-                    // authoritative: recompute on the server and push to every client
-                    if (countWorldCosts()) {
+                    // authoritative: recompute on the server (throttled) and push to every client
+                    if (countWorldCosts(false)) {
                         broadcastCosts();
                         block.setStats();
                     }
-                } else if (!costsSynced) {
-                    // client that hasn't received server data yet: local fallback
-                    if (countWorldCosts()) block.setStats();
+                } else if (!net.client() || !costsSynced) {
+                    // single-player or client that hasn't received server data yet
+                    if (countWorldCosts(false)) block.setStats();
+                }
+                if (lastCostsWorldChange == world.tileChanges) {
+                    lastChange = world.tileChanges;
                 }
             }
-            if (costs.size == 0 && (net.server() || !net.client() || !costsSynced)) {
-                if (countWorldCosts()) block.setStats();
+            if (costsDirty && (net.server() || !net.client() || !costsSynced)) {
+                if (countWorldCosts(true)) {
+                    if (net.server()) broadcastCosts();
+                    block.setStats();
+                }
             }
-            {
-                if ((consumeProgress >= consumeTime || consume == null)) {
-                    consumeProgress = 0;
 
-                    if (consume == null || items.get(consume) == 0) {
-                        consume = null;
-                        for (int i = 0; i < items.length(); i++) {
-                            Item item = content.item(i);
-                            if (item != null && item != craft && items.get(i) != 0 && costs.get(item, 0) > 0
-                                    && (consume == null || items.get(i) > items.get(consume)))
-                                consume = item;
-                        }
-                    }
-                    if (consume != null && items.get(consume) > 0) {
-                        items.remove(consume, 1);
+            if (craft == null) {
+                warmup = Mathf.approachDelta(warmup, 0f, 0.05f);
+                animProgress += Time.delta * warmup;
+                return;
+            }
+
+            float c = costs.get(craft, 0f) * (1f + consumptionMultiples);
+            if (c <= 0f) {
+                warmup = Mathf.approachDelta(warmup, 0f, 0.05f);
+                animProgress += Time.delta * warmup;
+                return;
+            }
+
+            if (items.get(craft) >= itemCapacity) {
+                dump(craft);
+                warmup = Mathf.approachDelta(warmup, 0f, 0.05f);
+                animProgress += Time.delta * warmup;
+                return;
+            }
+
+            boolean active = false;
+            float ed = edelta();
+
+            // 消耗阶段：仅在目标有效、未满仓且 mineValue 不足单份产物成本时吸纳新原料，避免空囤与满仓吞矿
+            if (consume == null && mineValue < c && ed > 0f) {
+                consumeProgress = 0f;
+                for (int i = 0, len = items.length(); i < len; i++) {
+                    int count = items.get(i);
+                    if (count <= 0) continue;
+                    Item item = content.item(i);
+                    if (item != null && item != craft && costs.get(item, 0f) > 0f
+                            && (consume == null || count > items.get(consume))) {
+                        consume = item;
                     }
                 }
                 if (consume != null) {
-                    consumeProgress += edelta();
-                    float change = costs.get(consume, 0) * edelta() / consumeTime;
-                    mineValue += change;
+                    items.remove(consume, 1);
                 }
             }
-            {
-                if (craft == null) return;
-                float c = costs.get(craft, 0) * (1 + consumptionMultiples);
-                if (c > 0) {
-                    if (craftValue >= c && items.get(craft) < itemCapacity) {
-                        craftValue -= c;
-                        items.add(craft, 1);
-                    } else if (items.get(craft) == itemCapacity) {
-                        dump(craft);
-                        return;
+
+            if (consume != null) {
+                float itemCost = costs.get(consume, 0f);
+                if (itemCost <= 0f) {
+                    // 矿脉被修改导致当前消耗物已无价值，立即释放槽位
+                    consume = null;
+                    consumeProgress = 0f;
+                } else if (ed > 0f) {
+                    float remaining = consumeTime - consumeProgress;
+                    float step = Math.min(ed, remaining);
+                    if (step > 0f) {
+                        consumeProgress += step;
+                        mineValue += itemCost * (step / consumeTime);
+                        active = true;
                     }
-                    float del = Math.min(mineValue, c / craftTime * edelta());
+                    if (consumeProgress >= consumeTime - 1e-4f) {
+                        consume = null;
+                        consumeProgress = 0f;
+                    }
+                }
+            }
+
+            // 制作阶段：将 mineValue 转化为 craftValue 并在达标时产出 1 个目标矿物
+            if (craftValue >= c) {
+                craftValue -= c;
+                items.add(craft, 1);
+                active = true;
+            }
+            if (mineValue > 0f && ed > 0f && items.get(craft) < itemCapacity) {
+                float del = Math.min(mineValue, c / craftTime * ed);
+                if (del > 0f) {
                     mineValue -= del;
                     craftValue += del;
+                    active = true;
                 }
             }
+
+            warmup = Mathf.approachDelta(warmup, active ? 1f : 0f, 0.05f);
+            animProgress += (ed > 0f ? ed : Time.delta) * warmup;
+
             dump(craft);
         }
 
         @Override
+        protected int frameIndex() {
+            return Mathf.mod((int) (animProgress * frameTime / 60f), frame);
+        }
+
+        @Override
+        public float warmup() {
+            return warmup;
+        }
+
+        @Override
         public void buildConfiguration(Table table) {
-            if (costs.size == 0 && (net.server() || !net.client() || !costsSynced)) {
-                countWorldCosts();
+            if (costsDirty && (net.server() || !net.client() || !costsSynced)) {
+                countWorldCosts(true);
             }
-            Seq<Item> items = costs.size > 0 ? costs.keys().toSeq() : content.items().copy();
-            ItemSelection.buildTable(MineConverter.this, table, items,
+            Seq<Item> available = costs.keys().toSeq();
+            available.sort((a, b) -> Short.compare(a.id, b.id));
+            ItemSelection.buildTable(MineConverter.this, table, available,
                     () -> craft, this::configure, selectionRows, selectionColumns);
         }
 
         @Override
         public boolean acceptItem(Building source, Item item) {
-            return craft != item && !(source instanceof MineConverterBuild && source != self()) && super.acceptItem(source, item);
+            return item != null && craft != item && costs.get(item, 0f) > 0f
+                    && !(source instanceof MineConverterBuild && source != self())
+                    && super.acceptItem(source, item);
         }
 
         @Override
         public boolean shouldConsume() {
-            return consume != null || craft != null;
+            if (craft == null) return false;
+            float c = costs.get(craft, 0f) * (1f + consumptionMultiples);
+            if (c <= 0f || items.get(craft) >= itemCapacity) return false;
+            return consume != null || mineValue > 0f || craftValue >= c || hasValidInput();
         }
 
         @Override
@@ -447,10 +568,14 @@ public class MineConverter extends FrameBlock {
             craftValue = read.f();
             consumeProgress = read.f();
             warmup = read.f();
+            if (!Float.isFinite(mineValue) || mineValue < 0f) mineValue = 0f;
+            if (!Float.isFinite(craftValue) || craftValue < 0f) craftValue = 0f;
+            if (!Float.isFinite(consumeProgress) || consumeProgress < 0f) consumeProgress = 0f;
+            if (!Float.isFinite(warmup) || warmup < 0f) warmup = 0f;
             short craftId = read.s();
-            craft = craftId >= 0 ? content.items().get(craftId) : null;
+            craft = (craftId >= 0 && craftId < content.items().size) ? content.items().get(craftId) : null;
             short consumeId = read.s();
-            consume = consumeId >= 0 ? content.items().get(consumeId) : null;
+            consume = (consumeId >= 0 && consumeId < content.items().size) ? content.items().get(consumeId) : null;
         }
     }
 }

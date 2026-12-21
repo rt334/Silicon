@@ -1428,9 +1428,9 @@ public class ItemTransferHub extends Block {
                     Item item = content.item(i);
                     if (item == null || producer.items.get(item) == 0) continue;
 
-                    // 输入料保护（静态配方判定）：该建筑配方愿意消耗的物品绝不外运，
+                    // 输入料保护：非产出物绝不外运（对 MineConverter 放行其当前产物 craft，其余矿种仍受保护），
                     // 不受“当前是否已满”影响（满仓时 acceptItem 变假是乒乓根源）
-                    if (!isStorage && producer.block.consumesItem(item)) continue;
+                    if (!isStorage && !HubRouting.isProducerOutput(producer, item)) continue;
 
                     if (isStorage) {
                         float stock = producer.items.get(item);
@@ -1609,8 +1609,8 @@ public class ItemTransferHub extends Block {
             switch (pass) {
                 case 0: return b instanceof StorageBlock.StorageBuild && !(b instanceof CoreBlock.CoreBuild);
                 case 1: return b instanceof CoreBlock.CoreBuild;
-                // 供源仅产出物：静态配方判定，绝不抽走任何工厂/消费者的输入原料
-                default: return isProducer(b) && !b.block.consumesItem(item);
+                // 供源仅产出物：绝不抽走任何工厂/消费者的输入原料（兼容 MineConverter 动态产物 craft）
+                default: return isProducer(b) && HubRouting.isProducerOutput(b, item);
             }
         }
 
