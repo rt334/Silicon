@@ -9,7 +9,7 @@
 一个添加了个人创意的 Mindustry 模组（`v160.5+`），提供多种实用方块与便捷功能。
 
 <!-- FORK-BUILD:BEGIN -->
-> **最新构建**（自动维护，请勿手改本区块）：分支 `fork/main` · 提交 `e083712` · 2026-12-19 08:29 UTC · [下载 jar](https://github.com/rt334/Silicon/releases/tag/fork-latest)
+> **最新构建**（自动维护，请勿手改本区块）：分支 `fork/main` · 提交 `890d0c0` · 2026-12-21 14:31 UTC · [下载 jar](https://github.com/rt334/Silicon/releases/tag/fork-latest)
 <!-- FORK-BUILD:END -->
 
 ## 方块与物品
