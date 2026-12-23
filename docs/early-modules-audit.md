@@ -1,7 +1,7 @@
 # 模组存量模块代码审计与优化建议
 
 > 审计基准：`fork/main`（`a0.14.1.9p`）
-> 说明：本文档仅整理非当前负责人维护的早期方块与基础/核心系统的现状问题与优化方向，供对应模块负责人排期评估，未对下述文件做代码改动。
+> 说明：本文档整理存量模块与基础/核心系统的审计问题与优化方向；其中已完成的修复（`RollGenerator`、`MineConverter` 及联动项）已标注 `✅ 已修复`，其余未改动项供对应模块负责人排期评估。
 
 ## 优先级总览
 
@@ -12,7 +12,7 @@
 | **P0** | 信号检测器 `SignalDetector` | 设了 `update = false` 导致不进 `Groups.build`，`allDetectors()` 恒空，H 键被动干扰测向扇区完全失效 |
 | **P0** | 物品中转中枢 `ItemTransferHub` | `findNearestSupplier` 在判空 `b.items == null` 之前解引用 `b.items.length()`，存在直接 `NPE` 风险 |
 | **P1** | 电力保护器 `PowerProtector` | 提前退出未归零 `tickPPower/tickRPower`；利息公式多除了一次 60；每帧 `contains` 嵌套扫网 |
-| **P1** | 矿物转换器 `MineConverter` / `Blocks` | 客机成本请求挂在 `ClientLoadEvent` 而非 `WorldLoadEvent`；`TreeMap<Float, Item>` 吞同稀有度矿物；注册漏掉 `alwaysUnlocked = true` |
+| **P1** | 矿物转换器 `MineConverter` / `Blocks` | ~~客机成本请求挂在 `ClientLoadEvent` 而非 `WorldLoadEvent`；`TreeMap<Float, Item>` 吞同稀有度矿物；注册漏掉 `alwaysUnlocked = true`~~（✅ 已修复，并同步修复中枢产物提取/空耗电/超冲/节流/读档校验） |
 | **P1** | 发电泵 `GeneratorPump` | `onProximityUpdate` 缺少混合液体拦截，与放置预览口径不一致且会叠加异种液体倍率 |
 | **P1** | 开关 `Switch` | `placeEnded` 无条件覆盖原理图预设状态；`updateTile` 未排除控制另一个开关；预览未校验 `plan.tile()` 与同队 |
 | **P1** | 两用仓储 `DualPurposeStorager` | `setBars` 捕获首次悬停时的液体实例，空罐或换液时进度条不会实时出现/切换 |
@@ -67,21 +67,20 @@
 
 ### 问题清单
 
-1. **[P1] 多人客机切图后不会主动请求服务端矿物成本**（`MineConverter.java` 104~108 行）
-   - 现状：`costsRequestPacket` 挂在 `EventType.ClientLoadEvent`（游戏启动完毕触发一次，此时尚未联机，`net.client()` 为 `false`），实际进入服务器地图时触发的是 `WorldLoadEvent`，导致该请求逻辑基本不生效，完全依赖服务端 `PlayerJoin` 或本地回退。
-   - 建议：将请求触发时机迁到 `onWorldLoad()`（当 `net.client()` 时发送请求，并保留 `PlayerJoin` 推送作为双保险）。
+1. **[P1] ✅ 已修复：多人客机切图后不会主动请求服务端矿物成本**（`MineConverter.java`）
+   - 处理：已将客机 `costsRequestPacket` 请求迁至 `onWorldLoad()`，同时补齐单人模式进图立即重算与 `ResetEvent` 清理，并保留 `PlayerJoin` 推送作为双保险。
 
-2. **[P1] 图鉴换算表会吞掉同稀有度矿物**（`MineConverter.java` 49~52、225~240 行；`StatValues.java` 19~31 行）
-   - 现状：`scaled` 使用 `TreeMap<Float, Item>` 以相对倍率为键，并执行 `if (!scaled.containsKey(key)) scaled.put(key, i.key);`。若地图上两种矿物（如铜和铅）数量与钻头时间算出的成本恰好相等，第二种矿物会被直接丢弃，不会出现在图鉴中。
-   - 建议：改用有序列表（如 `Seq<ScaledEntry>` 按倍率排序）替代以 `Float` 为唯一键的 `TreeMap`。
+2. **[P1] ✅ 已修复：图鉴换算表会吞掉同稀有度矿物**（`MineConverter.java`、`StatValues.java`）
+   - 处理：已将 `scaled` 由 `TreeMap<Float, Item>` 改为按倍率与物品 ID 排序的 `Seq<StatValues.ScaledItem>`，并补齐 `StatValues.stack()` 在 `amount >= 1000` 时遗漏的 `spacing` 拼接。
 
-3. **[P2] 停机/断电/卡满时动画依然全速旋转**（`FrameBlock.java` 31~36 行；`MineConverter.java` 317、432、449 行）
-   - 现状：`FrameBuild.draw()` 直接按全局 `Time.time` 计算帧下标，不看运行状态；而 `MineConverterBuild` 定义并序列化了 `warmup` 字段却从未参与逻辑或绘制。
-   - 建议：在 `MineConverterBuild` 中根据实际消耗/产出状态推进动画相位或 `warmup`，停机/空闲时暂停或减速。
+3. **[P2] ✅ 已修复：停机/断电/卡满时动画依然全速旋转**（`FrameBlock.java`、`MineConverter.java`）
+   - 处理：已由 `MineConverterBuild.warmup` 驱动 `animProgress` 与 `FrameBlock.frameIndex()`，并覆写 `warmup()` 同步环境音量；停机/空闲/满仓时平滑减速停转。
 
-4. **[P2] 配置面板缺少当前地图换算参考**（`MineConverter.java` 385~392 行）
-   - 现状：点击方块只弹出原版 `ItemSelection` 图标网格，无法直观看到当前地图内正在消耗什么原料、各矿物相对价值比。
-   - 建议：可在配置面板顶部或悬停条补充当前输入原料与目标产物的近似换算比。
+4. **[P2] 配置面板缺少当前地图换算参考**（`MineConverter.java`）
+   - 现状：点击方块弹出原版 `ItemSelection` 图标网格（已改为仅展示当前地图有效矿种并按 ID 排序），但尚未在面板内直接展示近似换算比。
+   - 建议：后续可视需要在配置面板顶部或悬停条补充当前输入原料与目标产物的近似换算比。
+
+> 注：本轮同步一并修复了审计深化发现的 `MineConverter` 与 `ItemTransferHub` 产物无法外运（新增 `HubRouting.isProducerOutput`）、未配置/满仓仍无限吞矿与空耗 200/s 电力、单颗矿消耗超冲白嫖价值、切目标蒸发炉内半颗矿、运行期 `tileChanges` 频繁全图重扫（5 秒节流 + 兼容墙矿）及 `read()` 物品 ID 越界/`NaN` 校验等问题。
 
 ---
 
@@ -107,13 +106,11 @@
 
 ### 问题清单
 
-1. **[P2] `draw()` 每帧解析颜色字符串分配新对象**（222 行）
-   - 现状：`Draw.color(Color.valueOf("f8c266"))` 在每台发电机每一帧都触发字符串解析和 `new Color()`。
-   - 建议：提取为 `private static final Color EFFECT_COLOR = Color.valueOf("f8c266");`。
+1. **[P2] ✅ 已修复：`draw()` 每帧解析颜色字符串分配新对象 + 高密度同网扫描开销**（`RollGenerator.java`）
+   - 处理：已将特效色提取为静态常量 `EFFECT_COLOR`，移除每实例 `Interval` 堆分配，并引入按 `(PowerGraph, Team)` 每帧共享的对象池快照缓存（含单槽热缓存），将同网多台利滚利时的遍历开销从 $O(R \cdot (G + B))$ 降至 $O(G + B + R)$。
 
-2. **[P2] 读档缺少非法浮点值清洗 & 图鉴信息偏少**（73~76、268~273 行）
-   - 现状：`read()` 直接读入 `currentPowerProduction / maxPowerGeneration / lastCurrentPowerProduction`，未在读档处过滤 `NaN / Infinite`；`setStats()` 只展示了 `productionTime: 1s`，玩家难以从图鉴了解 1%/s 复利上限及遇 `PowerVoid` 停机机制。
-   - 建议：读档对非有限浮点值归零，并在图鉴中补充基础产出比例与特性说明。
+2. **[P2] 部分已修复：读档缺少非法浮点值清洗（✅ 已修复） & 图鉴信息偏少（待评估）**（`RollGenerator.java`）
+   - 处理：`read()` 与 `updateTile()` 已统一使用 `Float.isFinite` 过滤 `NaN / Infinite` 并补齐 `power/graph` 判空；图鉴仍只展示 `productionTime: 1s`，后续可按需补充基础产出比例与特性说明。
 
 ---
 
@@ -317,9 +314,8 @@
 
 ### 问题清单
 
-1. **[P1] `mineConverter` 遗漏 `alwaysUnlocked = true`，战役模式永久锁死**（`Blocks.java` 95~102 行）
-   - 现状：全部 19 个注册方块中，仅有 `mineConverter` 漏写了 `alwaysUnlocked = true;` 且未挂载科技树节点，导致玩家在战役模式中无法解锁建造。
-   - 建议：补上 `alwaysUnlocked = true;`（或为其配置明确的科技树前置节点）。
+1. **[P1] ✅ 已修复：`mineConverter` 遗漏 `alwaysUnlocked = true`，战役模式永久锁死**（`Blocks.java` 95~103 行）
+   - 处理：已在 `Blocks.java` 中为 `mineConverter` 补齐 `alwaysUnlocked = true;`。
 
 2. **[P1] 卫星产星完成提示未绑定 `.team(team)`，联机向敌队泄露情报且专用服/非房主队伍收不到**（`SatelliteLauncher.java` 351~356 行；`SatelliteManager.java` 434~438 行）
    - 现状：`SatelliteLauncher` 生产完成时调用 `MessageSystem.info(...)` 未设置 `.team(team)`（`team == null` 等价所有队伍可见），当房主在联机服产星时经 `MessageSync` 广播会直接推送给敌队玩家（与 350 行“避免泄露敌方产星时机”注释相悖）；而外层 `if (!Vars.headless && (Vars.player == null || Vars.player.team() == team))` 又使得非房主队伍和专用服玩家完全收不到面板通知。`SatelliteManager` 434 行击落提示在专用服上同样被 `!Vars.headless` 跳过。
