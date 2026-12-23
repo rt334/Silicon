@@ -16,7 +16,19 @@ import mindustry.gen.Call;
 import mindustry.gen.Groups;
 import mindustry.gen.Teamc;
 import mindustry.gen.Unit;
+import mindustry.type.Category;
 import mindustry.type.Weapon;
+import mindustry.world.blocks.defense.turrets.Turret;
+import mindustry.world.blocks.power.BeamNode;
+import mindustry.world.blocks.power.PowerGenerator;
+import mindustry.world.blocks.power.PowerNode;
+import mindustry.world.blocks.production.Drill;
+import mindustry.world.blocks.production.GenericCrafter;
+import mindustry.world.blocks.storage.CoreBlock;
+import mindustry.world.blocks.storage.StorageBlock;
+import mindustry.world.blocks.units.Reconstructor;
+import mindustry.world.blocks.units.UnitFactory;
+import mindustry.world.meta.BlockGroup;
 import silicon.content.SatelliteUnits;
 
 /**
@@ -47,27 +59,62 @@ public class LoicWeapon extends Weapon {
     public static final int MANUAL_GROUND = 1;
     public static final int MANUAL_UNIT = 2;
 
-    // —— LOIC 目标优先教范（Phase 2B） ——
-    /** 常规：最近地面建筑或低轨敌星 */
+    // —— LOIC 目标优先教范与指定优先目标种类 ——
+    /** 常规：智能索敌（功能建筑与低轨敌星按距离竞争，自动降权墙体与传送带/导管） */
     public static final int PRIO_NORMAL = 0;
-    /** 反防空（SEAD）：优先打击定位器 > 干扰器 > 反卫星拦截塔 > 信号源 > 其它建筑 */
+    /** 反防空（SEAD）：定位器 > 干扰器 > 反卫星拦截塔 > 信号源 > 其它功能建筑 > 墙体/物流 */
     public static final int PRIO_SEAD = 1;
-    /** 反星优先：优先打击射程内敌方低轨卫星，无敌星再转打地面 */
+    /** 反星优先：优先打击低轨敌星（敌方 LOIC > 普通低轨星），无敌星再转打地面 */
     public static final int PRIO_ANTI_SAT = 2;
-    public static final int PRIO_COUNT = 3;
+    /** 炮塔优先：防御炮塔 > 护盾/修复/超速投影 > 其它功能建筑 > 墙体/物流 */
+    public static final int PRIO_TURRET = 3;
+    /** 电力优先：发电机/反应堆 > 电力节点/电池/电力设施 > 其它功能建筑 > 墙体/物流 */
+    public static final int PRIO_POWER = 4;
+    /** 工业/产线：单位工厂/重构厂 > 合成工厂 > 钻头/采矿 > 其它功能建筑 > 墙体/物流 */
+    public static final int PRIO_INDUSTRY = 5;
+    /** 核心/仓储：敌方核心 > 卫星发射中枢/控制台 > 仓库/传输中枢 > 其它功能建筑 > 墙体/物流 */
+    public static final int PRIO_CORE = 6;
+    public static final int PRIO_COUNT = 7;
+    /** 非优先目标的普通功能建筑等级 */
+    public static final int RANK_FALLBACK = 4;
+    /** 低价值被动结构（墙体/传送带/导管等）等级，作为最后兜底 */
+    public static final int RANK_LOW_VALUE = 5;
     /** 地面干扰穹顶反制阈值：目标点在 LOIC 信道受干扰强度 ≥ 22 时拒绝自动与手操对地开火（不影响反星） */
     public static final float LOIC_JAM_THRESHOLD = 22f;
 
     public static int clampPriority(int p) {
-        return Math.max(PRIO_NORMAL, Math.min(PRIO_ANTI_SAT, p));
+        return Math.max(PRIO_NORMAL, Math.min(PRIO_COUNT - 1, p));
     }
 
     public static String priorityShortKey(int p) {
         switch (clampPriority(p)) {
             case PRIO_SEAD: return "block.silicon-satellite-console.ui.loic.prio.sead";
             case PRIO_ANTI_SAT: return "block.silicon-satellite-console.ui.loic.prio.antisat";
+            case PRIO_TURRET: return "block.silicon-satellite-console.ui.loic.prio.turret";
+            case PRIO_POWER: return "block.silicon-satellite-console.ui.loic.prio.power";
+            case PRIO_INDUSTRY: return "block.silicon-satellite-console.ui.loic.prio.industry";
+            case PRIO_CORE: return "block.silicon-satellite-console.ui.loic.prio.core";
             default: return "block.silicon-satellite-console.ui.loic.prio.normal";
         }
+    }
+
+    public static String priorityDescKey(int p) {
+        switch (clampPriority(p)) {
+            case PRIO_SEAD: return "block.silicon-satellite-console.ui.loic.prio.sead.desc";
+            case PRIO_ANTI_SAT: return "block.silicon-satellite-console.ui.loic.prio.antisat.desc";
+            case PRIO_TURRET: return "block.silicon-satellite-console.ui.loic.prio.turret.desc";
+            case PRIO_POWER: return "block.silicon-satellite-console.ui.loic.prio.power.desc";
+            case PRIO_INDUSTRY: return "block.silicon-satellite-console.ui.loic.prio.industry.desc";
+            case PRIO_CORE: return "block.silicon-satellite-console.ui.loic.prio.core.desc";
+            default: return "block.silicon-satellite-console.ui.loic.prio.normal.desc";
+        }
+    }
+
+    /** 是否属于「指定优先地面目标种类」的教范（匹配优先建筑时优先于卫星与常规建筑） */
+    public static boolean isPreferredGroundPriority(int p) {
+        int c = clampPriority(p);
+        return c == PRIO_SEAD || c == PRIO_TURRET || c == PRIO_POWER
+                || c == PRIO_INDUSTRY || c == PRIO_CORE;
     }
 
     public LoicWeapon(String name) {
@@ -85,8 +132,10 @@ public class LoicWeapon extends Weapon {
         public boolean autoFire = true;
         /** 是否攻击低轨卫星（关掉则只打地面建筑） */
         public boolean attackSats = true;
-        /** 目标优先教范（0=常规 / 1=反防空 SEAD / 2=反星优先） */
+        /** 目标优先教范/目标种类（0=常规 / 1=反防空 / 2=反星 / 3=炮塔 / 4=电力 / 5=工业 / 6=核心） */
         public int priority = PRIO_NORMAL;
+        /** 运行期状态：当前锁定目标获取时所用的优先级（切换优先级后立即触发换目标，不落存档） */
+        public int lockedPriority = -1;
         /** 运行期状态：是否因上行链路中断而停火（不落存档） */
         public boolean uplinkLost = false;
         /** 运行期状态：当前目标区是否受地面强干扰穹顶屏蔽（不落存档） */
@@ -287,6 +336,82 @@ public class LoicWeapon extends Weapon {
         return 4;
     }
 
+    /** 判断建筑是否属于低价值被动结构（墙体/普通传送带/导管等），避免离子炮优先浪费在杂物上 */
+    public static boolean isLowValueBuilding(Building b) {
+        if (b == null || b.block == null) return true;
+        if (b instanceof silicon.world.blocks.distribution.ItemTransferHub.ItemTransferHubBuild) return false;
+        if (b instanceof silicon.world.blocks.power.GeneratorPump.GeneratorPumpBuild) return false;
+        if (b.block instanceof Turret) return false;
+        if (b.block instanceof PowerGenerator) return false;
+        if (b.block instanceof CoreBlock) return false;
+        if (b.block instanceof StorageBlock) return false;
+        Category cat = b.block.category;
+        return cat == Category.defense || cat == Category.distribution || cat == Category.liquid;
+    }
+
+    /**
+     * 按当前指定的优先目标种类对敌方地面建筑分级（值越小优先级越高）：
+     * <ul>
+     *   <li>0~3：命中当前优先种类（按威胁/价值细分子级）；</li>
+     *   <li>{@link #RANK_FALLBACK}（4）：其它功能建筑；</li>
+     *   <li>{@link #RANK_LOW_VALUE}（5）：墙体/传送带/导管等低价值兜底目标。</li>
+     * </ul>
+     */
+    public static int buildingRank(Building b, int priority) {
+        if (b == null || b.block == null) return RANK_LOW_VALUE;
+        int p = clampPriority(priority);
+        switch (p) {
+            case PRIO_SEAD: {
+                int r = seadBuildingRank(b);
+                if (r < 4) return r;
+                return isLowValueBuilding(b) ? RANK_LOW_VALUE : RANK_FALLBACK;
+            }
+            case PRIO_TURRET: {
+                if (b.block instanceof Turret || b.block.category == Category.turret) return 0;
+                if (b.block.group == BlockGroup.projectors) return 1;
+                return isLowValueBuilding(b) ? RANK_LOW_VALUE : RANK_FALLBACK;
+            }
+            case PRIO_POWER: {
+                if (b.block instanceof PowerGenerator || (b.block.hasPower && b.block.outputsPower)) return 0;
+                if (b.block instanceof PowerNode || b.block instanceof BeamNode || b.block.category == Category.power) return 1;
+                return isLowValueBuilding(b) ? RANK_LOW_VALUE : RANK_FALLBACK;
+            }
+            case PRIO_INDUSTRY: {
+                if (b.block instanceof UnitFactory || b.block instanceof Reconstructor || b.block.category == Category.units) return 0;
+                if (b.block instanceof GenericCrafter || b.block.category == Category.crafting) return 1;
+                if (b.block instanceof Drill || b.block.category == Category.production) return 2;
+                return isLowValueBuilding(b) ? RANK_LOW_VALUE : RANK_FALLBACK;
+            }
+            case PRIO_CORE: {
+                if (b.block instanceof CoreBlock) return 0;
+                if (b instanceof silicon.world.blocks.satellite.SatelliteLauncher.SatelliteLauncherBuild
+                        || b instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild) return 1;
+                if (b.block instanceof StorageBlock
+                        || b instanceof silicon.world.blocks.distribution.ItemTransferHub.ItemTransferHubBuild) return 2;
+                return isLowValueBuilding(b) ? RANK_LOW_VALUE : RANK_FALLBACK;
+            }
+            case PRIO_NORMAL:
+            case PRIO_ANTI_SAT:
+            default:
+                return isLowValueBuilding(b) ? RANK_LOW_VALUE : RANK_FALLBACK;
+        }
+    }
+
+    /** 当前锁定的自动目标是否属于兜底/低优先目标（是则缩短复检周期至 15 tick，一旦高优先目标进入射程立刻换锁） */
+    private static boolean isFallbackTarget(Teamc target, State s) {
+        if (target == null || s == null || s.hasManualOrder()) return false;
+        int prio = clampPriority(s.priority);
+        if (prio == PRIO_ANTI_SAT && s.attackSats && target instanceof Building) {
+            return true;
+        }
+        if (target instanceof Building b) {
+            int rank = buildingRank(b, prio);
+            if (isPreferredGroundPriority(prio)) return rank >= RANK_FALLBACK;
+            return rank >= RANK_LOW_VALUE;
+        }
+        return false;
+    }
+
     @Override
     public void update(Unit unit, WeaponMount mount) {
         State s = state(unit.id);
@@ -308,17 +433,32 @@ public class LoicWeapon extends Weapon {
             mount.aimX = unit.aimX();
             mount.aimY = unit.aimY();
             mount.shoot = unit.isShooting() && s.ammo >= 1f;
+        } else if (!s.autoFire) {
+            // 停火留弹模式：跳过自动索敌以节省开销，保持正常回弹
+            mount.target = null;
+            mount.rotate = false;
+            mount.shoot = false;
+            s.jammedBlocked = false;
         } else {
-            // 无人接管模式：走与原版 Weapon.update 完全一致的自动索敌 + 控制台手动优先打击流程
+            // 无人接管模式：走自动索敌 + 指定优先种类 + 控制台手动优先打击流程
             boolean can = unit.canShoot();
             float mountX = unit.x + Angles.trnsx(unit.rotation - 90f, x, y);
             float mountY = unit.y + Angles.trnsy(unit.rotation - 90f, x, y);
-            if ((mount.retarget -= Time.delta) <= 0f) {
-                mount.target = findTarget(unit, mountX, mountY, bullet.range, bullet.collidesAir, bullet.collidesGround);
-                mount.retarget = mount.target == null ? targetInterval : targetSwitchInterval;
-            }
+            // 先校验现目标：若目标死亡/出界/受干扰或玩家切换了优先目标种类，立即清空并同帧重锁（消除空窗）
             if (mount.target != null && checkTarget(unit, mount.target, mountX, mountY, bullet.range)) {
                 mount.target = null;
+                mount.retarget = 0f;
+            }
+            if ((mount.retarget -= Time.delta) <= 0f) {
+                mount.target = findTarget(unit, mountX, mountY, bullet.range, bullet.collidesAir, bullet.collidesGround);
+                if (mount.target == null) {
+                    mount.retarget = targetInterval;
+                } else if (isFallbackTarget(mount.target, s)) {
+                    // 仅锁到兜底目标时每 0.25s 复检，高优先目标进圈后第一时间切换
+                    mount.retarget = Math.min(targetSwitchInterval, 15f);
+                } else {
+                    mount.retarget = targetSwitchInterval;
+                }
             }
             boolean shoot = false;
             if (mount.target != null) {
@@ -334,7 +474,7 @@ public class LoicWeapon extends Weapon {
                 }
             }
             mount.rotate = shoot;
-            mount.shoot = shoot && s.autoFire && s.ammo >= 1f;
+            mount.shoot = shoot && s.ammo >= 1f;
         }
 
         super.update(unit, mount);
@@ -394,35 +534,52 @@ public class LoicWeapon extends Weapon {
             }
         }
 
-        // —— 手动点名模式 2：指定地面优先打击区（14 格半径，受干扰穹顶屏蔽的建筑不可被锁定） ——
+        final float limit2 = limit * limit;
+        final int prio = clampPriority(s.priority);
+
+        // —— 手动点名模式 2：指定地面优先打击区（14 格半径，区内同样遵循优先目标种类，受干扰穹顶屏蔽不可锁定） ——
         if (s.hasManualGround()) {
             float tx = s.manualTargetX;
             float ty = s.manualTargetY;
             boolean anyInZone = false;
             Building bestInZone = null;
-            float bestToMark = Float.MAX_VALUE;
+            int bestZoneRank = Integer.MAX_VALUE;
+            float bestToMark2 = Float.MAX_VALUE;
             if (ground) {
                 for (Building b : Groups.build) {
                     if (b.team == Team.derelict || b.team == unit.team) continue;
                     if (!unit.type.targetUnderBlocks && b.block.underBullets) continue;
-                    float distToMark = Mathf.dst(tx, ty, b.x, b.y);
-                    if (distToMark > MANUAL_ZONE_RADIUS + b.hitSize() / 2f) continue;
+                    float halfHit = b.hitSize() * 0.5f;
+                    float zoneR = MANUAL_ZONE_RADIUS + halfHit;
+                    float dxm = b.x - tx;
+                    if (dxm > zoneR || dxm < -zoneR) continue;
+                    float dym = b.y - ty;
+                    if (dym > zoneR || dym < -zoneR) continue;
+                    float distToMark2 = dxm * dxm + dym * dym;
+                    if (distToMark2 > zoneR * zoneR) continue;
                     anyInZone = true;
-                    if (!b.within(x, y, limit + b.hitSize() / 2f)) continue;
+                    float reach = limit + halfHit;
+                    float dx = b.x - x;
+                    if (dx > reach || dx < -reach) continue;
+                    float dy = b.y - y;
+                    if (dy > reach || dy < -reach) continue;
+                    if (dx * dx + dy * dy > reach * reach) continue;
+                    int rank = buildingRank(b, prio);
+                    if (rank > bestZoneRank || (rank == bestZoneRank && distToMark2 >= bestToMark2)) continue;
                     if (isGroundJammedFor(rec, b.x, b.y)) {
                         s.jammedBlocked = true;
                         continue;
                     }
-                    if (distToMark < bestToMark) {
-                        bestToMark = distToMark;
-                        bestInZone = b;
-                    }
+                    bestZoneRank = rank;
+                    bestToMark2 = distToMark2;
+                    bestInZone = b;
                 }
             }
             if (bestInZone != null) {
+                s.lockedPriority = prio;
                 return bestInZone;
             }
-            if (!anyInZone && Mathf.dst(x, y, tx, ty) <= limit) {
+            if (!anyInZone && Mathf.dst2(x, y, tx, ty) <= limit2) {
                 s.clearManualTarget();
                 silicon.world.blocks.satellite.SatelliteConsole.broadcastLoicTarget(unit.team, unit.id, s);
             } else {
@@ -431,87 +588,102 @@ public class LoicWeapon extends Weapon {
         }
 
         boolean sats = s.attackSats;
-        int prio = clampPriority(s.priority);
 
-        // 先搜低轨敌星（用于 PRIO_ANTI_SAT 优先，或 NORMAL/SEAD 候选比较）
+        // 先搜低轨敌星（反星优先时优先锁定敌方 LOIC 离子炮，其次普通低轨星；其余模式按最近距离）
         Unit bestSat = null;
-        float bestSatDst = Float.MAX_VALUE;
+        int bestSatRank = Integer.MAX_VALUE;
+        float bestSatDst2 = Float.MAX_VALUE;
         if (sats) {
             for (Unit u : Groups.unit) {
                 if (u == unit || u.team == Team.derelict) continue;
                 if (!isLowOrbitSatellite(u) || !u.checkTarget(air, ground)) continue;
                 if (u.team == unit.team && !isSandboxTarget(u)) continue;
-                float d = Mathf.dst(x, y, u.x, u.y);
-                if (d > limit || d >= bestSatDst) continue;
-                bestSatDst = d;
+                float reach = limit + u.hitSize() * 0.5f;
+                float dx = u.x - x;
+                if (dx > reach || dx < -reach) continue;
+                float dy = u.y - y;
+                if (dy > reach || dy < -reach) continue;
+                float d2 = dx * dx + dy * dy;
+                if (d2 > reach * reach) continue;
+                int satRank = (prio == PRIO_ANTI_SAT && u.type == SatelliteUnits.ionLeo) ? 0 : 1;
+                if (satRank > bestSatRank || (satRank == bestSatRank && d2 >= bestSatDst2)) continue;
+                bestSatRank = satRank;
+                bestSatDst2 = d2;
                 bestSat = u;
             }
         }
         if (prio == PRIO_ANTI_SAT && bestSat != null) {
+            s.lockedPriority = prio;
             return bestSat;
         }
 
-        // 地面建筑：跳过处于强干扰保护穹顶（≥ 22）下的敌方建筑；按教范择优
+        // 地面建筑：跳过处于强干扰保护穹顶（≥ 22）下的敌方建筑；按指定优先目标种类分级择优（功能建筑 > 墙体/物流）
         Building bestGround = null;
-        float bestGroundDst = Float.MAX_VALUE;
+        float bestGroundDst2 = Float.MAX_VALUE;
         int bestGroundRank = Integer.MAX_VALUE;
         if (ground) {
             for (Building b : Groups.build) {
                 if (b.team == Team.derelict || b.team == unit.team) continue;
                 if (!unit.type.targetUnderBlocks && b.block.underBullets) continue;
-                float d = Mathf.dst(x, y, b.x, b.y);
-                if (d > limit) continue;
+                float reach = limit + b.hitSize() * 0.5f;
+                float dx = b.x - x;
+                if (dx > reach || dx < -reach) continue;
+                float dy = b.y - y;
+                if (dy > reach || dy < -reach) continue;
+                float d2 = dx * dx + dy * dy;
+                if (d2 > reach * reach) continue;
+                int rank = buildingRank(b, prio);
+                if (rank > bestGroundRank || (rank == bestGroundRank && d2 >= bestGroundDst2)) continue;
                 if (isGroundJammedFor(rec, b.x, b.y)) {
                     s.jammedBlocked = true;
                     continue;
                 }
-                if (prio == PRIO_SEAD) {
-                    int rank = seadBuildingRank(b);
-                    if (rank < bestGroundRank || (rank == bestGroundRank && d < bestGroundDst)) {
-                        bestGroundRank = rank;
-                        bestGroundDst = d;
-                        bestGround = b;
-                    }
-                } else {
-                    if (d < bestGroundDst) {
-                        bestGroundDst = d;
-                        bestGround = b;
-                    }
-                }
+                bestGroundRank = rank;
+                bestGroundDst2 = d2;
+                bestGround = b;
             }
         }
 
         Teamc best;
-        if (prio == PRIO_SEAD) {
-            if (bestGround != null && bestGroundRank < 4) {
+        if (isPreferredGroundPriority(prio)) {
+            if (bestGround != null && bestGroundRank < RANK_FALLBACK) {
                 best = bestGround;
-            } else if (bestSat != null && (bestGround == null || bestSatDst < bestGroundDst)) {
+            } else if (bestSat != null && (bestGround == null || bestGroundRank >= RANK_LOW_VALUE || bestSatDst2 < bestGroundDst2)) {
                 best = bestSat;
             } else {
                 best = bestGround != null ? bestGround : bestSat;
             }
         } else {
             if (bestGround != null && bestSat != null) {
-                best = bestSatDst < bestGroundDst ? bestSat : bestGround;
+                // 常规模式下，低轨敌星优先于墙体/传送带等低价值杂物，与功能建筑按距离竞争
+                if (bestGroundRank >= RANK_LOW_VALUE) {
+                    best = bestSat;
+                } else {
+                    best = bestSatDst2 < bestGroundDst2 ? bestSat : bestGround;
+                }
             } else {
                 best = bestGround != null ? bestGround : bestSat;
             }
+        }
+
+        if (best != null) {
+            s.lockedPriority = prio;
         }
 
         if (debug) {
             int buildings = 0, satellites = 0;
             for (Building b : Groups.build) {
                 if (b.team == Team.derelict || b.team == unit.team) continue;
-                if (Mathf.dst(x, y, b.x, b.y) <= limit) buildings++;
+                if (Mathf.dst2(x, y, b.x, b.y) <= limit2) buildings++;
             }
             for (Unit u : Groups.unit) {
                 if (u == unit || !isLowOrbitSatellite(u)) continue;
-                if (Mathf.dst(x, y, u.x, u.y) <= limit) satellites++;
+                if (Mathf.dst2(x, y, u.x, u.y) <= limit2) satellites++;
             }
             boolean had = best != null;
             debugHadTarget.put(unit.id, had);
             dbg(unit.id, "findTarget", "picked=" + desc(best)
-                    + " prio=" + prio + " jammed=" + s.jammedBlocked
+                    + " prio=" + prio + " rank=" + bestGroundRank + " jammed=" + s.jammedBlocked
                     + " limit=" + f2(limit) + " range=" + f2(range)
                     + " inRangeBuildings=" + buildings + " inRangeSats=" + satellites);
         }
@@ -560,6 +732,9 @@ public class LoicWeapon extends Weapon {
             if (Mathf.dst(s.manualTargetX, s.manualTargetY, b.x, b.y) > MANUAL_ZONE_RADIUS + b.hitSize() / 2f) {
                 return true;
             }
+        } else if (s.lockedPriority >= 0 && s.lockedPriority != clampPriority(s.priority)) {
+            // 玩家切换了优先目标种类：立即判旧目标失效以便同帧重新择优
+            return true;
         }
 
         if (target instanceof Building b) {

@@ -59,6 +59,24 @@ public class MessageSync implements MessageSystem.Listener {
     /** 持续型消息内容快照的推送节流间隔（tick，30 tick = 0.5 秒）：避免逐帧重发整包。 */
     private static final float UPDATE_INTERVAL = 0.5f * 60f;
 
+    /** 客户端请求安全上限：防刷屏、超大包与持续消息耗尽内存。 */
+    private static final int MAX_CLIENT_OPS_PER_PACKET = 16;
+    private static final int MAX_CLIENT_PERSISTENT_PER_TEAM = 8;
+    private static final int MAX_CLIENT_TITLE_LEN = 256;
+    private static final int MAX_CLIENT_CONTENT_LEN = 1024;
+    private static final int MAX_CLIENT_KEY_LEN = 128;
+    private static final float CLIENT_RATE_WINDOW = 2f * 60f; // 2 秒窗口（tick）
+    private static final int MAX_CLIENT_ADDS_PER_WINDOW = 6;
+    private static final int MAX_CLIENT_UPDATES_PER_WINDOW = 20;
+
+    private static final ObjectMap<String, ClientRate> clientRates = new ObjectMap<>();
+
+    private static final class ClientRate {
+        float windowStart;
+        int adds;
+        int updates;
+    }
+
     /** 单例。 */
     public static final MessageSync instance = new MessageSync();
 
@@ -82,9 +100,11 @@ public class MessageSync implements MessageSystem.Listener {
         // 专用服务器可能在 mod init 时网络系统尚未创建（netServer/netClient 为 null）：
         // 世界加载后网络必然就绪，此时补注册处理器（仅当时未注册的才会真正注册）。
         Events.on(EventType.WorldLoadEvent.class, e -> {
+           clientRates.clear();
            registerServerHandler();
            registerClientHandler();
         });
+        Events.on(EventType.ResetEvent.class, e -> clientRates.clear());
     }
 
     private static boolean serverHandlerRegistered = false;
@@ -108,21 +128,27 @@ public class MessageSync implements MessageSystem.Listener {
 
     /** 处理客户端发来的投递/撤销/修改请求（客户端无权威，一律由服务器代为执行并经正常监听广播确认）。 */
     private static void applyServerRequest(Player player, byte[] data) {
-        if (player == null || !net.server()) return;
+        if (player == null || data == null || !net.server()) return;
         try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(data))) {
-            int count = Math.min(Math.max(in.readInt(), 0), 1024);
+            int count = Math.min(Math.max(in.readInt(), 0), MAX_CLIENT_OPS_PER_PACKET);
             for (int i = 0; i < count; i++) {
                 switch (in.readByte()) {
                     case REQ_ADD -> {
                         Message m = readMessage(in, true);
+                        if (!allowClientRate(player, true)) continue;
+                        sanitizeClientMessage(m);
                         // 服务器强制归属：uid 由服务器重新分配；队伍一律落回请求者队伍（防伪造他人队伍消息）
                         m.uid = -1;
-                        if (m.team == null || m.team != player.team()) m.team = player.team();
-                        // 来源归属校验：声称存在来源方块（senderKey>=0）时，要求该坐标方块存在且属于请求者本人；
-                        // 防止自报任意坐标伪造来源（source 清扫会据此定位方块，非法坐标亦可被用来冒认他人方块/消息）。
-                        // 校验失败直接拒绝本次投递（与服务器未确认等价，客户端保持 pending 等待），而非抹平 senderKey——
-                        // 抹平会让客户端按坐标认领失败而永久停在「等待服务器确认」，并留下无来源的孤立消息。
-                        if (m.senderKey >= 0 && !ownsSourceBlock(player, m.senderKey)) continue;
+                        m.team = player.team();
+                        // 非管理员禁止通过客机请求发送全局消息，防向敌方刷屏或伪造全服公告
+                        if (m.global && !player.admin) m.global = false;
+                        // 持续型消息必须绑定合法的同队来源方块，且受单队数量上限约束
+                        if (m.type == MessageType.PERSISTENT) {
+                            if (m.senderKey < 0 || !ownsSourceBlock(player, m.senderKey)) continue;
+                            if (countClientPersistent(player.team()) >= MAX_CLIENT_PERSISTENT_PER_TEAM) continue;
+                        } else if (m.senderKey >= 0 && !ownsSourceBlock(player, m.senderKey)) {
+                            continue;
+                        }
                         MessageSystem.instance.add(m);
                     }
                     case REQ_REMOVE -> removeRequested(player, in.readLong());
@@ -137,33 +163,33 @@ public class MessageSync implements MessageSystem.Listener {
         }
     }
 
-    /** 客户端请求撤销一条持续型消息：仅<b>客户端来源</b>（{@link Message#senderKey} >= 0）、且对请求者可见
-     *  （全局/同队/通用）才执行。服务器/系统来源的持续型消息（如 PowerProtector 警示，senderKey 恒为 -1）
-     *  由权威进程自管生命周期，客户端无权撤销。 */
+    /** 客户端请求撤销一条持续型消息：仅<b>客户端来源</b>（{@link Message#senderKey} >= 0）、
+     *  属于请求者同队且请求者仍持有来源方块才执行。服务器/系统来源的持续型消息（senderKey 恒为 -1）
+     *  以及其他队伍的全局消息，客户端均无权撤销。 */
     private static void removeRequested(Player player, long uid) {
         Message m = MessageSystem.instance.byUid(uid);
         if (m == null || m.type != MessageType.PERSISTENT || m.senderKey < 0) return;
-        if (!m.visibleTo(player.team())) return;
+        if (m.team != player.team() || !ownsSourceBlock(player, m.senderKey)) return;
         MessageSystem.instance.remove(m);
     }
 
-    /** 客户端请求更新一条持续型消息：仅<b>客户端来源</b>（{@link Message#senderKey} >= 0）、且对请求者可见才执行，
-     *  按请求的完整期望状态替换服务器权威记录，并立即广播刷新快照。服务器/系统来源的消息不可被客户端篡改
-     *  （防止冒充系统样式/音效、把队伍消息提升为全局泄给敌方）。 */
+    /** 客户端请求更新一条持续型消息：仅<b>客户端来源</b>（{@link Message#senderKey} >= 0）、
+     *  属于请求者同队且请求者仍持有来源方块才执行，按请求的期望内容与样式更新服务器权威记录，
+     *  并立即广播刷新快照。禁止修改 type/global（防止把队伍消息提权为全局泄给敌方或篡改类型）。 */
     private static void updateRequested(Player player, Message requested) {
+        if (!allowClientRate(player, false)) return;
         Message m = MessageSystem.instance.byUid(requested.uid);
         if (m == null || m.type != MessageType.PERSISTENT || m.senderKey < 0) return;
-        if (!m.visibleTo(player.team())) return;
+        if (m.team != player.team() || !ownsSourceBlock(player, m.senderKey)) return;
+        sanitizeClientMessage(requested);
         copyRequestedFields(m, requested);
         push(m, OP_UPDATE); // 立即推全量快照，绕过节流
     }
 
-    /** 把请求的期望字段复制到服务器权威记录；uid/addedAt/handshake/senderKey/vars/onClick/contentProvider 等
-     *  「不在线上」的字段保持服务器权威值（本地进程引用不能跨进程传输）。 */
+    /** 把请求的期望字段复制到服务器权威记录；uid/type/global/team/addedAt/handshake/senderKey/vars/onClick/contentProvider
+     *  等权限或本地引用字段均保持服务器权威值。 */
     private static void copyRequestedFields(Message target, Message src) {
-        target.type = src.type;
         target.priority = src.priority;
-        target.global = src.global;
         target.ttl = src.ttl;
         target.titleColor = src.titleColor;
         target.contentColor = src.contentColor;
@@ -181,9 +207,65 @@ public class MessageSync implements MessageSystem.Listener {
         target.soundName = src.soundName;
     }
 
+    /** 清洗客机发来的消息字段：截断超长文本与键名，夹紧字体缩放与 TTL，防恶意畸形包撑爆内存或渲染异常。 */
+    private static void sanitizeClientMessage(Message m) {
+        m.title = clampLen(m.title, MAX_CLIENT_TITLE_LEN);
+        m.content = clampLen(m.content, MAX_CLIENT_CONTENT_LEN);
+        m.titleKey = clampLen(m.titleKey, MAX_CLIENT_KEY_LEN);
+        m.contentKey = clampLen(m.contentKey, MAX_CLIENT_KEY_LEN);
+        m.soundName = clampLen(m.soundName, MAX_CLIENT_KEY_LEN);
+        if (!Float.isFinite(m.titleScale)) m.titleScale = 1f;
+        else m.titleScale = Math.max(0.5f, Math.min(2f, m.titleScale));
+        if (!Float.isFinite(m.contentScale)) m.contentScale = 0.8f;
+        else m.contentScale = Math.max(0.5f, Math.min(2f, m.contentScale));
+        if (!Float.isFinite(m.ttl)) m.ttl = -1f;
+        else if (m.ttl > 300f) m.ttl = 300f;
+    }
+
+    private static String clampLen(String s, int max) {
+        if (s == null || s.length() <= max) return s;
+        return s.substring(0, max);
+    }
+
+    /** 简单时间窗限流（按玩家 uuid）：防客户端高频发包刷屏。 */
+    private static boolean allowClientRate(Player player, boolean isAdd) {
+        String key = player.uuid();
+        if (key == null) key = String.valueOf(player.id);
+        if (clientRates.size > 256) clientRates.clear();
+        ClientRate rate = clientRates.get(key);
+        float now = Time.time;
+        if (rate == null) {
+            rate = new ClientRate();
+            rate.windowStart = now;
+            clientRates.put(key, rate);
+        } else if (now - rate.windowStart >= CLIENT_RATE_WINDOW || now < rate.windowStart) {
+            rate.windowStart = now;
+            rate.adds = 0;
+            rate.updates = 0;
+        }
+        if (isAdd) {
+            if (rate.adds >= MAX_CLIENT_ADDS_PER_WINDOW) return false;
+            rate.adds++;
+            return true;
+        }
+        if (rate.updates >= MAX_CLIENT_UPDATES_PER_WINDOW) return false;
+        rate.updates++;
+        return true;
+    }
+
+    /** 统计某队伍当前由客户端来源登记的持续型消息数。 */
+    private static int countClientPersistent(Team team) {
+        int count = 0;
+        for (Message m : MessageSystem.instance.all()) {
+            if (m.type == MessageType.PERSISTENT && m.senderKey >= 0 && m.team == team) count++;
+        }
+        return count;
+    }
+
     /** 校验请求者确实持有 {@code senderKey} 指向的来源方块（坐标解码与 {@link #sweepClientMessages()} 一致）。
      *  校验失败即拒绝受理，杜绝自报任意来源坐标伪造归属/冒认他人方块。 */
     private static boolean ownsSourceBlock(Player player, long senderKey) {
+        if (Vars.world == null) return false;
         int x = (int) (senderKey >> 32);
         int y = (int) (senderKey & 0xffffffffL);
         Building b = Vars.world.build(x, y);

@@ -5,11 +5,13 @@ import arc.graphics.Color;
 import arc.graphics.g2d.Draw;
 import arc.math.Mathf;
 import arc.scene.ui.layout.Table;
+import arc.struct.ObjectMap;
 import arc.struct.Seq;
 import arc.util.Time;
 import arc.util.io.Reads;
 import arc.util.io.Writes;
 import mindustry.Vars;
+import mindustry.game.Team;
 import mindustry.gen.Building;
 import mindustry.gen.Call;
 import mindustry.gen.Groups;
@@ -83,6 +85,48 @@ public class SatelliteConsole extends Block {
             "block.silicon-satellite-console.orbit.geo",
             "block.silicon-satellite-console.orbit.sso"
     };
+
+    /** 每队卫星控制台缓存（放置/拆除/换队/世界加载时标记失效，避免雷达与齐射按钮每帧全图扫 Groups.build） */
+    private static final ObjectMap<Team, Seq<SatelliteConsoleBuild>> consoleCache = new ObjectMap<>();
+    private static final Seq<SatelliteConsoleBuild> EMPTY_CONSOLES = new Seq<>(0);
+    private static boolean cacheDirty = true;
+
+    public static void markDirty() {
+        cacheDirty = true;
+    }
+
+    private static void rebuildCache() {
+        if (!cacheDirty) return;
+        cacheDirty = false;
+        consoleCache.clear();
+        if (Groups.build == null) return;
+        for (Building b : Groups.build) {
+            if (b instanceof SatelliteConsoleBuild cb && !cb.removed) {
+                consoleCache.get(cb.team, Seq::new).add(cb);
+            }
+        }
+    }
+
+    /** 某队全部存活卫星控制台（零分配只读视图；自愈剔除已移除/换队实例） */
+    public static Seq<SatelliteConsoleBuild> allConsoles(Team team) {
+        if (team == null) return EMPTY_CONSOLES;
+        rebuildCache();
+        Seq<SatelliteConsoleBuild> list = consoleCache.get(team);
+        if (list == null) return EMPTY_CONSOLES;
+        for (int i = list.size - 1; i >= 0; i--) {
+            SatelliteConsoleBuild cb = list.get(i);
+            if (cb.removed || !cb.isValid() || cb.team != team) {
+                list.remove(i);
+            }
+        }
+        return list;
+    }
+
+    private static void showToast(String msg, float duration) {
+        if (!Vars.headless && Vars.ui != null && msg != null) {
+            Vars.ui.showInfoToast(msg, duration);
+        }
+    }
 
     /** 轨道燃油需求（越界 clamp 到 LEO） */
     public static int fuelFor(int orbit) {
@@ -163,16 +207,28 @@ public class SatelliteConsole extends Block {
                     Integer.parseInt(xy[0].trim()), Integer.parseInt(xy[1].trim()));
             if (tile == null || !(tile.build instanceof SatelliteConsoleBuild cb)) return;
             if (Vars.player != null && cb.team != Vars.player.team()) return;
+            float remTicks = Float.parseFloat(p[2].trim());
+            float leadSec = Float.parseFloat(p[3].trim());
+            float tx = Float.parseFloat(p[6].trim());
+            float ty = Float.parseFloat(p[7].trim());
+            float delaySec = Float.parseFloat(p[10].trim());
             cb.scheduleActive = Integer.parseInt(p[1].trim()) != 0;
-            cb.scheduleRemainingTicks = Math.max(0f, Float.parseFloat(p[2].trim()));
-            cb.scheduleLeadSec = Math.max(0f, Float.parseFloat(p[3].trim()));
+            cb.scheduleRemainingTicks = Float.isFinite(remTicks) ? Math.max(0f, remTicks) : 0f;
+            cb.scheduleLeadSec = Float.isFinite(leadSec) ? Math.max(0f, leadSec) : 0f;
             cb.scheduleOrbit = Mathf.clamp(Integer.parseInt(p[4].trim()), ORBIT_LEO, ORBIT_SSO);
-            cb.planHasTarget = Integer.parseInt(p[5].trim()) != 0;
-            cb.planTargetX = Float.parseFloat(p[6].trim());
-            cb.planTargetY = Float.parseFloat(p[7].trim());
+            boolean hasTarget = Integer.parseInt(p[5].trim()) != 0;
+            if (hasTarget && Float.isFinite(tx) && Float.isFinite(ty)) {
+                float worldW = Math.max(8f, Vars.world.unitWidth());
+                float worldH = Math.max(8f, Vars.world.unitHeight());
+                cb.planHasTarget = true;
+                cb.planTargetX = Mathf.clamp(tx, 0f, worldW);
+                cb.planTargetY = Mathf.clamp(ty, 0f, worldH);
+            } else {
+                cb.planHasTarget = false;
+            }
             cb.planCorridor = SatelliteManager.clampCorridor(Integer.parseInt(p[8].trim()));
             cb.planTimingMode = Mathf.clamp(Integer.parseInt(p[9].trim()), TIMING_IMMEDIATE, TIMING_TOT);
-            cb.planDelaySec = Mathf.clamp(Float.parseFloat(p[10].trim()), MIN_DELAY_SEC, MAX_DELAY_SEC);
+            cb.planDelaySec = Mathf.clamp(Float.isFinite(delaySec) ? delaySec : 30f, MIN_DELAY_SEC, MAX_DELAY_SEC);
             int abortCode = Integer.parseInt(p[11].trim());
             showAbortToastIfLocal(cb.team, abortCode);
         } catch (NumberFormatException ignored) {
@@ -293,6 +349,8 @@ public class SatelliteConsole extends Block {
         public int scheduleOrbit = ORBIT_LEO;
         /** 排程期间连续断电计时（不落存档，超时 3s 自动中止） */
         private float schedulePowerLostTicks = 0f;
+        /** 是否已进入拆除流程（供控制台队伍缓存即时剔除） */
+        public boolean removed = false;
 
         /** 触发控制台发射上行指令脉冲动画 */
         public void triggerUplinkPulse() {
@@ -343,12 +401,12 @@ public class SatelliteConsole extends Block {
 
         /** 查找本队另一台已武装且带目标点的定时排程控制台（用于「对齐齐射」） */
         public SatelliteConsoleBuild findActiveSalvoPartner() {
-            if (Groups.build == null) return null;
+            Seq<SatelliteConsoleBuild> consoles = allConsoles(team);
             SatelliteConsoleBuild best = null;
             float bestEta = Float.NEGATIVE_INFINITY;
-            for (Building b : Groups.build) {
-                if (!(b instanceof SatelliteConsoleBuild other) || other == this || other.team != team) continue;
-                if (!other.scheduleActive || !other.planHasTarget) continue;
+            for (int i = 0; i < consoles.size; i++) {
+                SatelliteConsoleBuild other = consoles.get(i);
+                if (other == this || !other.scheduleActive || !other.planHasTarget) continue;
                 float eta = other.scheduleArrivalRemainingSec();
                 if (eta > 1f && eta > bestEta) {
                     bestEta = eta;
@@ -365,13 +423,12 @@ public class SatelliteConsole extends Block {
         public boolean syncToSalvo(SatelliteConsoleBuild partner) {
             if (partner == null || !partner.scheduleActive || !partner.planHasTarget) return false;
             boolean[] used = new boolean[SatelliteManager.CORRIDOR_COUNT];
-            if (Groups.build != null) {
-                for (Building b : Groups.build) {
-                    if (!(b instanceof SatelliteConsoleBuild other) || other == this || other.team != team) continue;
-                    if (!other.scheduleActive || !other.planHasTarget) continue;
-                    if (Mathf.dst2(other.planTargetX, other.planTargetY, partner.planTargetX, partner.planTargetY) <= 64f * 64f) {
-                        used[SatelliteManager.clampCorridor(other.planCorridor)] = true;
-                    }
+            Seq<SatelliteConsoleBuild> consoles = allConsoles(team);
+            for (int i = 0; i < consoles.size; i++) {
+                SatelliteConsoleBuild other = consoles.get(i);
+                if (other == this || !other.scheduleActive || !other.planHasTarget) continue;
+                if (Mathf.dst2(other.planTargetX, other.planTargetY, partner.planTargetX, partner.planTargetY) <= 64f * 64f) {
+                    used[SatelliteManager.clampCorridor(other.planCorridor)] = true;
                 }
             }
             int chosenCorridor = (SatelliteManager.clampCorridor(partner.planCorridor) + 1) % SatelliteManager.CORRIDOR_COUNT;
@@ -491,7 +548,26 @@ public class SatelliteConsole extends Block {
         }
 
         @Override
+        public void placed() {
+            super.placed();
+            removed = false;
+            markDirty();
+        }
+
+        @Override
+        public void onProximityAdded() {
+            super.onProximityAdded();
+            removed = false;
+            markDirty();
+        }
+
+        @Override
         public void onRemoved() {
+            removed = true;
+            for (Seq<SatelliteConsoleBuild> list : consoleCache.values()) {
+                list.remove(this, true);
+            }
+            markDirty();
             if (scheduleActive && SatelliteManager.isAuthority()) {
                 cancelScheduleAuthority(ABORT_DISABLED);
             }
@@ -515,6 +591,7 @@ public class SatelliteConsole extends Block {
             scheduleLeadSec = 0f;
             schedulePowerLostTicks = 0f;
             super.changeTeam(next);
+            markDirty();
         }
 
         /** 当前绑定的唯一发射中枢（多台/未绑定返回 null） */
@@ -698,7 +775,7 @@ public class SatelliteConsole extends Block {
             }
         }
 
-        /** 切换单颗 LOIC 的目标优先教范（0=常规 / 1=反防空 SEAD / 2=反星） */
+        /** 切换单颗 LOIC 的优先目标种类（0=常规 / 1=反防空 / 2=反星 / 3=炮塔 / 4=电力 / 5=工业 / 6=核心） */
         public void setLoicPriority(int unitId, int priority) {
             if (!enabled) {
                 if (!Vars.headless && Vars.ui != null) {
@@ -741,7 +818,7 @@ public class SatelliteConsole extends Block {
          */
         public void toggleLoic(int unitId, boolean autoFire) {
             if (!enabled) {
-                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
+                showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }
             // 仅允许切换本队在轨 LOIC 的火控开关（防跨队/非离子炮误改）
@@ -753,7 +830,7 @@ public class SatelliteConsole extends Block {
             LoicWeapon.State s = LoicWeapon.state(unitId);
             boolean nextAuto = autoFire ? !s.autoFire : s.autoFire;
             boolean nextSats = autoFire ? s.attackSats : !s.attackSats;
-            if (Vars.net.active() && !SatelliteManager.isAuthority()) {
+            if (Vars.net != null && Vars.net.active() && !SatelliteManager.isAuthority()) {
                 Call.serverPacketReliable("sat-loic", tileX() + "," + tileY() + "|" + unitId
                         + "|" + (nextAuto ? 1 : 0) + "|" + (nextSats ? 1 : 0));
                 s.autoFire = nextAuto;
@@ -770,7 +847,7 @@ public class SatelliteConsole extends Block {
         /** 手动标定某颗 LOIC 的地面优先打击坐标（14 格半径）；权威端落盘并同步同队，客机发包请求 */
         public boolean setLoicManualGround(int unitId, float wx, float wy) {
             if (!enabled) {
-                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
+                showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return false;
             }
             SatelliteManager.SatelliteRecord rec = SatelliteManager.satellites(team).find(r -> r.unitId == unitId);
@@ -785,7 +862,7 @@ public class SatelliteConsole extends Block {
             float cy = arc.math.Mathf.clamp(wy, 0f, worldH);
 
             LoicWeapon.State s = LoicWeapon.state(unitId);
-            if (Vars.net.active() && !SatelliteManager.isAuthority()) {
+            if (Vars.net != null && Vars.net.active() && !SatelliteManager.isAuthority()) {
                 Call.serverPacketReliable("sat-loic-target", tileX() + "," + tileY() + "|" + unitId + "|"
                         + LoicWeapon.MANUAL_GROUND + "|" + Math.round(cx) + "|" + Math.round(cy));
                 s.setManualGround(cx, cy);
@@ -803,7 +880,7 @@ public class SatelliteConsole extends Block {
         /** 手动点名某颗 LOIC 优先拦截指定敌方低轨卫星；若该 LOIC 未开启对星则同步启用 */
         public boolean setLoicManualUnit(int unitId, int targetUnitId) {
             if (!enabled) {
-                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
+                showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return false;
             }
             SatelliteManager.SatelliteRecord rec = SatelliteManager.satellites(team).find(r -> r.unitId == unitId);
@@ -817,7 +894,7 @@ public class SatelliteConsole extends Block {
             if (tu.team == team && !SatelliteManager.isSandboxTarget(tu)) return false;
 
             LoicWeapon.State s = LoicWeapon.state(unitId);
-            if (Vars.net.active() && !SatelliteManager.isAuthority()) {
+            if (Vars.net != null && Vars.net.active() && !SatelliteManager.isAuthority()) {
                 Call.serverPacketReliable("sat-loic-target", tileX() + "," + tileY() + "|" + unitId + "|"
                         + LoicWeapon.MANUAL_UNIT + "|" + targetUnitId + "|0");
                 s.setManualUnit(targetUnitId);
@@ -841,13 +918,13 @@ public class SatelliteConsole extends Block {
         /** 清除某颗 LOIC 的手动点名标定（恢复自由索敌） */
         public void clearLoicManualTarget(int unitId) {
             if (!enabled) {
-                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
+                showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }
             SatelliteManager.SatelliteRecord rec = SatelliteManager.satellites(team).find(r -> r.unitId == unitId);
             if (rec == null || rec.type != SatelliteLauncher.TYPE_ION) return;
             LoicWeapon.State s = LoicWeapon.state(unitId);
-            if (Vars.net.active() && !SatelliteManager.isAuthority()) {
+            if (Vars.net != null && Vars.net.active() && !SatelliteManager.isAuthority()) {
                 Call.serverPacketReliable("sat-loic-target", tileX() + "," + tileY() + "|" + unitId + "|"
                         + LoicWeapon.MANUAL_NONE + "|0|0");
                 s.clearManualTarget();
@@ -864,10 +941,10 @@ public class SatelliteConsole extends Block {
         /** 一键清除本队全部在轨 LOIC 的手动点名打击标定 */
         public void clearAllLoicTargets() {
             if (!enabled) {
-                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
+                showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }
-            if (Vars.net.active() && !SatelliteManager.isAuthority()) {
+            if (Vars.net != null && Vars.net.active() && !SatelliteManager.isAuthority()) {
                 Call.serverPacketReliable("sat-loic-clear", tileX() + "," + tileY());
                 for (SatelliteManager.SatelliteRecord r : SatelliteManager.satellites(team)) {
                     if (r.type != SatelliteLauncher.TYPE_ION) continue;
@@ -876,10 +953,8 @@ public class SatelliteConsole extends Block {
                 return;
             }
             int cleared = SatelliteManager.clearAllLoicTargets(team);
-            if (!Vars.headless && Vars.ui != null) {
-                Vars.ui.showInfoToast(Core.bundle.format(
-                        "block.silicon-satellite-console.ui.fcs.clearedToast", cleared), 2.5f);
-            }
+            showToast(Core.bundle.format(
+                    "block.silicon-satellite-console.ui.fcs.clearedToast", cleared), 2.5f);
         }
 
         /**
@@ -887,26 +962,22 @@ public class SatelliteConsole extends Block {
          */
         public void syncAirDefenseSignal(String code, boolean onlyUnbound) {
             if (!enabled) {
-                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
+                showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }
             String clean = code == null ? "" : code.trim();
             if (!silicon.world.meta.Signal.isValidCode(clean) || !SignalChannel.hasLiveSource(team, clean)) {
-                if (!Vars.headless && Vars.ui != null) {
-                    Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.ui.threat.syncNoSignal"), 2.5f);
-                }
+                showToast(Core.bundle.get("block.silicon-satellite-console.ui.threat.syncNoSignal"), 2.5f);
                 return;
             }
-            if (Vars.net.active() && !SatelliteManager.isAuthority()) {
+            if (Vars.net != null && Vars.net.active() && !SatelliteManager.isAuthority()) {
                 Call.serverPacketReliable("sat-aa-bind",
                         tileX() + "," + tileY() + "|" + clean + "|" + (onlyUnbound ? 1 : 0));
                 return;
             }
             int changed = silicon.util.SignalAutoBind.batchBindAirDefense(team, clean, onlyUnbound);
-            if (!Vars.headless && Vars.ui != null) {
-                Vars.ui.showInfoToast(Core.bundle.format(
-                        "block.silicon-satellite-console.ui.threat.syncBoundToast", changed, clean), 2.5f);
-            }
+            showToast(Core.bundle.format(
+                    "block.silicon-satellite-console.ui.threat.syncBoundToast", changed, clean), 2.5f);
         }
 
         /**
@@ -914,21 +985,19 @@ public class SatelliteConsole extends Block {
          */
         public void setAllAsatPriority(int priority) {
             if (!enabled) {
-                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
+                showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }
             int prio = silicon.world.blocks.defense.AsatInterceptor.clampPriority(priority);
-            if (Vars.net.active() && !SatelliteManager.isAuthority()) {
+            if (Vars.net != null && Vars.net.active() && !SatelliteManager.isAuthority()) {
                 Call.serverPacketReliable("sat-aa-prio", tileX() + "," + tileY() + "|" + prio);
                 return;
             }
             int changed = silicon.util.SignalAutoBind.batchSetAsatPriority(team, prio);
-            if (!Vars.headless && Vars.ui != null) {
-                Vars.ui.showInfoToast(Core.bundle.format(
-                        "block.silicon-satellite-console.ui.threat.syncPrioToast",
-                        changed,
-                        Core.bundle.get(silicon.world.blocks.defense.AsatInterceptor.priorityShortKey(prio))), 2.5f);
-            }
+            showToast(Core.bundle.format(
+                    "block.silicon-satellite-console.ui.threat.syncPrioToast",
+                    changed,
+                    Core.bundle.get(silicon.world.blocks.defense.AsatInterceptor.priorityShortKey(prio))), 2.5f);
         }
 
         /**
@@ -939,10 +1008,10 @@ public class SatelliteConsole extends Block {
          */
         public void setAllLoic(Boolean autoFire, Boolean attackSats) {
             if (!enabled) {
-                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
+                showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }
-            if (Vars.net.active() && !SatelliteManager.isAuthority()) {
+            if (Vars.net != null && Vars.net.active() && !SatelliteManager.isAuthority()) {
                 int a = autoFire == null ? -1 : (autoFire ? 1 : 0);
                 int s = attackSats == null ? -1 : (attackSats ? 1 : 0);
                 Call.serverPacketReliable("sat-loic-all", tileX() + "," + tileY() + "|" + a + "|" + s);
@@ -961,21 +1030,21 @@ public class SatelliteConsole extends Block {
         /** 在轨重绑信号编码：将失联或需改频的在轨卫星切到另一条存活信号编码（空串=解绑） */
         public void rebindSatellite(int unitId, String newCode) {
             if (!enabled) {
-                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
+                showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }
             String clean = newCode == null ? "" : newCode.trim();
-            if (Vars.net.active() && !SatelliteManager.isAuthority()) {
+            if (Vars.net != null && Vars.net.active() && !SatelliteManager.isAuthority()) {
                 Call.serverPacketReliable("sat-rebind", tileX() + "," + tileY() + "|" + unitId + "|" + clean);
                 return;
             }
             boolean ok = SatelliteManager.rebindSignal(team, unitId, clean);
             if (ok) {
-                Vars.ui.showInfoToast(Core.bundle.get(clean.isEmpty()
+                showToast(Core.bundle.get(clean.isEmpty()
                         ? "block.silicon-satellite-console.ui.rebind.unbound"
                         : "block.silicon-satellite-console.ui.rebind.ok"), 2.5f);
             } else {
-                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.ui.rebind.fail"), 3f);
+                showToast(Core.bundle.get("block.silicon-satellite-console.ui.rebind.fail"), 3f);
             }
         }
 
@@ -983,7 +1052,7 @@ public class SatelliteConsole extends Block {
         public void focusOn(SatelliteManager.SatelliteRecord r) {
             mindustry.gen.Unit u = Groups.unit.getByID(r.unitId);
             if (u == null) {
-                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.roster.missing"), 3f);
+                showToast(Core.bundle.get("block.silicon-satellite-console.roster.missing"), 3f);
                 return;
             }
             if (Vars.control == null || Vars.control.input == null) return;
@@ -992,6 +1061,7 @@ public class SatelliteConsole extends Block {
 
         /** 退役：二次确认后主动击落本队一颗在轨卫星 */
         public void confirmRetire(SatelliteManager.SatelliteRecord r) {
+            if (Vars.headless || Vars.ui == null) return;
             String name = typeShortName(r) + " · " + orbitKeyShort(r.orbit);
             String code = (r.code == null || r.code.isEmpty())
                     ? Core.bundle.get("block.silicon-satellite-console.nobind") : r.code;
@@ -1004,10 +1074,10 @@ public class SatelliteConsole extends Block {
         /** 执行退役：权威端直接 kill；客机发 sat-retire 交主机校验并执行 */
         public void retire(int unitId) {
             if (!enabled) {
-                Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
+                showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }
-            if (Vars.net.active() && !SatelliteManager.isAuthority()) {
+            if (Vars.net != null && Vars.net.active() && !SatelliteManager.isAuthority()) {
                 Call.serverPacketReliable("sat-retire", tileX() + "," + tileY() + "|" + unitId);
                 return;
             }

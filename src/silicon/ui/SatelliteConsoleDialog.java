@@ -54,6 +54,7 @@ import silicon.util.SatelliteIntel;
 import silicon.util.SatelliteManager;
 import silicon.util.SatelliteTrajectory;
 import silicon.util.SignalOverlay;
+import silicon.util.WorldLaunchPicker;
 import silicon.world.blocks.defense.AsatInterceptor;
 import silicon.world.blocks.satellite.SatelliteConsole;
 import silicon.world.blocks.satellite.SatelliteLauncher;
@@ -140,18 +141,22 @@ public class SatelliteConsoleDialog extends BaseDialog {
     private final Vec2 tmpEnemyVel = new Vec2();
     private final SatelliteManager.OrbitSolution tmpLaunchSol = new SatelliteManager.OrbitSolution();
     private final SatelliteManager.OrbitSolution tmpOtherSol = new SatelliteManager.OrbitSolution();
+    private final SatelliteManager.OrbitSolution tmpPickSol = new SatelliteManager.OrbitSolution();
 
     /** 雷达图层开关 */
     private boolean showCoverage = true;
     private boolean showTracks = true;
     private boolean showGround = true;
     private boolean showHostiles = true;
+    private OrbitalRadarView radarView;
 
     /** 发射页控件引用（供绑定状态刷新时更新灰化） */
     private final TextButton[] orbitBtns = new TextButton[SatelliteConsole.ORBIT_COUNT];
     private Table srcGridTable;
     private TextField srcSearchField;
+    private TextField targetXField, targetYField;
     private String lastSrcSignature = "";
+    private String lastTargetCoordSig = "";
 
     /** 节流计数与复用缓存，避免每帧全表扫描或频繁分配 */
     private int refreshTick = 0;
@@ -224,6 +229,58 @@ public class SatelliteConsoleDialog extends BaseDialog {
         autoSelectInitialSatellite();
     }
 
+    /** 实景地图选点确认或取消后由 WorldLaunchPicker 回调，同步刷新坐标框 */
+    public void onWorldTargetPicked() {
+        pickingLaunchTarget = false;
+        syncTargetCoordFields(true);
+    }
+
+    /** 将控制台当前目标坐标同步到 X/Y 输入框（force=false 时不打断玩家正在输入的文本框） */
+    private void syncTargetCoordFields(boolean force) {
+        if (targetXField == null || targetYField == null) return;
+        boolean editing = Core.scene != null
+                && (Core.scene.getKeyboardFocus() == targetXField || Core.scene.getKeyboardFocus() == targetYField);
+        if (!force && editing) return;
+        String sig = console.planHasTarget
+                ? ((int) (console.planTargetX / 8f)) + "," + ((int) (console.planTargetY / 8f))
+                : "none";
+        if (!force && sig.equals(lastTargetCoordSig)) return;
+        lastTargetCoordSig = sig;
+        if (console.planHasTarget) {
+            targetXField.setText(String.valueOf((int) (console.planTargetX / 8f)));
+            targetYField.setText(String.valueOf((int) (console.planTargetY / 8f)));
+        } else {
+            targetXField.setText("");
+            targetYField.setText("");
+        }
+    }
+
+    /** 解析并应用 X/Y 精确坐标输入 */
+    private void applyTargetCoordFields() {
+        if (targetXField == null || targetYField == null || Vars.world == null) return;
+        String rawX = targetXField.getText().trim();
+        String rawY = targetYField.getText().trim();
+        if (rawX.isEmpty() || rawY.isEmpty()) return;
+        try {
+            int maxX = Math.max(0, Vars.world.width() - 1);
+            int maxY = Math.max(0, Vars.world.height() - 1);
+            int tx = Mathf.clamp(Integer.parseInt(rawX), 0, maxX);
+            int ty = Mathf.clamp(Integer.parseInt(rawY), 0, maxY);
+            pickingLaunchTarget = false;
+            console.setTargetPoint(tx * 8f, ty * 8f);
+            syncTargetCoordFields(true);
+            if (Core.scene != null
+                    && (Core.scene.getKeyboardFocus() == targetXField || Core.scene.getKeyboardFocus() == targetYField)) {
+                Core.scene.setKeyboardFocus(null);
+            }
+            if (Vars.ui != null) {
+                Vars.ui.showInfoToast(Core.bundle.format(
+                        "block.silicon-satellite-console.ui.plan.targetSet", tx, ty), 2f);
+            }
+        } catch (NumberFormatException ignored) {
+        }
+    }
+
     /** 打开时若本队已有在轨卫星，默认高亮第一颗方便雷达立即展示轨迹 */
     private void autoSelectInitialSatellite() {
         Seq<SatelliteManager.SatelliteRecord> list = SatelliteManager.satellites(team);
@@ -245,15 +302,9 @@ public class SatelliteConsoleDialog extends BaseDialog {
             return Integer.compare(a.id, b.id);
         });
         locatorBuf.clear();
+        locatorBuf.addAll(SatelliteLocator.allLocators(team));
         asatBuf.clear();
-        for (Building b : Groups.build) {
-            if (b.team != team) continue;
-            if (b instanceof SatelliteLocator.SatelliteLocatorBuild lb) {
-                locatorBuf.add(lb);
-            } else if (b instanceof AsatInterceptor.AsatInterceptorBuild ab) {
-                asatBuf.add(ab);
-            }
-        }
+        asatBuf.addAll(AsatInterceptor.allInterceptors(team));
         if (aaSyncCode == null || aaSyncCode.isEmpty() || !SignalChannel.hasLiveSource(team, aaSyncCode)) {
             aaSyncCode = silicon.util.SignalAutoBind.preferredAirDefenseCode(team, console);
         }
@@ -429,11 +480,40 @@ public class SatelliteConsoleDialog extends BaseDialog {
         col.setBackground(bgCard);
         col.margin(8f);
 
-        // 雷达栏标题
+        // 雷达栏标题 + 缩放快捷按钮（滚轮缩放外兼顾触控/精准微调）
         col.table(hdr -> {
             hdr.left();
             hdr.add(Core.bundle.get("block.silicon-satellite-console.ui.radar.title"))
                     .color(COL_CYAN).left().growX();
+
+            TextButton zOut = new TextButton("-", Styles.cleart);
+            zOut.getLabel().setFontScale(0.84f);
+            zOut.clicked(() -> {
+                if (radarView != null) radarView.zoomByCenter(1f / 1.35f);
+            });
+            zOut.update(() -> zOut.setDisabled(radarView == null || radarView.radarZoom <= 1.01f));
+            hdr.add(zOut).size(24f, 22f).padRight(1f);
+
+            TextButton zReset = new TextButton("1×", Styles.cleart);
+            zReset.getLabel().setFontScale(0.76f);
+            zReset.clicked(() -> {
+                if (radarView != null) radarView.resetZoom();
+            });
+            zReset.update(() -> {
+                float z = radarView == null ? 1f : radarView.radarZoom;
+                zReset.setText(z <= 1.01f ? "1×" : String.format(Locale.ROOT, "%.1f×", z));
+                zReset.setDisabled(z <= 1.01f);
+            });
+            hdr.add(zReset).size(36f, 22f).padRight(1f);
+
+            TextButton zIn = new TextButton("+", Styles.cleart);
+            zIn.getLabel().setFontScale(0.84f);
+            zIn.clicked(() -> {
+                if (radarView != null) radarView.zoomByCenter(1.35f);
+            });
+            zIn.update(() -> zIn.setDisabled(radarView == null || radarView.radarZoom >= 5.99f));
+            hdr.add(zIn).size(24f, 22f).padRight(6f);
+
             hdr.label(() -> {
                 if (Vars.world == null) return "";
                 return Vars.world.width() + "×" + Vars.world.height();
@@ -442,9 +522,10 @@ public class SatelliteConsoleDialog extends BaseDialog {
 
         // 雷达视口大小：预留下方图层条与遥测卡的高度
         float radarSize = Math.min(width - 16f, Math.max(190f, height - 282f));
+        radarView = new OrbitalRadarView();
         col.table(frame -> {
             frame.setBackground(bgRadar);
-            frame.add(new OrbitalRadarView()).size(radarSize, radarSize);
+            frame.add(radarView).size(radarSize, radarSize);
         }).padBottom(6f).row();
 
         // 图层切换条（4 个紧凑开关）
@@ -1001,11 +1082,22 @@ public class SatelliteConsoleDialog extends BaseDialog {
 
             cfgBox.image(Tex.whiteui, COL_GRID).growX().height(1f).padBottom(6f).row();
 
-            // —— 目标落点 / 过顶走廊（Phase 2A）——
+            // —— 目标落点 / 过顶走廊（支持：实景地图精准选点 / 雷达缩放选点 / 精确坐标直输 / 当前视角中心）——
             cfgBox.table(tgtRow -> {
                 tgtRow.left();
                 tgtRow.add(Core.bundle.get("block.silicon-satellite-console.ui.plan.target"))
                         .color(COL_CYAN).left().padRight(6f);
+
+                TextButton worldPickBtn = new TextButton(
+                        "[#66e38f]" + Core.bundle.get("block.silicon-satellite-console.ui.plan.pickWorld") + "[]",
+                        Styles.cleart);
+                worldPickBtn.getLabel().setFontScale(0.84f);
+                worldPickBtn.clicked(() -> {
+                    designatingLoicId = -1;
+                    pickingLaunchTarget = false;
+                    WorldLaunchPicker.begin(console, SatelliteConsoleDialog.this);
+                });
+                tgtRow.add(worldPickBtn).height(28f).growX().padRight(3f);
 
                 TextButton pickBtn = new TextButton(
                         Core.bundle.get("block.silicon-satellite-console.ui.plan.pick"), Styles.flatTogglet);
@@ -1020,25 +1112,100 @@ public class SatelliteConsoleDialog extends BaseDialog {
                             ? "[#66e38f]" + Core.bundle.get("block.silicon-satellite-console.ui.plan.picking") + "[]"
                             : Core.bundle.get("block.silicon-satellite-console.ui.plan.pick"));
                 });
-                tgtRow.add(pickBtn).size(92f, 28f).padRight(4f);
+                tgtRow.add(pickBtn).height(28f).growX().padRight(3f);
+
+                TextButton locBtn = new TextButton(
+                        Core.bundle.get("block.silicon-satellite-console.ui.plan.locate"), Styles.cleart);
+                locBtn.getLabel().setFontScale(0.82f);
+                locBtn.clicked(() -> {
+                    if (console.planHasTarget) {
+                        panToWorld(console.planTargetX, console.planTargetY);
+                    }
+                });
+                locBtn.update(() -> locBtn.setDisabled(!console.planHasTarget));
+                tgtRow.add(locBtn).size(52f, 28f).padRight(3f);
 
                 TextButton clrTgtBtn = new TextButton(
                         Core.bundle.get("block.silicon-satellite-console.signal.clear"), Styles.cleart);
-                clrTgtBtn.getLabel().setFontScale(0.84f);
+                clrTgtBtn.getLabel().setFontScale(0.82f);
                 clrTgtBtn.clicked(() -> {
                     pickingLaunchTarget = false;
                     console.clearTargetPoint();
+                    syncTargetCoordFields(true);
                 });
                 clrTgtBtn.update(() -> clrTgtBtn.setDisabled(!console.planHasTarget));
-                tgtRow.add(clrTgtBtn).size(54f, 28f).padRight(6f);
+                tgtRow.add(clrTgtBtn).size(50f, 28f);
+            }).growX().padBottom(4f).row();
 
-                tgtRow.label(() -> {
+            // 精确坐标直输（X / Y 格坐标 + 回车/设定应用 + 视角中心一键取点）
+            cfgBox.table(coordRow -> {
+                coordRow.left();
+                coordRow.add("X").color(COL_DIM).padRight(3f);
+                targetXField = new TextField("");
+                targetXField.setMaxLength(4);
+                targetXField.setFilter(TextField.TextFieldFilter.digitsOnly);
+                targetXField.addListener(new InputListener() {
+                    @Override
+                    public boolean keyDown(InputEvent event, KeyCode keycode) {
+                        if (keycode == KeyCode.enter) {
+                            applyTargetCoordFields();
+                            return true;
+                        }
+                        return false;
+                    }
+                });
+                coordRow.add(targetXField).width(52f).height(26f).padRight(6f);
+
+                coordRow.add("Y").color(COL_DIM).padRight(3f);
+                targetYField = new TextField("");
+                targetYField.setMaxLength(4);
+                targetYField.setFilter(TextField.TextFieldFilter.digitsOnly);
+                targetYField.addListener(new InputListener() {
+                    @Override
+                    public boolean keyDown(InputEvent event, KeyCode keycode) {
+                        if (keycode == KeyCode.enter) {
+                            applyTargetCoordFields();
+                            return true;
+                        }
+                        return false;
+                    }
+                });
+                coordRow.add(targetYField).width(52f).height(26f).padRight(4f);
+
+                TextButton applyCoordBtn = new TextButton(
+                        Core.bundle.get("block.silicon-satellite-console.ui.plan.applyCoord"), Styles.cleart);
+                applyCoordBtn.getLabel().setFontScale(0.80f);
+                applyCoordBtn.clicked(this::applyTargetCoordFields);
+                coordRow.add(applyCoordBtn).size(48f, 26f).padRight(4f);
+
+                TextButton camBtn = new TextButton(
+                        Core.bundle.get("block.silicon-satellite-console.ui.plan.useCamera"), Styles.cleart);
+                camBtn.getLabel().setFontScale(0.80f);
+                camBtn.clicked(() -> {
+                    if (Core.camera == null || Vars.world == null) return;
+                    int tx = Mathf.clamp(Math.round(Core.camera.position.x / 8f), 0, Math.max(0, Vars.world.width() - 1));
+                    int ty = Mathf.clamp(Math.round(Core.camera.position.y / 8f), 0, Math.max(0, Vars.world.height() - 1));
+                    pickingLaunchTarget = false;
+                    console.setTargetPoint(tx * 8f, ty * 8f);
+                    syncTargetCoordFields(true);
+                    if (Vars.ui != null) {
+                        Vars.ui.showInfoToast(Core.bundle.format(
+                                "block.silicon-satellite-console.ui.plan.targetSet", tx, ty), 2f);
+                    }
+                });
+                coordRow.add(camBtn).size(66f, 26f).padRight(6f);
+
+                coordRow.label(() -> {
                     if (!console.planHasTarget) {
                         return "[#7c8ea3]" + Core.bundle.get("block.silicon-satellite-console.ui.plan.defaultTrack") + "[]";
                     }
                     return "[#66e38f](" + (int) (console.planTargetX / 8f) + ", "
                             + (int) (console.planTargetY / 8f) + ")[]";
-                }).left().growX();
+                }).right().growX();
+
+                coordRow.update(() -> syncTargetCoordFields(false));
+                lastTargetCoordSig = "";
+                syncTargetCoordFields(true);
             }).growX().padBottom(4f).row();
 
             // 4 条解析走廊（NE / SE / NW / SW；GEO 时自动灰显并提示任意悬停）
@@ -1443,9 +1610,32 @@ public class SatelliteConsoleDialog extends BaseDialog {
                     r3.left();
                     r3.add(Core.bundle.get("block.silicon-satellite-console.ui.fcs.prioTitle"))
                             .color(COL_DIM).left().padRight(6f);
-                    for (int p = 0; p < LoicWeapon.PRIO_COUNT; p++) {
+                    for (int p = 0; p <= LoicWeapon.PRIO_ANTI_SAT; p++) {
                         final int mode = p;
-                        addFcsBtn(r3, LoicWeapon.priorityShortKey(mode), () -> console.setAllLoicPriority(mode));
+                        addFcsBtn(r3, LoicWeapon.priorityShortKey(mode), () -> {
+                            console.setAllLoicPriority(mode);
+                            if (Vars.ui != null) {
+                                Vars.ui.showInfoToast(Core.bundle.format(
+                                        "block.silicon-satellite-console.ui.loic.prio.appliedAll",
+                                        Core.bundle.get(LoicWeapon.priorityShortKey(mode))), 2f);
+                            }
+                        });
+                    }
+                }).growX().padBottom(3f).row();
+                fcs.table(r4 -> {
+                    r4.left();
+                    r4.add(Core.bundle.get("block.silicon-satellite-console.ui.fcs.targetTypeTitle"))
+                            .color(COL_DIM).left().padRight(6f);
+                    for (int p = LoicWeapon.PRIO_TURRET; p < LoicWeapon.PRIO_COUNT; p++) {
+                        final int mode = p;
+                        addFcsBtn(r4, LoicWeapon.priorityShortKey(mode), () -> {
+                            console.setAllLoicPriority(mode);
+                            if (Vars.ui != null) {
+                                Vars.ui.showInfoToast(Core.bundle.format(
+                                        "block.silicon-satellite-console.ui.loic.prio.appliedAll",
+                                        Core.bundle.get(LoicWeapon.priorityShortKey(mode))), 2f);
+                            }
+                        });
                     }
                 }).growX();
             }).padBottom(6f).row();
@@ -1681,11 +1871,7 @@ public class SatelliteConsoleDialog extends BaseDialog {
                     TextButton prioBtn = new TextButton(
                             Core.bundle.get(LoicWeapon.priorityShortKey(r.loicPriority)), Styles.cleart);
                     prioBtn.getLabel().setFontScale(0.80f);
-                    prioBtn.clicked(() -> {
-                        LoicWeapon.State cur = LoicWeapon.state(r.unitId);
-                        int next = (LoicWeapon.clampPriority(cur.priority) + 1) % LoicWeapon.PRIO_COUNT;
-                        console.setLoicPriority(r.unitId, next);
-                    });
+                    prioBtn.clicked(() -> openLoicPriorityDialog(r));
                     loicRow.add(prioBtn).height(28f).growX().pad(1f);
 
                     TextButton strikeBtn = new TextButton(
@@ -1782,6 +1968,47 @@ public class SatelliteConsoleDialog extends BaseDialog {
             console.rebindSatellite(r.unitId, "");
             picker.hide();
         }).size(130f, 40f).pad(4f);
+        picker.buttons.button(Core.bundle.get("block.silicon-satellite-console.close"), Styles.defaultt, picker::hide)
+                .size(110f, 40f).pad(4f);
+        picker.show();
+    }
+
+    /** 弹出紧凑的「指定 LOIC 优先目标种类」子窗口，一键直选目标教范与优先建筑种类 */
+    private void openLoicPriorityDialog(SatelliteManager.SatelliteRecord r) {
+        BaseDialog picker = new BaseDialog(Core.bundle.get("block.silicon-satellite-console.ui.loic.prio.pickerTitle"));
+        picker.setFillParent(false);
+        picker.closeOnBack();
+        picker.cont.margin(10f);
+        int curPrio = LoicWeapon.clampPriority(LoicWeapon.state(r.unitId).priority);
+        picker.cont.add(Core.bundle.format("block.silicon-satellite-console.ui.loic.prio.pickerDesc",
+                console.typeShortName(r),
+                Core.bundle.get(LoicWeapon.priorityShortKey(curPrio))))
+                .color(Color.lightGray).padBottom(8f).left().row();
+
+        picker.cont.table(list -> {
+            list.top().left();
+            for (int p = 0; p < LoicWeapon.PRIO_COUNT; p++) {
+                final int mode = p;
+                boolean selected = (curPrio == mode);
+                String title = Core.bundle.get(LoicWeapon.priorityShortKey(mode));
+                String desc = Core.bundle.get(LoicWeapon.priorityDescKey(mode));
+                TextButton btn = new TextButton(
+                        (selected ? "[#ffb35c]● " : "[#d9e4f2]") + title + "[]  [#9aa8b8]" + desc + "[]",
+                        Styles.flatTogglet);
+                btn.setChecked(selected);
+                btn.getLabel().setFontScale(0.86f);
+                btn.getLabel().setAlignment(Align.left);
+                btn.getLabel().setWrap(true);
+                btn.getLabelCell().growX().left();
+                btn.left();
+                btn.clicked(() -> {
+                    console.setLoicPriority(r.unitId, mode);
+                    picker.hide();
+                });
+                list.add(btn).width(440f).minHeight(38f).pad(2f).left().row();
+            }
+        }).row();
+
         picker.buttons.button(Core.bundle.get("block.silicon-satellite-console.close"), Styles.defaultt, picker::hide)
                 .size(110f, 40f).pad(4f);
         picker.show();
@@ -2120,9 +2347,19 @@ public class SatelliteConsoleDialog extends BaseDialog {
     // =========================================================================
 
     private class OrbitalRadarView extends Element {
+        private static final float MAX_ZOOM = 6f;
+        private float viewX, viewY, viewW, viewH;
         private float mapX, mapY, mapW, mapH;
+        private float radarZoom = 1f;
+        private float viewCenterX = -1f, viewCenterY = -1f;
         private boolean hoverInside = false;
         private float hoverLocalX = -1f, hoverLocalY = -1f;
+        private float downLocalX = 0f, downLocalY = 0f;
+        private float dragStartCX = 0f, dragStartCY = 0f;
+        private boolean draggingPan = false;
+        private KeyCode downButton = null;
+        private boolean pickPreviewValid = false;
+        private int pickPreviewTx = 0, pickPreviewTy = 0;
         private final SatelliteTrajectory.TrackHit scrubHit = new SatelliteTrajectory.TrackHit();
         private final GlyphLayout hudLayout = new GlyphLayout();
 
@@ -2131,7 +2368,58 @@ public class SatelliteConsoleDialog extends BaseDialog {
             addListener(new InputListener() {
                 @Override
                 public boolean touchDown(InputEvent event, float lx, float ly, int pointer, KeyCode button) {
-                    handleRadarClick(lx, ly, button == KeyCode.mouseRight);
+                    computeMapRect();
+                    downLocalX = lx;
+                    downLocalY = ly;
+                    dragStartCX = viewCenterX;
+                    dragStartCY = viewCenterY;
+                    draggingPan = false;
+                    downButton = button;
+                    hoverInside = true;
+                    hoverLocalX = lx;
+                    hoverLocalY = ly;
+                    return true;
+                }
+
+                @Override
+                public void touchDragged(InputEvent event, float lx, float ly, int pointer) {
+                    hoverInside = true;
+                    hoverLocalX = lx;
+                    hoverLocalY = ly;
+                    if (radarZoom <= 1.01f) return;
+                    if (downButton != KeyCode.mouseLeft && downButton != KeyCode.mouseMiddle) return;
+                    float dx = lx - downLocalX;
+                    float dy = ly - downLocalY;
+                    float thresh = Scl.scl(6f);
+                    if (!draggingPan && (dx * dx + dy * dy) >= thresh * thresh) {
+                        draggingPan = true;
+                    }
+                    if (draggingPan && Vars.world != null && Vars.world.unitWidth() > 0f && Vars.world.unitHeight() > 0f) {
+                        computeMapRect();
+                        float scale = mapW / Vars.world.unitWidth();
+                        if (scale > 0f) {
+                            viewCenterX = dragStartCX - dx / scale;
+                            viewCenterY = dragStartCY - dy / scale;
+                            clampViewCenter(Vars.world.unitWidth(), Vars.world.unitHeight());
+                        }
+                    }
+                }
+
+                @Override
+                public void touchUp(InputEvent event, float lx, float ly, int pointer, KeyCode button) {
+                    boolean wasPan = draggingPan;
+                    draggingPan = false;
+                    if (!wasPan && button != KeyCode.mouseMiddle) {
+                        handleRadarClick(lx, ly, button == KeyCode.mouseRight);
+                    }
+                    downButton = null;
+                }
+
+                @Override
+                public boolean scrolled(InputEvent event, float lx, float ly, float amountX, float amountY) {
+                    if (Math.abs(amountY) < 1e-4f) return false;
+                    float factor = amountY < 0f ? 1.25f : (1f / 1.25f);
+                    zoomAtScreen(factor, x + lx, y + ly);
                     return true;
                 }
 
@@ -2144,13 +2432,69 @@ public class SatelliteConsoleDialog extends BaseDialog {
                 }
 
                 @Override
+                public void enter(InputEvent event, float lx, float ly, int pointer, Element fromActor) {
+                    if (pointer == -1 && Core.scene != null) {
+                        Core.scene.setScrollFocus(OrbitalRadarView.this);
+                    }
+                }
+
+                @Override
                 public void exit(InputEvent event, float lx, float ly, int pointer, Element toActor) {
                     if (pointer == -1) {
                         hoverInside = false;
                         scrubHit.clear();
+                        if (Core.scene != null && Core.scene.getScrollFocus() == OrbitalRadarView.this) {
+                            Core.scene.setScrollFocus(null);
+                        }
                     }
                 }
             });
+        }
+
+        private void clampViewCenter(float worldW, float worldH) {
+            float halfW = worldW * 0.5f / Math.max(1f, radarZoom);
+            float halfH = worldH * 0.5f / Math.max(1f, radarZoom);
+            viewCenterX = Mathf.clamp(viewCenterX, halfW, Math.max(halfW, worldW - halfW));
+            viewCenterY = Mathf.clamp(viewCenterY, halfH, Math.max(halfH, worldH - halfH));
+        }
+
+        private void zoomAtScreen(float factor, float screenX, float screenY) {
+            if (Vars.world == null || Vars.world.unitWidth() <= 0f || Vars.world.unitHeight() <= 0f) return;
+            computeMapRect();
+            float worldW = Vars.world.unitWidth();
+            float worldH = Vars.world.unitHeight();
+            float oldZoom = radarZoom;
+            float newZoom = Mathf.clamp(oldZoom * factor, 1f, MAX_ZOOM);
+            if (Math.abs(newZoom - oldZoom) < 1e-4f) return;
+
+            float sx = Mathf.clamp(screenX, viewX, viewX + viewW);
+            float sy = Mathf.clamp(screenY, viewY, viewY + viewH);
+            float wx = ((sx - mapX) / mapW) * worldW;
+            float wy = ((sy - mapY) / mapH) * worldH;
+
+            radarZoom = newZoom;
+            float baseScale = viewW / worldW;
+            float newScale = baseScale * radarZoom;
+            viewCenterX = wx - (sx - (viewX + viewW * 0.5f)) / newScale;
+            viewCenterY = wy - (sy - (viewY + viewH * 0.5f)) / newScale;
+            clampViewCenter(worldW, worldH);
+        }
+
+        void zoomByCenter(float factor) {
+            computeMapRect();
+            zoomAtScreen(factor, viewX + viewW * 0.5f, viewY + viewH * 0.5f);
+        }
+
+        void resetZoom() {
+            radarZoom = 1f;
+            if (Vars.world != null) {
+                viewCenterX = Vars.world.unitWidth() * 0.5f;
+                viewCenterY = Vars.world.unitHeight() * 0.5f;
+            }
+        }
+
+        private boolean isInsideView(float sx, float sy) {
+            return sx >= viewX && sx <= viewX + viewW && sy >= viewY && sy <= viewY + viewH;
         }
 
         private void computeMapRect() {
@@ -2159,11 +2503,23 @@ public class SatelliteConsoleDialog extends BaseDialog {
             float pad = 6f;
             float aw = Math.max(1f, width - pad * 2f);
             float ah = Math.max(1f, height - pad * 2f);
-            float scale = Math.min(aw / worldW, ah / worldH);
+            float baseScale = Math.min(aw / worldW, ah / worldH);
+            viewW = worldW * baseScale;
+            viewH = worldH * baseScale;
+            viewX = x + (width - viewW) * 0.5f;
+            viewY = y + (height - viewH) * 0.5f;
+
+            if (viewCenterX < 0f || viewCenterY < 0f) {
+                viewCenterX = worldW * 0.5f;
+                viewCenterY = worldH * 0.5f;
+            }
+            clampViewCenter(worldW, worldH);
+
+            float scale = baseScale * radarZoom;
             mapW = worldW * scale;
             mapH = worldH * scale;
-            mapX = x + (width - mapW) * 0.5f;
-            mapY = y + (height - mapH) * 0.5f;
+            mapX = (viewX + viewW * 0.5f) - viewCenterX * scale;
+            mapY = (viewY + viewH * 0.5f) - viewCenterY * scale;
         }
 
         private float toRadarX(float wx, float worldW) {
@@ -2182,20 +2538,22 @@ public class SatelliteConsoleDialog extends BaseDialog {
             float worldW = Vars.world.unitWidth();
             float worldH = Vars.world.unitHeight();
 
-            // -1) 发射选点模式：右键取消；左键在地图内设定自定义过顶目标点 / GEO 悬停点
+            // -1) 发射选点模式：右键取消；左键吸附到精确格中心并设定过顶目标点 / GEO 悬停点
             if (pickingLaunchTarget) {
                 if (forcePan) {
                     pickingLaunchTarget = false;
                     return;
                 }
-                if (clickX >= mapX && clickX <= mapX + mapW && clickY >= mapY && clickY <= mapY + mapH) {
-                    float wx = ((clickX - mapX) / mapW) * worldW;
-                    float wy = ((clickY - mapY) / mapH) * worldH;
-                    console.setTargetPoint(wx, wy);
+                if (isInsideView(clickX, clickY)) {
+                    float rawWX = Mathf.clamp(((clickX - mapX) / mapW) * worldW, 0f, worldW);
+                    float rawWY = Mathf.clamp(((clickY - mapY) / mapH) * worldH, 0f, worldH);
+                    int tx = Mathf.clamp(Math.round(rawWX / 8f), 0, Math.max(0, Vars.world.width() - 1));
+                    int ty = Mathf.clamp(Math.round(rawWY / 8f), 0, Math.max(0, Vars.world.height() - 1));
+                    console.setTargetPoint(tx * 8f, ty * 8f);
+                    syncTargetCoordFields(true);
                     pickingLaunchTarget = false;
                     Vars.ui.showInfoToast(Core.bundle.format(
-                            "block.silicon-satellite-console.ui.plan.targetSet",
-                            (int) (wx / 8f), (int) (wy / 8f)), 2f);
+                            "block.silicon-satellite-console.ui.plan.targetSet", tx, ty), 2f);
                 }
                 return;
             }
@@ -2218,9 +2576,9 @@ public class SatelliteConsoleDialog extends BaseDialog {
                     }
                     return;
                 }
-                if (clickX >= mapX && clickX <= mapX + mapW && clickY >= mapY && clickY <= mapY + mapH) {
-                    float wx = ((clickX - mapX) / mapW) * worldW;
-                    float wy = ((clickY - mapY) / mapH) * worldH;
+                if (isInsideView(clickX, clickY)) {
+                    float wx = Mathf.clamp(((clickX - mapX) / mapW) * worldW, 0f, worldW);
+                    float wy = Mathf.clamp(((clickY - mapY) / mapH) * worldH, 0f, worldH);
                     if (console.setLoicManualGround(designatingLoicId, wx, wy)) {
                         Vars.ui.showInfoToast(Core.bundle.format(
                                 "block.silicon-satellite-console.loic.strikeSetGround",
@@ -2268,9 +2626,9 @@ public class SatelliteConsoleDialog extends BaseDialog {
                 panToWorld(scrubHit.x, scrubHit.y);
                 return;
             }
-            if (clickX >= mapX && clickX <= mapX + mapW && clickY >= mapY && clickY <= mapY + mapH) {
-                float wx = ((clickX - mapX) / mapW) * worldW;
-                float wy = ((clickY - mapY) / mapH) * worldH;
+            if (isInsideView(clickX, clickY)) {
+                float wx = Mathf.clamp(((clickX - mapX) / mapW) * worldW, 0f, worldW);
+                float wy = Mathf.clamp(((clickY - mapY) / mapH) * worldH, 0f, worldH);
                 panToWorld(wx, wy);
             }
         }
@@ -2311,9 +2669,14 @@ public class SatelliteConsoleDialog extends BaseDialog {
 
             if (!clipBegin(x, y, width, height)) return;
 
-            // 1) 暗色底框 + 地图缩略图（冷蓝战术滤镜）
+            // 1) 暗色底框
             Draw.color(BG_RADAR, parentAlpha);
             Fill.crect(x, y, width, height);
+            clipEnd();
+
+            // 1.5) 视口裁剪区：仅在 (viewX, viewY, viewW, viewH) 内绘制可缩放的底图与战术层
+            if (!clipBegin(viewX, viewY, viewW, viewH)) return;
+            pickPreviewValid = false;
 
             Texture tex = (Vars.renderer != null && Vars.renderer.minimap != null)
                     ? Vars.renderer.minimap.getTexture() : null;
@@ -2453,10 +2816,10 @@ public class SatelliteConsoleDialog extends BaseDialog {
             if (designatingLoicId >= 0) {
                 drawDesignationPreview(worldW, worldH, scale);
             } else if (pickingLaunchTarget) {
-                drawLaunchPickPreview(scale);
+                drawLaunchPickPreview(worldW, worldH, scale);
             }
 
-            // 6) 当前相机视野框 + 视口内框与四角战术标尺
+            // 6) 当前相机视野框
             if (Core.camera != null) {
                 Rect cam = Core.camera.bounds(Tmp.r1);
                 float bx = toRadarX(cam.x, worldW);
@@ -2467,28 +2830,43 @@ public class SatelliteConsoleDialog extends BaseDialog {
                 Draw.color(Color.white, 0.35f * parentAlpha);
                 Lines.rect(bx, by, bw, bh);
             }
+            Draw.reset();
+            clipEnd();
+
+            // 6.5) 视口外框、四角标尺与角标 HUD（贴齐固定视口，不随缩放平移跑偏）
+            if (!clipBegin(x, y, width, height)) return;
             Lines.stroke(1.2f);
             Color borderCol = designatingLoicId >= 0 ? COL_CRIMSON : (pickingLaunchTarget ? COL_OK : COL_CYAN);
             Draw.color(borderCol, 0.65f * parentAlpha);
-            Lines.rect(mapX, mapY, mapW, mapH);
-            SatelliteUiTheme.drawCornerTicks(mapX, mapY, mapW, mapH, Scl.scl(9f), parentAlpha);
+            Lines.rect(viewX, viewY, viewW, viewH);
+            SatelliteUiTheme.drawCornerTicks(viewX, viewY, viewW, viewH, Scl.scl(9f), parentAlpha);
 
-            // 7) 雷达角标 HUD（发射选点提示 / LOIC 标定提示 / 发射预览角标 / 悬停轨迹时间轴读数）
+            // 7) 雷达角标 HUD（发射选点提示 / LOIC 标定提示 / 发射预览角标 / 实时落点坐标 / 悬停轨迹时间轴读数）
             if (pickingLaunchTarget) {
                 drawRadarHudChip(Core.bundle.get("block.silicon-satellite-console.ui.radar.pickTarget"),
-                        mapX + Scl.scl(6f), mapY + mapH - Scl.scl(6f), COL_OK, true);
+                        viewX + Scl.scl(6f), viewY + viewH - Scl.scl(6f), COL_OK, true);
             } else if (designatingLoicId >= 0) {
                 drawRadarHudChip(Core.bundle.get("block.silicon-satellite-console.ui.radar.designate"),
-                        mapX + Scl.scl(6f), mapY + mapH - Scl.scl(6f), COL_CRIMSON, true);
+                        viewX + Scl.scl(6f), viewY + viewH - Scl.scl(6f), COL_CRIMSON, true);
             } else if (drewLaunchPreview) {
                 int planOrbit = console.selectedOrbit;
                 boolean allowed = SatelliteConsole.orbitAllowed(console.boundType(), planOrbit);
                 String tag = Core.bundle.format("block.silicon-satellite-console.ui.radar.launchPreview",
                         SatelliteConsole.orbitKeyShort(planOrbit));
-                drawRadarHudChip(tag, mapX + Scl.scl(6f), mapY + mapH - Scl.scl(6f),
+                drawRadarHudChip(tag, viewX + Scl.scl(6f), viewY + viewH - Scl.scl(6f),
                         allowed ? COL_OK : COL_CRIMSON, true);
             }
-            if (scrubHit.hit) {
+            if (pickingLaunchTarget && pickPreviewValid) {
+                String[] cLabels = {"↗ NE", "↘ SE", "↖ NW", "↙ SW"};
+                String corrTag = console.selectedOrbit == SatelliteConsole.ORBIT_GEO
+                        ? "GEO"
+                        : cLabels[SatelliteManager.clampCorridor(console.planCorridor)];
+                String zoomTag = radarZoom > 1.01f
+                        ? String.format(Locale.ROOT, " · %.1f×", radarZoom) : "";
+                String text = Core.bundle.format("block.silicon-satellite-console.ui.radar.pickCoord",
+                        pickPreviewTx, pickPreviewTy, corrTag + zoomTag);
+                drawRadarHudChip(text, viewX + Scl.scl(6f), viewY + Scl.scl(6f), COL_OK, false);
+            } else if (scrubHit.hit) {
                 int sec = Math.round(scrubHit.tSec);
                 String sign = sec >= 0 ? "+" : "";
                 int tx = (int) (scrubHit.x / 8f), ty = (int) (scrubHit.y / 8f);
@@ -2496,7 +2874,11 @@ public class SatelliteConsoleDialog extends BaseDialog {
                 String text = Core.bundle.format("block.silicon-satellite-console.ui.radar.scrub",
                         sign + sec, tx, ty, presPct);
                 Color chipCol = scrubHit.tSec >= 0f ? SatelliteTrajectory.FUTURE_COLOR : SatelliteTrajectory.PAST_COLOR;
-                drawRadarHudChip(text, mapX + Scl.scl(6f), mapY + Scl.scl(6f), chipCol, false);
+                drawRadarHudChip(text, viewX + Scl.scl(6f), viewY + Scl.scl(6f), chipCol, false);
+            } else if (radarZoom > 1.01f) {
+                String zoomHint = Core.bundle.format("block.silicon-satellite-console.ui.radar.zoomChip",
+                        String.format(Locale.ROOT, "%.1f", radarZoom));
+                drawRadarHudChip(zoomHint, viewX + Scl.scl(6f), viewY + Scl.scl(6f), COL_CYAN, false);
             }
 
             Draw.reset();
@@ -2554,7 +2936,7 @@ public class SatelliteConsoleDialog extends BaseDialog {
             if (!hoverInside) return;
             float mx = x + hoverLocalX;
             float my = y + hoverLocalY;
-            if (mx < mapX || mx > mapX + mapW || my < mapY || my > mapY + mapH) return;
+            if (!isInsideView(mx, my)) return;
 
             Unit loic = Groups.unit.getByID(designatingLoicId);
             Unit snapSat = pickDesignatableSatellite(mx, my, worldW, worldH);
@@ -2618,36 +3000,81 @@ public class SatelliteConsoleDialog extends BaseDialog {
             SatelliteTrajectory.drawChevron(ex, ey, ang, Scl.scl(emphasized ? 4.8f : 3.8f), emphasized ? 1.5f : 1.2f);
         }
 
-        /** 发射选点模式下绘制绿色准星与覆盖/射程圈预览 */
-        private void drawLaunchPickPreview(float scale) {
+        /** 发射选点模式下绘制吸附格中心准星、实时解析走廊曲线、过顶偏移与覆盖/射程圈预览 */
+        private void drawLaunchPickPreview(float worldW, float worldH, float scale) {
             if (!hoverInside) return;
             float mx = x + hoverLocalX;
             float my = y + hoverLocalY;
-            if (mx < mapX || mx > mapX + mapW || my < mapY || my > mapY + mapH) return;
+            if (!isInsideView(mx, my)) return;
+
+            float rawWX = Mathf.clamp(((mx - mapX) / mapW) * worldW, 0f, worldW);
+            float rawWY = Mathf.clamp(((my - mapY) / mapH) * worldH, 0f, worldH);
+            int tx = Mathf.clamp(Math.round(rawWX / 8f), 0, Math.max(0, Vars.world.width() - 1));
+            int ty = Mathf.clamp(Math.round(rawWY / 8f), 0, Math.max(0, Vars.world.height() - 1));
+            float snapWX = Mathf.clamp(tx * 8f, 0f, worldW);
+            float snapWY = Mathf.clamp(ty * 8f, 0f, worldH);
+            pickPreviewValid = true;
+            pickPreviewTx = tx;
+            pickPreviewTy = ty;
+
+            float sx = toRadarX(snapWX, worldW);
+            float sy = toRadarY(snapWY, worldH);
             int planOrbit = console.selectedOrbit;
             boolean isLoic = console.boundType() == SatelliteLauncher.TYPE_ION;
-            if (showCoverage && planOrbit != SatelliteConsole.ORBIT_GEO) {
-                float radiusPx = isLoic
-                        ? SatelliteUnits.ION_RANGE_TILES * 8f * scale
-                        : SatelliteManager.coverageRadius(planOrbit) * scale;
-                SatelliteTrajectory.drawDashedCircle(mx, my, radiusPx, isLoic ? COL_CRIMSON : COL_OK,
-                        0.45f * parentAlpha, 1.15f, 24);
+
+            if (planOrbit != SatelliteConsole.ORBIT_GEO) {
+                float inset = SatelliteManager.scanInset(planOrbit);
+                float reqLead = console.planTimingMode == SatelliteConsole.TIMING_TOT
+                        ? SatelliteManager.solveTotSchedule(planOrbit, console.planDelaySec, worldW, worldH).leadSec
+                        : SatelliteManager.standardLeadSec(planOrbit);
+                SatelliteManager.solveCorridor(planOrbit, snapWX, snapWY, console.planCorridor,
+                        worldW, worldH, inset, reqLead, tmpPickSol);
+                float duPerSec = 60f / SatelliteManager.orbitPeriod(planOrbit);
+                float previewDur = Math.max(SatelliteTrajectory.PREVIEW_SECONDS, tmpPickSol.leadSec + 18f);
+
+                // 光标实时解析走廊曲线（高亮翠绿虚线）
+                drawRadarSegment(planOrbit, tmpPickSol.uLaunch, tmpPickSol.waveOffset, tmpPickSol.orbitDir,
+                        0f, previewDur, duPerSec, worldW, worldH, inset, COL_OK, 0.85f, true, false);
+
+                float uHit = tmpPickSol.uLaunch + tmpPickSol.orbitDir * tmpPickSol.leadSec * duPerSec;
+                float passWX = SatelliteManager.scanXAt(planOrbit, uHit, tmpPickSol.waveOffset, worldW, inset);
+                float passWY = SatelliteManager.scanYAt(planOrbit, uHit, tmpPickSol.waveOffset, worldH, inset);
+                float px = toRadarX(passWX, worldW);
+                float py = toRadarY(passWY, worldH);
+
+                if (showCoverage) {
+                    float radiusPx = isLoic
+                            ? SatelliteUnits.ION_RANGE_TILES * 8f * scale
+                            : SatelliteManager.coverageRadius(planOrbit) * scale;
+                    SatelliteTrajectory.drawDashedCircle(px, py, radiusPx, isLoic ? COL_CRIMSON : COL_OK,
+                            0.52f * parentAlpha, 1.2f, 28);
+                }
+
+                // 若靠近边界触发包络钳制，标出实际过顶星下点偏移
+                if (Mathf.dst2(passWX, passWY, snapWX, snapWY) > 12f * 12f) {
+                    drawRadarDashedLine(px, py, sx, sy, COL_AMBER, 0.78f * parentAlpha, 1.15f, Scl.scl(4f));
+                    Lines.stroke(1.2f);
+                    Draw.color(COL_AMBER, 0.90f * parentAlpha);
+                    Lines.poly(px, py, 4, Scl.scl(4.2f), 45f);
+                }
             }
+
             Lines.stroke(1.4f);
-            Draw.color(COL_OK, 0.92f * parentAlpha);
-            float cr = Scl.scl(7.5f);
-            Lines.line(mx - cr, my, mx + cr, my);
-            Lines.line(mx, my - cr, mx, my + cr);
-            Lines.circle(mx, my, Scl.scl(4.5f));
+            Draw.color(COL_OK, 0.95f * parentAlpha);
+            float cr = Scl.scl(8f);
+            Lines.line(sx - cr, sy, sx + cr, sy);
+            Lines.line(sx, sy - cr, sx, sy + cr);
+            Lines.circle(sx, sy, Scl.scl(4.5f));
+            Draw.color(Color.white, 0.92f * parentAlpha);
+            Fill.circle(sx, sy, Scl.scl(1.5f));
         }
 
         /** 叠加同队其他已武装排程控制台的预告走廊与目标准星（琥珀虚线，便于多台协同 TOT 齐射） */
         private void drawOtherScheduledPreviews(float worldW, float worldH) {
-            if (Groups.build == null) return;
-            for (Building b : Groups.build) {
-                if (!(b instanceof SatelliteConsole.SatelliteConsoleBuild other)
-                        || other == console || other.team != team
-                        || !other.scheduleActive || !other.planHasTarget) continue;
+            Seq<SatelliteConsole.SatelliteConsoleBuild> consoles = SatelliteConsole.allConsoles(team);
+            for (int i = 0; i < consoles.size; i++) {
+                SatelliteConsole.SatelliteConsoleBuild other = consoles.get(i);
+                if (other == console || !other.scheduleActive || !other.planHasTarget) continue;
                 int orb = other.scheduleOrbit;
                 float tx = toRadarX(other.planTargetX, worldW);
                 float ty = toRadarY(other.planTargetY, worldH);
@@ -2790,7 +3217,7 @@ public class SatelliteConsoleDialog extends BaseDialog {
             }
             float mx = x + hoverLocalX;
             float my = y + hoverLocalY;
-            if (mx < mapX || mx > mapX + mapW || my < mapY || my > mapY + mapH) return;
+            if (!isInsideView(mx, my)) return;
 
             float qwx = ((mx - mapX) / mapW) * worldW;
             float qwy = ((my - mapY) / mapH) * worldH;

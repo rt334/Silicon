@@ -33,6 +33,7 @@ public class PowerSource extends mindustry.world.blocks.sandbox.PowerSource {
          */
         @Override
         public float getPowerProduction() {
+            if (!enabled || power == null || power.graph == null) return 0f;
             int i = 0;
             // Check if connected to any PowerVoid blocks.
             // 按有效 size 迭代:背板数组 items 的尾部含空槽(容量>size),
@@ -46,8 +47,7 @@ public class PowerSource extends mindustry.world.blocks.sandbox.PowerSource {
                     i++;
                 }
             }
-            // Return power production based on enabled state
-            return enabled && i > 0 ? powerProduction / i / 60 : 0f;
+            return i > 0 ? powerProduction / i / 60f : 0f;
         }
     }
 }

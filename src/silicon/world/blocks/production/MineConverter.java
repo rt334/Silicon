@@ -57,6 +57,9 @@ public class MineConverter extends FrameBlock {
     private static MineConverter instance;
     private static boolean costsSynced = false; // true once authoritative costs arrived from the server
     private static boolean networkingInitialized, clientHandlerRegistered, serverHandlerRegistered;
+    private static final ObjectFloatMap<String> costsReqCooldowns = new ObjectFloatMap<>();
+    private static final float COSTS_REQ_COOLDOWN_TICKS = 60f;
+    private static byte[] cachedCostsPayload = null;
 
     public static final String costsPacket = "silicon-mine-converter-costs";
     public static final String costsRequestPacket = "silicon-mine-converter-costs-request";
@@ -108,7 +111,17 @@ public class MineConverter extends FrameBlock {
     private static void registerServerHandler() {
         if (serverHandlerRegistered) return;
         serverHandlerRegistered = true;
-        netServer.addBinaryPacketHandler(costsRequestPacket, (player, data) -> sendCostsTo(player));
+        netServer.addBinaryPacketHandler(costsRequestPacket, (player, data) -> {
+            if (player == null) return;
+            if (costsReqCooldowns.size > 256) costsReqCooldowns.clear();
+            String key = player.uuid();
+            if (key == null || key.isEmpty()) key = String.valueOf(player.id);
+            float now = Time.time;
+            float last = costsReqCooldowns.get(key, Float.NEGATIVE_INFINITY);
+            if (now >= last && now - last < COSTS_REQ_COOLDOWN_TICKS) return;
+            costsReqCooldowns.put(key, now);
+            sendCostsTo(player);
+        });
     }
 
     private static void registerClientHandler() {
@@ -150,6 +163,8 @@ public class MineConverter extends FrameBlock {
             instance.scaled.clear();
         }
         costs.clear();
+        cachedCostsPayload = null;
+        costsReqCooldowns.clear();
         lastCostsWorldChange = -1;
         lastRecountTime = -RECOUNT_INTERVAL;
         costsDirty = true;
@@ -245,6 +260,7 @@ public class MineConverter extends FrameBlock {
             }
         }
         rebuildScaled();
+        cachedCostsPayload = null;
         boolean changed = !oldCosts.equals(costs);
         if (changed) SiliconLog.info("Recount the number of minerals");
         return changed;
@@ -335,7 +351,7 @@ public class MineConverter extends FrameBlock {
     /** Sends the current world costs to every connected client (server side only). */
     public static void broadcastCosts() {
         if (!net.server()) return;
-        byte[] data = serializeCosts();
+        byte[] data = getSerializedCosts();
         for (Player p : Groups.player) {
             if (p.con != null) Call.clientBinaryPacketReliable(p.con, costsPacket, data);
         }
@@ -348,8 +364,17 @@ public class MineConverter extends FrameBlock {
             instance.countWorldCosts(true);
         }
         if (p.con != null) {
-            Call.clientBinaryPacketReliable(p.con, costsPacket, serializeCosts());
+            Call.clientBinaryPacketReliable(p.con, costsPacket, getSerializedCosts());
         }
+    }
+
+    private static byte[] getSerializedCosts() {
+        byte[] cached = cachedCostsPayload;
+        if (cached == null) {
+            cached = serializeCosts();
+            cachedCostsPayload = cached;
+        }
+        return cached;
     }
 
     public class MineConverterBuild extends FrameBuild {

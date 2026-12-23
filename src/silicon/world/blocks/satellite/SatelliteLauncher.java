@@ -9,6 +9,7 @@ import arc.scene.Element;
 import arc.scene.ui.Image;
 import arc.scene.ui.Label;
 import arc.scene.ui.layout.Table;
+import arc.struct.ObjectMap;
 import arc.struct.Seq;
 import arc.util.Time;
 import arc.util.io.Reads;
@@ -18,6 +19,7 @@ import mindustry.entities.Effect;
 import java.util.Locale;
 import mindustry.content.Items;
 import mindustry.content.Liquids;
+import mindustry.game.Team;
 import mindustry.gen.Building;
 import mindustry.gen.Groups;
 import mindustry.graphics.Drawf;
@@ -114,6 +116,42 @@ public class SatelliteLauncher extends Block {
     /** 将越界或已废弃的编号（如旧版测试卫星 1）归一化为信号卫星，避免配置/快照/读档落入无效档位 */
     public static int normalizeType(int type) {
         return isValidType(type) ? type : TYPE_SIGNAL;
+    }
+
+    /** 每队卫星发射中枢缓存（建筑增删/换队/世界加载时失效重建，避免高频扫描全图 Groups.build） */
+    private static final ObjectMap<Team, Seq<SatelliteLauncherBuild>> launcherCache = new ObjectMap<>();
+    private static final Seq<SatelliteLauncherBuild> EMPTY_LAUNCHERS = new Seq<>(0);
+    private static boolean cacheDirty = true;
+
+    public static void markDirty() {
+        cacheDirty = true;
+    }
+
+    private static void rebuildCache() {
+        if (!cacheDirty) return;
+        cacheDirty = false;
+        launcherCache.clear();
+        if (Groups.build == null) return;
+        for (Building b : Groups.build) {
+            if (b instanceof SatelliteLauncherBuild lb && !lb.removed) {
+                launcherCache.get(lb.team, Seq::new).add(lb);
+            }
+        }
+    }
+
+    /** 某队全部存活卫星发射中枢（零分配只读视图；自愈剔除已移除/换队实例） */
+    public static Seq<SatelliteLauncherBuild> allLaunchers(Team team) {
+        if (team == null) return EMPTY_LAUNCHERS;
+        rebuildCache();
+        Seq<SatelliteLauncherBuild> list = launcherCache.get(team);
+        if (list == null) return EMPTY_LAUNCHERS;
+        for (int i = list.size - 1; i >= 0; i--) {
+            SatelliteLauncherBuild lb = list.get(i);
+            if (lb.removed || !lb.isValid() || lb.team != team) {
+                list.remove(i);
+            }
+        }
+        return list;
     }
 
     /** 离子炮卫星的生产材料：硅与钍打底，再叠塑钢与巨浪——它是武器，门槛要压住 */
@@ -251,6 +289,8 @@ public class SatelliteLauncher extends Block {
         /** 本次发射动画对应的卫星种类与轨道（纯客户端表现字段，不落存档） */
         public int launchType = TYPE_SIGNAL;
         public int launchOrbit = SatelliteConsole.ORBIT_LEO;
+        /** 是否已进入拆除流程（onRemoved 置位）：避免拆除瞬间触发缓存重建时回流 */
+        public boolean removed = false;
 
         /** 启动五阶段发射特效并触发近场震屏（单机/主机/客机统一入口） */
         public void triggerLaunchAnim(int type, int orbit) {
@@ -286,7 +326,7 @@ public class SatelliteLauncher extends Block {
             // 发包走这里——若不拦截,发一条 "10000|0|1" 即可在主机上凭空造出跳过全部
             // 材料与充电的"已就绪"卫星。快照只允许 服务器下发→客机应用 单向流动:
             // 服务器侧(含主机自身本地回环)一律忽略,权威值本来就在服务器字段里。
-            if (Vars.net.server()) return;
+            if (Vars.net != null && Vars.net.server()) return;
             try {
                 String[] p = s.split("\\" + SNAP_SEP, -1);
                 if (p.length != 3 && p.length != 4) return;
@@ -312,7 +352,7 @@ public class SatelliteLauncher extends Block {
             // 敌队客户端不再收到我方中枢电量/进度明文）。客机 updateTile 照常运行(v159 Logic.java
             // 的 Groups.build.update 不排除 net.client()),客机进入本分支但 net.server() 为假不会发送;
             // 即便伪造 tileConfig 顶到服务器,applySnapshot 的服务端守卫也会拦截
-            if (Vars.net.server() && ++snapshotTimer >= SNAPSHOT_INTERVAL) {
+            if (Vars.net != null && Vars.net.server() && ++snapshotTimer >= SNAPSHOT_INTERVAL) {
                 snapshotTimer = 0;
                 silicon.util.NetSync.sendTeamConfig(this, snapshot());
             }
@@ -347,12 +387,12 @@ public class SatelliteLauncher extends Block {
                 String typeKey = lockedType == TYPE_ION
                         ? "block.silicon-satellite-launcher.type.ion"
                         : "block.silicon-satellite-launcher.type.signal";
-                // 生产完成提示属于队内私有情报：仅在本地玩家同队（或单机无玩家上下文）时弹出，避免泄露敌方产星时机
-                if (!Vars.headless && (Vars.player == null || Vars.player.team() == team)) {
+                // 生产完成提示属于队内私有情报：权威端按队投递（.team(team)），由 MessageSync 定向同步给本队客机（兼容无头专用服，不泄露给敌队）
+                if (!Vars.net.active() || SatelliteManager.isAuthority()) {
                     MessageSystem.instance.post(MessageSystem.info(
                             Core.bundle.get("block.silicon-satellite-launcher.complete.title"),
                             Core.bundle.format("block.silicon-satellite-launcher.complete",
-                                    Core.bundle.get(typeKey)), 8f));
+                                    Core.bundle.get(typeKey)), 8f).team(team));
                 }
                 register();
             }
@@ -429,14 +469,28 @@ public class SatelliteLauncher extends Block {
         }
 
         @Override
+        public void placed() {
+            super.placed();
+            removed = false;
+            markDirty();
+        }
+
+        @Override
         public void onProximityAdded() {
             super.onProximityAdded();
+            removed = false;
+            markDirty();
             // 读档恢复：已生产完成的中枢重新登记
             if (produced) register();
         }
 
         @Override
         public void onRemoved() {
+            removed = true;
+            for (Seq<SatelliteLauncherBuild> list : launcherCache.values()) {
+                list.remove(this, true);
+            }
+            markDirty();
             super.onRemoved();
             unregister();
         }
@@ -448,6 +502,7 @@ public class SatelliteLauncher extends Block {
             unregister();
             displayOrbit = -1;
             super.changeTeam(next);
+            markDirty();
             if (produced) register();
         }
 
@@ -635,8 +690,9 @@ public class SatelliteLauncher extends Block {
         /** 查找绑定本中枢的唯一卫星控制台（与控制台侧 boundHub 判定对称），同时刷新石油显示轨道 */
         public SatelliteConsole.SatelliteConsoleBuild findBoundConsole() {
             displayOrbit = -1;
-            for (Building b : Groups.build) {
-                if (!(b instanceof SatelliteConsole.SatelliteConsoleBuild cb) || cb.team != team) continue;
+            Seq<SatelliteConsole.SatelliteConsoleBuild> consoles = SatelliteConsole.allConsoles(team);
+            for (int i = 0; i < consoles.size; i++) {
+                SatelliteConsole.SatelliteConsoleBuild cb = consoles.get(i);
                 String sig = cb.selectedSignal;
                 if (sig == null || sig.isEmpty()) continue;
                 if (!SignalChannel.inSignalRange(team, sig, cb.x, cb.y)) continue;
@@ -702,6 +758,9 @@ public class SatelliteLauncher extends Block {
                 produced = read.bool();
                 battery = read.f();
             }
+            float maxProd = produceTime(produced || progress > 0f ? lockedType : selectedType);
+            progress = Float.isFinite(progress) ? Mathf.clamp(progress, 0f, maxProd) : 0f;
+            battery = Float.isFinite(battery) ? Mathf.clamp(battery, 0f, LAUNCH_POWER) : 0f;
         }
     }
 }

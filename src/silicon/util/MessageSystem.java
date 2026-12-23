@@ -293,14 +293,20 @@ public class MessageSystem {
         }
     }
 
-    /** 把数据裁剪到不超过上限：逐条从底部（最旧）剔除，并即时通知视图。持续型消息不参与剔除（由消息源控制生命周期）。 */
+    /** 把瞬时消息裁剪到不超过上限：逐条从底部（最旧）剔除，并即时通知视图。持续型消息不占瞬时上限、也不参与剔除。 */
     private void trimOverflow() {
-        while (data.size > maxMessagesSetting()) {
+        int max = maxMessagesSetting();
+        int transientCount = 0;
+        for (int i = 0; i < data.size; i++) {
+            if (data.get(i).type != MessageType.PERSISTENT) transientCount++;
+        }
+        while (transientCount > max) {
             // 从底部向上找非持续型消息剔除；若全是持续型则停止（它们不被上限约束）
             int idx = data.size - 1;
             while (idx >= 0 && data.get(idx).type == MessageType.PERSISTENT) idx--;
             if (idx < 0) return;
             Message removed = data.remove(idx);
+            transientCount--;
             for (Listener l : listeners) l.messageTrimmed(removed, idx);
         }
     }
@@ -609,6 +615,7 @@ public class MessageSystem {
          * 传入色的透明度即气泡底色透明度；若需再单独微调覆盖层，可随后调用 {@link #overlayColor(Color)} 覆盖。
          */
         public Message background(Color c) {
+            if (c == null) return this;
             this.bubbleColor = c;
             this.overlayColor = c; // 覆盖层自动采用气泡颜色
             this.background = tint(c.r, c.g, c.b, c.a);
@@ -687,8 +694,9 @@ public class MessageSystem {
         }
     }
 
-    /** 用染色 whiteui 生成指定 RGBA 的纯色底条（程序绘制，不依赖贴图）。 */
+    /** 用染色 whiteui 生成指定 RGBA 的纯色底条（程序绘制，不依赖贴图；无头服务器 Tex.whiteui 为 null 时返回 null）。 */
     private static Drawable tint(float r, float g, float b, float a) {
+        if (Tex.whiteui == null) return null;
         return ((arc.scene.style.TextureRegionDrawable) Tex.whiteui).tint(new Color(r, g, b, a));
     }
 }

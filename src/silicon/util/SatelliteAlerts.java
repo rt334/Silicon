@@ -2,17 +2,21 @@ package silicon.util;
 
 import arc.Core;
 import arc.graphics.Color;
-import arc.struct.LongMap;
 import arc.struct.IntFloatMap;
+import arc.struct.LongMap;
+import arc.struct.LongSeq;
 import arc.struct.Seq;
 import mindustry.Vars;
 import mindustry.game.Team;
+import mindustry.gen.Groups;
 import mindustry.gen.Icon;
+import mindustry.gen.Player;
 import mindustry.gen.Tex;
 import mindustry.gen.Unit;
 import silicon.content.SatelliteUnits;
 import silicon.ui.SatelliteUiTheme;
 import silicon.world.blocks.satellite.SatelliteConsole;
+import silicon.world.blocks.satellite.SatelliteLauncher;
 
 /**
  * 轨道战术告警节流中心：
@@ -36,6 +40,16 @@ public final class SatelliteAlerts {
     private static final LongMap<Float> lastLoicAlert = new LongMap<>();
     /** unitId -> 上次触发友方卫星受击告警的时刻（tick） */
     private static final IntFloatMap lastDamageAlert = new IntFloatMap();
+    /** 清理 lastLoicAlert 时的复用键缓冲（LongMap 迭代中不可直接 remove） */
+    private static final LongSeq forgetKeys = new LongSeq();
+    /** 发射告警时复用敌方队伍去重表，避免临时分配 */
+    private static final Seq<Team> notifiedEnemyTeams = new Seq<>();
+    private static final Color HEADLESS_BG_EMERGENCY = new Color(0.85f, 0.22f, 0.22f, 0.9f);
+    private static final Color HEADLESS_BG_WARNING = new Color(0.92f, 0.72f, 0.18f, 0.9f);
+    private static final Color HEADLESS_BG_INFO = new Color(0.20f, 0.56f, 0.86f, 0.9f);
+    private static final int LEVEL_INFO = 0;
+    private static final int LEVEL_WARNING = 1;
+    private static final int LEVEL_EMERGENCY = 2;
 
     /** 诊断/测试用计数器：本局累计发出的敌方 LOIC 告警数与友方受击告警数 */
     private static int loicAlertCount = 0;
@@ -52,9 +66,22 @@ public final class SatelliteAlerts {
         damageAlertCount = 0;
     }
 
-    /** 卫星坠毁时清理该单位的冷却记录 */
+    /** 卫星坠毁时清理该单位在受击冷却表与敌方 LOIC 告警表中的全部记录 */
     public static void forgetUnit(int unitId) {
         lastDamageAlert.remove(unitId, -1f);
+        if (lastLoicAlert.size > 0) {
+            long targetLow = unitId & 0xffffffffL;
+            forgetKeys.clear();
+            for (LongMap.Entry<Float> e : lastLoicAlert) {
+                if ((e.key & 0xffffffffL) == targetLow) {
+                    forgetKeys.add(e.key);
+                }
+            }
+            for (int i = 0; i < forgetKeys.size; i++) {
+                lastLoicAlert.remove(forgetKeys.get(i));
+            }
+            forgetKeys.clear();
+        }
     }
 
     public static int loicAlertCount() {
@@ -83,7 +110,7 @@ public final class SatelliteAlerts {
 
             long key = (((long) viewerTeam.id) << 32) | (u.id & 0xffffffffL);
             Float prev = lastLoicAlert.get(key);
-            if (prev != null && now - prev < LOIC_ALERT_COOLDOWN) continue;
+            if (prev != null && now >= prev && now - prev < LOIC_ALERT_COOLDOWN) continue;
 
             lastLoicAlert.put(key, now);
             loicAlertCount++;
@@ -94,9 +121,59 @@ public final class SatelliteAlerts {
             String content = bundleFormat("satellite.alert.hostileLoic.body",
                     "探测到 {0} 轨道离子炮 ({1}, {2})",
                     u.team.localized(), (int) (wx / 8f), (int) (wy / 8f));
-            postAlert(viewerTeam, true, title, content, wx, wy, 16f);
+            postAlert(viewerTeam, LEVEL_EMERGENCY, title, content, wx, wy, true, 16f);
         }
         return emitted;
+    }
+
+    /**
+     * 卫星发射成功时按阵营定向推送消息面板通知：
+     * <ul>
+     *   <li><b>己方队伍</b>：推送含卫星类型、目标轨道与发射井坐标的入轨通知（客户端可点击跳转视角）；</li>
+     *   <li><b>敌方各在场队伍</b>：仅推送迷雾告警（“探测到某队轨道发射活动”），绝不暴露卫星类型、轨道或坐标。</li>
+     * </ul>
+     */
+    public static void onSatelliteLaunched(Team launchTeam, int type, int orbit, float wx, float wy) {
+        if (launchTeam == null || !SatelliteManager.isAuthority()) return;
+
+        String typeName = type == SatelliteLauncher.TYPE_ION
+                ? bundleGet("block.silicon-satellite-console.type.short.ion", "LOIC")
+                : bundleGet("block.silicon-satellite-console.type.short.signal", "SAT");
+        String orbitName = Core.bundle != null ? SatelliteConsole.orbitName(orbit) : SatelliteConsole.orbitKeyShort(orbit);
+
+        String friendlyTitle = bundleGet("satellite.alert.launch.friendly.title", "己方卫星入轨");
+        String friendlyBody = bundleFormat("satellite.alert.launch.friendly.body",
+                "已向 {1} 发射 {0} ({2}, {3})",
+                typeName, orbitName, (int) (wx / 8f), (int) (wy / 8f));
+        postAlert(launchTeam, LEVEL_INFO, friendlyTitle, friendlyBody, wx, wy, true, 10f);
+
+        notifiedEnemyTeams.clear();
+        if (Groups.player != null) {
+            for (Player p : Groups.player) {
+                if (p == null) continue;
+                Team pt = p.team();
+                if (pt != null && pt != launchTeam && pt != Team.derelict && !notifiedEnemyTeams.contains(pt)) {
+                    notifiedEnemyTeams.add(pt);
+                }
+            }
+        }
+        if (Vars.player != null) {
+            Team lt = Vars.player.team();
+            if (lt != null && lt != launchTeam && lt != Team.derelict && !notifiedEnemyTeams.contains(lt)) {
+                notifiedEnemyTeams.add(lt);
+            }
+        }
+
+        if (notifiedEnemyTeams.size > 0) {
+            String teamName = bundleGet("team." + launchTeam.name + ".name", launchTeam.name);
+            String hostileTitle = bundleGet("satellite.alert.launch.hostile.title", "敌方轨道发射");
+            String hostileBody = bundleFormat("satellite.alert.launch.hostile.body",
+                    "探测到 {0} 队轨道发射活动", teamName);
+            for (int i = 0; i < notifiedEnemyTeams.size; i++) {
+                postAlert(notifiedEnemyTeams.get(i), LEVEL_WARNING, hostileTitle, hostileBody, 0f, 0f, false, 12f);
+            }
+            notifiedEnemyTeams.clear();
+        }
     }
 
     /**
@@ -110,7 +187,7 @@ public final class SatelliteAlerts {
         if (!SatelliteUnits.isSatellite(sat)) return false;
 
         float prev = lastDamageAlert.get(sat.id, Float.NEGATIVE_INFINITY);
-        if (now - prev < DAMAGE_ALERT_COOLDOWN) return false;
+        if (now >= prev && now - prev < DAMAGE_ALERT_COOLDOWN) return false;
 
         lastDamageAlert.put(sat.id, now);
         damageAlertCount++;
@@ -127,7 +204,7 @@ public final class SatelliteAlerts {
         String content = bundleFormat("satellite.alert.damaged.body",
                 "[{0}] {1} 受到攻击，剩余耐久 {2}% ({3}, {4})",
                 orbitTag, typeName, hpPct, (int) (wx / 8f), (int) (wy / 8f));
-        postAlert(sat.team, false, title, content, wx, wy, 12f);
+        postAlert(sat.team, LEVEL_WARNING, title, content, wx, wy, true, 12f);
         return true;
     }
 
@@ -135,31 +212,42 @@ public final class SatelliteAlerts {
      * 向 {@link MessageSystem} 投递告警消息。
      * 兼容单机、房主、专用无头服务器（{@code Tex.whiteui == null}）与无 UI 单元测试。
      */
-    private static void postAlert(Team targetTeam, boolean emergency, String title, String content,
-                                  float wx, float wy, float lifeSeconds) {
+    private static void postAlert(Team targetTeam, int level, String title, String content,
+                                  float wx, float wy, boolean canPan, float lifeSeconds) {
         if (targetTeam == null) return;
         // 裸单测环境可能未初始化 Core.settings，避免 MessageSystem.trimOverflow 空指针
         if (Core.settings == null) return;
 
         MessageSystem.Message msg;
         if (Tex.whiteui != null) {
-            msg = emergency
-                    ? MessageSystem.emergency(title, content, lifeSeconds)
-                    : MessageSystem.warning(title, content, lifeSeconds);
+            if (level == LEVEL_EMERGENCY) {
+                msg = MessageSystem.emergency(title, content, lifeSeconds);
+            } else if (level == LEVEL_WARNING) {
+                msg = MessageSystem.warning(title, content, lifeSeconds);
+            } else {
+                msg = MessageSystem.info(title, content, lifeSeconds);
+            }
         } else {
             // 专用无头服务器：不调用 background(Color)（避免触碰 null 的 Tex.whiteui），
             // 直接写颜色字段，MessageSync 序列化发给在线客户端后由客户端本地着底色。
-            Color bg = emergency ? new Color(0.85f, 0.22f, 0.22f, 0.9f) : new Color(0.92f, 0.72f, 0.18f, 0.9f);
+            Color bg = level == LEVEL_EMERGENCY ? HEADLESS_BG_EMERGENCY
+                    : (level == LEVEL_WARNING ? HEADLESS_BG_WARNING : HEADLESS_BG_INFO);
+            MessageSystem.Priority prio = level == LEVEL_EMERGENCY ? MessageSystem.Priority.HIGH
+                    : (level == LEVEL_WARNING ? MessageSystem.Priority.MEDIUM : MessageSystem.Priority.LOW);
             msg = MessageSystem.newMessage(title, content)
-                    .priority(emergency ? MessageSystem.Priority.HIGH : MessageSystem.Priority.MEDIUM)
+                    .priority(prio)
                     .titleColor(Color.white)
                     .life(lifeSeconds);
             msg.bubbleColor = bg;
             msg.overlayColor = bg;
-            if (Icon.warning != null) msg.icon(Icon.warning);
+            if (level == LEVEL_INFO) {
+                if (Icon.info != null) msg.icon(Icon.info);
+            } else if (Icon.warning != null) {
+                msg.icon(Icon.warning);
+            }
         }
         msg.team(targetTeam);
-        if (!Vars.headless) {
+        if (canPan && !Vars.headless) {
             msg.onClick(() -> SatelliteUiTheme.panToWorld(wx, wy));
         }
         MessageSystem.instance.post(msg);

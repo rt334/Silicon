@@ -6,6 +6,8 @@ import arc.graphics.g2d.Draw;
 import arc.graphics.g2d.Fill;
 import arc.math.Angles;
 import arc.math.Mathf;
+import arc.struct.IntSeq;
+import arc.struct.IntSet;
 import arc.struct.ObjectIntMap;
 import arc.struct.ObjectMap;
 import arc.struct.Seq;
@@ -431,11 +433,9 @@ public class SatelliteManager {
                 // 所有击落来源统一从 UnitDestroyEvent 进入这里，避免只在某个攻击器的 shoot() 里播报而漏报。
                 if (isAuthority()) {
                     String name = unit.type == null ? "Satellite" : unit.type.localizedName;
-                    if (!Vars.headless) {
-                        MessageSystem.instance.post(MessageSystem.info(
-                                Core.bundle.get("satellite.destroyed.title"),
-                                Core.bundle.format("satellite.destroyed", name), 8f));
-                    }
+                    MessageSystem.instance.post(MessageSystem.info(
+                            Core.bundle.get("satellite.destroyed.title"),
+                            Core.bundle.format("satellite.destroyed", name), 8f).global(true));
                     Call.sendMessage(Core.bundle.format("satellite.destroyed", name));
                 }
                 list.remove(r);
@@ -443,9 +443,10 @@ public class SatelliteManager {
                 broadcastState(team);
             }
         }
-        // 状态表按 unitId 键，名册除名之后必须一并释放，否则已销毁的 LOIC 记录会永久累积
+        // 状态表按 unitId 键，名册除名之后必须一并释放，否则已销毁的 LOIC/告警/敌情轨迹会永久累积
         LoicWeapon.forget(unit.id);
         SatelliteAlerts.forgetUnit(unit.id);
+        SatelliteIntel.forgetUnit(unit.id);
     }
 
     /** 某队伍在轨卫星总数（存活名册条数；可被击落，随击落下降） */
@@ -1127,24 +1128,43 @@ public class SatelliteManager {
         }
     }
 
+    /** periodicBroadcastAll 复用队伍去重缓冲，避免每 0.5 秒分配临时 Seq */
+    private static final Seq<Team> broadcastSeenTeams = new Seq<>();
+    /** applyState 客机清理已消失 ION 状态时的复用缓冲 */
+    private static final IntSeq applyPrevIonIds = new IntSeq();
+    private static final IntSet applyCurIonIds = new IntSet();
+
     /** 权威端周期广播所有在场队伍的卫星状态 */
     public static void periodicBroadcastAll() {
-        if (!Vars.net.server()) return;
-        Seq<Team> seen = new Seq<>();
+        if (Vars.net == null || !Vars.net.server() || Groups.player == null) return;
+        broadcastSeenTeams.clear();
         for (Player p : Groups.player) {
-            if (p.con == null || seen.contains(p.team())) continue;
-            seen.add(p.team());
+            if (p.con == null || broadcastSeenTeams.contains(p.team())) continue;
+            broadcastSeenTeams.add(p.team());
             broadcastState(p.team());
         }
+        broadcastSeenTeams.clear();
     }
 
     /** 客户端应用主机广播的某队卫星状态（镜像；兼容 v3~v6 字段段数） */
     public static void applyState(String data) {
+        if (data == null || data.isEmpty()) return;
         String[] parts = data.split("\\" + SEP, -1);
         if (parts.length != 6) return;
         try {
-            Team team = Team.get(Integer.parseInt(parts[0]));
+            int teamId = Integer.parseInt(parts[0]);
+            if (teamId < 0 || teamId >= Team.all.length) return;
+            Team team = Team.get(teamId);
+            if (team == null) return;
             Seq<SatelliteRecord> list = satRecords.get(team, Seq::new);
+            applyPrevIonIds.clear();
+            applyCurIonIds.clear();
+            for (int i = 0; i < list.size; i++) {
+                SatelliteRecord old = list.get(i);
+                if (old.type == SatelliteLauncher.TYPE_ION) {
+                    applyPrevIonIds.add(old.unitId);
+                }
+            }
             list.clear();
             if (!parts[2].isEmpty()) {
                 for (String entry : parts[2].split(";")) {
@@ -1154,9 +1174,10 @@ public class SatelliteManager {
                     r.unitId = Integer.parseInt(f[0]);
                     r.code = f[1].isEmpty() ? null : f[1];
                     r.channel = Integer.parseInt(f[2]);
-                    r.orbit = Integer.parseInt(f[3]);
-                    r.type = Integer.parseInt(f[4]);
-                    r.phase = Float.intBitsToFloat(Integer.parseInt(f[5]));
+                    r.orbit = Mathf.clamp(Integer.parseInt(f[3]), SatelliteConsole.ORBIT_LEO, SatelliteConsole.ORBIT_SSO);
+                    r.type = SatelliteLauncher.normalizeType(Integer.parseInt(f[4]));
+                    float phase = Float.intBitsToFloat(Integer.parseInt(f[5]));
+                    r.phase = Float.isFinite(phase) ? phase : 0f;
                     if (f.length >= 9) {
                         float ammo = Float.intBitsToFloat(Integer.parseInt(f[6]));
                         r.loicAmmo = Float.isFinite(ammo) ? ammo : 5f;
@@ -1197,6 +1218,7 @@ public class SatelliteManager {
                     }
                     list.add(r);
                     if (r.type == SatelliteLauncher.TYPE_ION) {
+                        applyCurIonIds.add(r.unitId);
                         LoicWeapon.State s = LoicWeapon.state(r.unitId);
                         s.ammo = r.loicAmmo;
                         s.autoFire = r.loicAutoFire;
@@ -1214,10 +1236,20 @@ public class SatelliteManager {
                     }
                 }
             }
+            for (int i = 0; i < applyPrevIonIds.size; i++) {
+                int oldId = applyPrevIonIds.get(i);
+                if (!applyCurIonIds.contains(oldId)) {
+                    LoicWeapon.forget(oldId);
+                }
+            }
+            applyPrevIonIds.clear();
+            applyCurIonIds.clear();
             readyMirror.put(team, Integer.parseInt(parts[3]));
             readyTypeMirror.put(team, Integer.parseInt(parts[4]));
             producingTypeMirror.put(team, Integer.parseInt(parts[5]));
         } catch (NumberFormatException ignored) {
+            applyPrevIonIds.clear();
+            applyCurIonIds.clear();
         }
     }
 
@@ -1226,9 +1258,10 @@ public class SatelliteManager {
     public static Seq<SatelliteLauncher.SatelliteLauncherBuild> hubsInSignal(Team team, String signal) {
         Seq<SatelliteLauncher.SatelliteLauncherBuild> out = new Seq<>();
         if (signal == null || signal.isEmpty()) return out;
-        for (Building b : Groups.build) {
-            if (b instanceof SatelliteLauncher.SatelliteLauncherBuild lb && lb.team == team
-                    && SignalChannel.inGroundSignalRange(team, signal, lb.x, lb.y)) {
+        Seq<SatelliteLauncher.SatelliteLauncherBuild> launchers = SatelliteLauncher.allLaunchers(team);
+        for (int i = 0; i < launchers.size; i++) {
+            SatelliteLauncher.SatelliteLauncherBuild lb = launchers.get(i);
+            if (SignalChannel.inGroundSignalRange(team, signal, lb.x, lb.y)) {
                 out.add(lb);
             }
         }
@@ -1239,9 +1272,10 @@ public class SatelliteManager {
     public static int consolesInSignal(Team team, String signal) {
         int n = 0;
         if (signal == null || signal.isEmpty()) return 0;
-        for (Building b : Groups.build) {
-            if (b instanceof SatelliteConsole.SatelliteConsoleBuild cb && cb.team == team
-                    && SignalChannel.inGroundSignalRange(team, signal, cb.x, cb.y)) {
+        Seq<SatelliteConsole.SatelliteConsoleBuild> consoles = SatelliteConsole.allConsoles(team);
+        for (int i = 0; i < consoles.size; i++) {
+            SatelliteConsole.SatelliteConsoleBuild cb = consoles.get(i);
+            if (SignalChannel.inGroundSignalRange(team, signal, cb.x, cb.y)) {
                 n++;
             }
         }
@@ -1478,8 +1512,16 @@ public class SatelliteManager {
             case SatelliteLauncher.TYPE_ION: typeKey = "block.silicon-satellite-console.type.short.ion"; break;
             default: typeKey = "block.silicon-satellite-console.type.short.signal"; break;
         }
-        Call.sendMessage(Core.bundle.format("satellite.launch.message", teamName,
-                Core.bundle.get(typeKey), SatelliteConsole.orbitName(orbit)));
+        String friendlyMsg = Core.bundle.format("satellite.launch.message", teamName,
+                Core.bundle.get(typeKey), SatelliteConsole.orbitName(orbit));
+        String hostileMsg = Core.bundle.format("satellite.launch.hostile.message", teamName);
+        if (Groups.player != null) {
+            for (Player p : Groups.player) {
+                if (p == null) continue;
+                p.sendMessage(p.team() == team ? friendlyMsg : hostileMsg);
+            }
+        }
+        SatelliteAlerts.onSatelliteLaunched(team, type, orbit, launcher.x, launcher.y);
         broadcastState(team);
         return LAUNCH_OK;
     }

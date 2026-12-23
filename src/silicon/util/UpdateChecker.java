@@ -8,13 +8,14 @@ import arc.scene.event.InputListener;
 import arc.scene.ui.TextButton;
 import arc.scene.ui.layout.Table;
 import arc.util.Http;
+import arc.util.OS;
 import mindustry.game.EventType;
-import mindustry.gen.Icon;
 import mindustry.gen.Tex;
 import mindustry.graphics.Pal;
 import mindustry.ui.Styles;
 import mindustry.Vars;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
@@ -112,6 +113,7 @@ public class UpdateChecker {
             downloadDone = false;
             downloadFailed = false;
             dialogShown = false;
+            dialogDismissed = false;
         }
         SiliconLog.info("Checking for updates...");
         checkFrom(0, force, false);
@@ -486,10 +488,11 @@ public class UpdateChecker {
                 return;
             }
             boolean ok = false;
+            arc.files.Fi tmp = null;
             try {
                 var dir = Vars.modDirectory;
                 // ① 先落临时文件并校验字节数—— mods 目录此刻仍未被破坏
-                var tmp = dir.child("Silicon.jar.part");
+                tmp = dir.child("Silicon.jar.part");
                 tmp.writeBytes(data, false);
                 if (tmp.length() != data.length) throw new Exception("temp size mismatch");
                 // ② 只删除本模组的 jar：精确名 Silicon.jar，或 release 资产命名（Silicon-<版本>.jar），
@@ -500,12 +503,23 @@ public class UpdateChecker {
                         f.delete();
                     }
                 }
-                // ③ 同目录 rename 落位（近乎原子;失败则回写直写并再校验）
+                // ③ 同目录 rename 落位（近乎原子；失败则回写直写并再校验）
                 var target = dir.child("Silicon.jar");
-                tmp.moveTo(target);
+                try {
+                    tmp.moveTo(target);
+                } catch (Exception moveErr) {
+                    SiliconLog.info("Update rename failed, fallback to direct write: " + moveErr);
+                    target.writeBytes(data, false);
+                }
                 ok = target.length() == data.length;
             } catch (Exception e) {
                 SiliconLog.info("Update install failed: " + e);
+            } finally {
+                // 无论成功或失败（如 Windows 文件锁导致 moveTo 失败），清理残留 .part 临时文件
+                try {
+                    if (tmp != null && tmp.exists()) tmp.delete();
+                } catch (Exception ignored) {
+                }
             }
             if (ok) {
                 downloading = false;
@@ -546,10 +560,17 @@ public class UpdateChecker {
             java.util.zip.ZipEntry e;
             while ((e = zin.getNextEntry()) != null) {
                 if ("mod.hjson".equals(e.getName())) {
-                    byte[] buf = new byte[8192];
-                    int n = zin.read(buf);
-                    if (n <= 0) return null;
-                    String text = new String(buf, 0, n, java.nio.charset.StandardCharsets.UTF_8);
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream(1024);
+                    byte[] chunk = new byte[2048];
+                    int r;
+                    int total = 0;
+                    while ((r = zin.read(chunk)) != -1) {
+                        baos.write(chunk, 0, r);
+                        total += r;
+                        if (total >= 65536) break;
+                    }
+                    if (total <= 0) return null;
+                    String text = new String(baos.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
                     for (String line : text.split("\n")) {
                         String s = line.trim();
                         if (s.startsWith("version:")) return s.substring("version:".length()).trim();
@@ -591,6 +612,7 @@ public class UpdateChecker {
     public static void showUpdateDialog() {
         if (dialogShown) return;
         dialogShown = true;
+        dialogDismissed = false;
 
         // 只维持一个：先关闭旧弹窗（force 重复检查时避免堆叠）
         if (popupTable != null) {
@@ -636,10 +658,11 @@ public class UpdateChecker {
             bt.button(Core.bundle.get("updatecheck.close"), UpdateChecker::hidePopup).size(170f, 44f).pad(5f);
         });
 
-        // 保持在最上层：每次渲染前若不在 root 最上层则移到末尾
+        // 保持在普通界面之上；若信息弹窗正在显示则让位给信息弹窗，避免双弹窗每帧争夺 Z-Order
         popup.update(() -> {
-            if (Core.scene.root.getChildren().peek() != popup) {
-                Core.scene.root.addChild(popup);
+            if ((infoPopup == null || infoPopup.parent == null)
+                    && Core.scene.root.getChildren().peek() != popup) {
+                popup.toFront();
             }
         });
         popup.pack();
@@ -696,10 +719,10 @@ public class UpdateChecker {
                 popup.remove();
                 if (infoPopup == popup) infoPopup = null;
             }).size(120f, 40f));
-            // 保持在最上层：每次渲染前若不在 root 最上层则移到末尾
+            // 保持在最上层（含更新弹窗之上），使用 toFront 避免反复 remove/addChild 抖动
             popup.update(() -> {
                 if (Core.scene.root.getChildren().peek() != popup) {
-                    Core.scene.root.addChild(popup);
+                    popup.toFront();
                 }
             });
             popup.pack();
@@ -710,18 +733,39 @@ public class UpdateChecker {
     }
 
     static void restartGame() {
-        try {
-            String javaBin = System.getProperty("java.home") + File.separator + "bin" + File.separator + "java";
-            File jar = new File(mindustry.Vars.class.getProtectionDomain().getCodeSource().getLocation().toURI());
-            new Thread(() -> {
-                try {
-                    Thread.sleep(2000L); // 等当前进程退出后再启动
-                    Runtime.getRuntime().exec(new String[]{javaBin, "-jar", jar.getAbsolutePath()});
-                } catch (Exception ignored) {
-                }
-            }).start();
-        } catch (Exception ignored) {
+        if (OS.isAndroid || OS.isIos) {
+            if (ui != null) ui.showInfoToast(Core.bundle.get("updatecheck.doneToast"), 5f);
+            return;
         }
-        Core.app.exit();
+        try {
+            File jar = new File(mindustry.Vars.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+            if (!jar.isFile() || !jar.getName().toLowerCase().endsWith(".jar")) {
+                if (ui != null) ui.showInfoToast(Core.bundle.get("updatecheck.doneToast"), 5f);
+                return;
+            }
+            String javaBin = System.getProperty("java.home") + File.separator + "bin" + File.separator
+                    + (OS.isWindows ? "javaw.exe" : "java");
+            if (!new File(javaBin).exists()) {
+                javaBin = System.getProperty("java.home") + File.separator + "bin" + File.separator
+                        + (OS.isWindows ? "java.exe" : "java");
+            }
+            // 在 Core.app.exit() 之前拉起独立于当前 JVM 的外部延迟重启进程，
+            // 避免原先在 JVM 内 sleep 2s 的线程随 exit() 被直接杀掉而无法重启。
+            ProcessBuilder pb;
+            if (OS.isWindows) {
+                pb = new ProcessBuilder("cmd", "/c",
+                        "ping -n 3 127.0.0.1 >nul & start \"\" \"%SILICON_JAVA%\" -jar \"%SILICON_JAR%\"");
+                pb.environment().put("SILICON_JAVA", javaBin);
+                pb.environment().put("SILICON_JAR", jar.getAbsolutePath());
+            } else {
+                pb = new ProcessBuilder("sh", "-c", "sleep 2 && exec \"$1\" -jar \"$2\"",
+                        "_", javaBin, jar.getAbsolutePath());
+            }
+            pb.start();
+            Core.app.exit();
+        } catch (Exception e) {
+            SiliconLog.info("Auto-restart unavailable, prompting manual restart: " + e);
+            if (ui != null) ui.showInfoToast(Core.bundle.get("updatecheck.doneToast"), 5f);
+        }
     }
 }

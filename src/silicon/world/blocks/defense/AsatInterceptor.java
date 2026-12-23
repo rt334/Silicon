@@ -11,6 +11,7 @@ import arc.math.Interp;
 import arc.math.Mathf;
 import arc.math.geom.Vec2;
 import arc.scene.ui.layout.Table;
+import arc.struct.ObjectMap;
 import arc.struct.Seq;
 import arc.util.Time;
 import mindustry.Vars;
@@ -21,6 +22,7 @@ import mindustry.entities.part.DrawPart;
 import mindustry.entities.part.RegionPart;
 import mindustry.game.Team;
 import mindustry.gen.Building;
+import mindustry.gen.Groups;
 import mindustry.gen.Posc;
 import mindustry.gen.Sounds;
 import mindustry.gen.Unit;
@@ -101,6 +103,57 @@ public class AsatInterceptor extends Turret {
 
     public static int clampPriority(int p) {
         return (p >= 0 && p < PRIORITY_COUNT) ? p : PRIORITY_LOIC;
+    }
+
+    /** 每队与全图反卫星拦截塔缓存（建筑增删/换队/世界加载时失效重建，避免高频扫描全图 Groups.build） */
+    private static final ObjectMap<Team, Seq<AsatInterceptorBuild>> interceptorCache = new ObjectMap<>();
+    private static final Seq<AsatInterceptorBuild> allInterceptorCache = new Seq<>();
+    private static final Seq<AsatInterceptorBuild> EMPTY_INTERCEPTORS = new Seq<>(0);
+    private static boolean cacheDirty = true;
+
+    public static void markDirty() {
+        cacheDirty = true;
+    }
+
+    private static void rebuildCache() {
+        if (!cacheDirty) return;
+        cacheDirty = false;
+        interceptorCache.clear();
+        allInterceptorCache.clear();
+        if (Groups.build == null) return;
+        for (Building b : Groups.build) {
+            if (b instanceof AsatInterceptorBuild ab && !ab.removed) {
+                interceptorCache.get(ab.team, Seq::new).add(ab);
+                allInterceptorCache.add(ab);
+            }
+        }
+    }
+
+    /** 某队全部存活反卫星拦截塔（零分配只读视图；自愈剔除已移除/换队实例） */
+    public static Seq<AsatInterceptorBuild> allInterceptors(Team team) {
+        if (team == null) return EMPTY_INTERCEPTORS;
+        rebuildCache();
+        Seq<AsatInterceptorBuild> list = interceptorCache.get(team);
+        if (list == null) return EMPTY_INTERCEPTORS;
+        for (int i = list.size - 1; i >= 0; i--) {
+            AsatInterceptorBuild ab = list.get(i);
+            if (ab.removed || !ab.isValid() || ab.team != team) {
+                list.remove(i);
+            }
+        }
+        return list;
+    }
+
+    /** 全图全部存活反卫星拦截塔（零分配只读视图；供 ECM 打断全部锁定塔使用） */
+    public static Seq<AsatInterceptorBuild> allInterceptors() {
+        rebuildCache();
+        for (int i = allInterceptorCache.size - 1; i >= 0; i--) {
+            AsatInterceptorBuild ab = allInterceptorCache.get(i);
+            if (ab.removed || !ab.isValid()) {
+                allInterceptorCache.remove(i);
+            }
+        }
+        return allInterceptorCache;
     }
 
     public static String priorityKey(int p) {
@@ -677,6 +730,34 @@ public class AsatInterceptor extends Turret {
             return SatelliteIntel.get(team, selectedSignal, Time.time).contains(u);
         }
 
+        /** 是否已进入拆除流程（onRemoved 置位）：避免拆除瞬间触发缓存重建时回流 */
+        public boolean removed = false;
+
+        @Override
+        public void placed() {
+            super.placed();
+            removed = false;
+            markDirty();
+        }
+
+        @Override
+        public void onProximityAdded() {
+            super.onProximityAdded();
+            removed = false;
+            markDirty();
+        }
+
+        @Override
+        public void onRemoved() {
+            removed = true;
+            for (Seq<AsatInterceptorBuild> list : interceptorCache.values()) {
+                list.remove(this, true);
+            }
+            allInterceptorCache.remove(this, true);
+            markDirty();
+            super.onRemoved();
+        }
+
         @Override
         public void changeTeam(Team next) {
             target = null;
@@ -686,6 +767,7 @@ public class AsatInterceptor extends Turret {
             inRange = 0;
             selectedSignal = null;
             super.changeTeam(next);
+            markDirty();
         }
 
         /**
@@ -728,8 +810,10 @@ public class AsatInterceptor extends Turret {
                 if (SatelliteManager.hasPassiveEcm(rec) && rec.ecmCooldown <= 0f) {
                     rec.ecmCooldown = SatelliteManager.ECM_COOLDOWN_TICKS;
                     // 打断所有正在锁定该颗卫星的拦截塔，并施加 3.5 秒诱饵失锁
-                    for (Building b : mindustry.gen.Groups.build) {
-                        if (b instanceof AsatInterceptorBuild ab && ab.target == u) {
+                    Seq<AsatInterceptorBuild> allAsats = allInterceptors();
+                    for (int i = 0; i < allAsats.size; i++) {
+                        AsatInterceptorBuild ab = allAsats.get(i);
+                        if (ab.target == u) {
                             ab.lockTimer = 0f;
                             ab.chargeCuePlayed = false;
                             ab.ecmBlindTimer = SatelliteManager.ECM_BLIND_TICKS;
@@ -984,9 +1068,11 @@ public class AsatInterceptor extends Turret {
             super.drawSelect();
             if ((Vars.player == null || Vars.player.team() == team)
                     && selectedSignal != null && !selectedSignal.isEmpty()) {
-                for (Building b : mindustry.gen.Groups.build) {
-                    if (b instanceof silicon.world.blocks.signal.SatelliteLocator.SatelliteLocatorBuild lb
-                            && lb.team == team && selectedSignal.equals(lb.selectedSignal)) {
+                Seq<silicon.world.blocks.signal.SatelliteLocator.SatelliteLocatorBuild> locators =
+                        silicon.world.blocks.signal.SatelliteLocator.allLocators(team);
+                for (int i = 0; i < locators.size; i++) {
+                    silicon.world.blocks.signal.SatelliteLocator.SatelliteLocatorBuild lb = locators.get(i);
+                    if (selectedSignal.equals(lb.selectedSignal)) {
                         Drawf.dashLine(silicon.world.blocks.signal.SatelliteLocator.PING_COLOR, x, y, lb.x, lb.y);
                         Drawf.select(lb.x, lb.y, lb.block.size * 4f + 2f,
                                 silicon.world.blocks.signal.SatelliteLocator.PING_COLOR);

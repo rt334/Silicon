@@ -70,19 +70,19 @@ public class DualPurposeStorager extends StorageBlock {
     // ============================================================
     // 自定义建筑类 - 继承 StorageBuild 以便被原版核心识别并扩容
     // ============================================================
-    // #26 液体状态条：实时跟随当前液体种类与存量（无液体时自动隐藏，注入后自动出现并持续刷新）
+    // #26 液体状态条：实时动态读取当前液体种类与存量（避免空仓返回 null 或捕获初始液体导致换液后显示错乱）
     @Override
     public void setBars(){
         super.setBars();
-        addBar("liquid", (DualPurposeStoragerBuild b) -> {
-            if(b.liquids == null || b.liquids.current() == null || b.liquids.currentAmount() <= 0f) return null;
-            Liquid liq = b.liquids.current();
-            return new mindustry.ui.Bar(
-                () -> liq.localizedName,
-                liq::barColor,
-                () -> b.liquids.currentAmount() / liquidCapacity
-            );
-        });
+        addBar("liquid", (DualPurposeStoragerBuild b) -> new mindustry.ui.Bar(
+            () -> b.liquids == null || b.liquids.current() == null || b.liquids.currentAmount() <= 0.001f
+                ? Core.bundle.get("bar.liquid")
+                : b.liquids.current().localizedName,
+            () -> b.liquids == null || b.liquids.current() == null
+                ? Color.clear
+                : b.liquids.current().barColor(),
+            () -> b.liquids == null ? 0f : b.liquids.currentAmount() / liquidCapacity
+        ));
     }
 
     public class DualPurposeStoragerBuild extends StorageBuild {
@@ -123,7 +123,7 @@ public class DualPurposeStorager extends StorageBlock {
 
             // 与原版 LiquidRouter 完全一致：drawTiledFrames 用 fluidFrames 动画帧画出条纹流动液面，
             // alpha 直接用填充比例（液体多则浓、少则淡），不额外做保底，保证与原版渐变一致。
-            if (liquids.currentAmount() > LIQUID_THRESHOLD) {
+            if (liquids != null && liquids.currentAmount() > LIQUID_THRESHOLD) {
                 Liquid liq = liquids.current();
                 if (liq != null) {
                     LiquidBlock.drawTiledFrames(size, x, y, DualPurposeStorager.this.liquidPadding, liq,
@@ -138,7 +138,7 @@ public class DualPurposeStorager extends StorageBlock {
         // ========== 辅助方法（全部基于 liquids 模块，自动序列化/同步） ==========
 
         public boolean hasLiquid() {
-            return liquids.current() != null && liquids.currentAmount() > LIQUID_THRESHOLD;
+            return liquids != null && liquids.current() != null && liquids.currentAmount() > LIQUID_THRESHOLD;
         }
 
         // ================================================================
@@ -147,7 +147,7 @@ public class DualPurposeStorager extends StorageBlock {
 
         @Override
         public boolean acceptLiquid(Building source, Liquid liquid) {
-            if (source == this || liquid == null) return false;
+            if (source == this || liquid == null || liquids == null) return false;
             // 严格单液体约束（类型层面，复用纯逻辑规则）+ 容量检查
             if (!canAcceptLiquidType(liquids.currentAmount(), liquids.current(), liquid, LIQUID_THRESHOLD)) return false;
             return liquids.get(liquid) < liquidCapacity - LIQUID_THRESHOLD;
@@ -155,13 +155,19 @@ public class DualPurposeStorager extends StorageBlock {
 
         @Override
         public void handleLiquid(Building source, Liquid liquid, float amount) {
-            if (liquid == null || amount <= 0) return;
+            if (liquid == null || liquids == null || !Float.isFinite(amount) || amount <= 0f) return;
             // 防混液：有存量且类型不一致则拒绝
-            if (shouldRejectLiquid(liquids.currentAmount(), liquids.current(), liquid, LIQUID_THRESHOLD)) return;
+            Liquid cur = liquids.current();
+            float curAmt = liquids.currentAmount();
+            if (shouldRejectLiquid(curAmt, cur, liquid, LIQUID_THRESHOLD)) return;
+            // 换液时若原液体残留 <= 阈值，先清空痕量残液，防止新液小滴注入后 current() 仍卡在旧液
+            if (cur != null && cur != liquid && curAmt > 0f) {
+                liquids.clear();
+            }
 
             float remaining = liquidCapacity - liquids.get(liquid);
             float actualAmount = Math.min(amount, remaining);
-            if (actualAmount > 0) {
+            if (actualAmount > 0f) {
                 super.handleLiquid(source, liquid, actualAmount);
             }
         }

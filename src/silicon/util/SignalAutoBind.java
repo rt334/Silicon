@@ -7,7 +7,6 @@ import mindustry.Vars;
 import mindustry.game.Team;
 import mindustry.gen.Building;
 import mindustry.gen.Call;
-import mindustry.gen.Groups;
 import silicon.world.blocks.defense.AsatInterceptor;
 import silicon.world.blocks.satellite.SatelliteConsole;
 import silicon.world.blocks.satellite.SatelliteLauncher;
@@ -194,11 +193,20 @@ public final class SignalAutoBind {
         ObjectIntMap<String> freq = new ObjectIntMap<>();
         String bestCode = null;
         int bestCount = 0;
-        for (Building b : Groups.build) {
-            if (b.team != team || !b.isValid()) continue;
-            String code = null;
-            if (b instanceof SatelliteLocator.SatelliteLocatorBuild lb) code = lb.selectedSignal;
-            else if (b instanceof AsatInterceptor.AsatInterceptorBuild ab) code = ab.selectedSignal;
+        Seq<SatelliteLocator.SatelliteLocatorBuild> locators = SatelliteLocator.allLocators(team);
+        for (int i = 0; i < locators.size; i++) {
+            String code = locators.get(i).selectedSignal;
+            if (isBlank(code) || !SignalChannel.hasLiveSource(team, code)) continue;
+            int c = freq.get(code, 0) + 1;
+            freq.put(code, c);
+            if (c > bestCount) {
+                bestCount = c;
+                bestCode = code;
+            }
+        }
+        Seq<AsatInterceptor.AsatInterceptorBuild> asats = AsatInterceptor.allInterceptors(team);
+        for (int i = 0; i < asats.size; i++) {
+            String code = asats.get(i).selectedSignal;
             if (isBlank(code) || !SignalChannel.hasLiveSource(team, code)) continue;
             int c = freq.get(code, 0) + 1;
             freq.put(code, c);
@@ -224,22 +232,24 @@ public final class SignalAutoBind {
     public static int batchBindAirDefense(Team team, String code, boolean onlyUnbound) {
         if (team == null || !Signal.isValidCode(code) || !SignalChannel.hasLiveSource(team, code)) return 0;
         int changed = 0;
-        for (Building b : Groups.build) {
-            if (b.team != team || !b.isValid()) continue;
-            if (b instanceof SatelliteLocator.SatelliteLocatorBuild lb) {
-                boolean hasLive = !isBlank(lb.selectedSignal) && SignalChannel.hasLiveSource(team, lb.selectedSignal);
-                if (onlyUnbound && hasLive) continue;
-                if (!code.equals(lb.selectedSignal)) {
-                    applyConfig(lb, code);
-                    changed++;
-                }
-            } else if (b instanceof AsatInterceptor.AsatInterceptorBuild ab) {
-                boolean hasLive = !isBlank(ab.selectedSignal) && SignalChannel.hasLiveSource(team, ab.selectedSignal);
-                if (onlyUnbound && hasLive) continue;
-                if (!code.equals(ab.selectedSignal)) {
-                    applyConfig(ab, code);
-                    changed++;
-                }
+        Seq<SatelliteLocator.SatelliteLocatorBuild> locators = SatelliteLocator.allLocators(team);
+        for (int i = 0; i < locators.size; i++) {
+            SatelliteLocator.SatelliteLocatorBuild lb = locators.get(i);
+            boolean hasLive = !isBlank(lb.selectedSignal) && SignalChannel.hasLiveSource(team, lb.selectedSignal);
+            if (onlyUnbound && hasLive) continue;
+            if (!code.equals(lb.selectedSignal)) {
+                applyConfig(lb, code);
+                changed++;
+            }
+        }
+        Seq<AsatInterceptor.AsatInterceptorBuild> asats = AsatInterceptor.allInterceptors(team);
+        for (int i = 0; i < asats.size; i++) {
+            AsatInterceptor.AsatInterceptorBuild ab = asats.get(i);
+            boolean hasLive = !isBlank(ab.selectedSignal) && SignalChannel.hasLiveSource(team, ab.selectedSignal);
+            if (onlyUnbound && hasLive) continue;
+            if (!code.equals(ab.selectedSignal)) {
+                applyConfig(ab, code);
+                changed++;
             }
         }
         return changed;
@@ -254,13 +264,12 @@ public final class SignalAutoBind {
         if (team == null) return 0;
         int prio = AsatInterceptor.clampPriority(priority);
         int changed = 0;
-        for (Building b : Groups.build) {
-            if (b.team != team || !b.isValid()) continue;
-            if (b instanceof AsatInterceptor.AsatInterceptorBuild ab) {
-                if (ab.targetPriority != prio) {
-                    applyConfig(ab, Integer.valueOf(prio));
-                    changed++;
-                }
+        Seq<AsatInterceptor.AsatInterceptorBuild> asats = AsatInterceptor.allInterceptors(team);
+        for (int i = 0; i < asats.size; i++) {
+            AsatInterceptor.AsatInterceptorBuild ab = asats.get(i);
+            if (ab.targetPriority != prio) {
+                applyConfig(ab, Integer.valueOf(prio));
+                changed++;
             }
         }
         return changed;
@@ -272,9 +281,9 @@ public final class SignalAutoBind {
         float limit2 = Float.isInfinite(maxRadius) ? Float.MAX_VALUE : maxRadius * maxRadius;
         String best = null;
         float bestD2 = limit2;
-        for (Building b : Groups.build) {
-            if (b.team != team || !b.isValid()) continue;
-            if (!(b instanceof SatelliteLocator.SatelliteLocatorBuild lb)) continue;
+        Seq<SatelliteLocator.SatelliteLocatorBuild> locators = SatelliteLocator.allLocators(team);
+        for (int i = 0; i < locators.size; i++) {
+            SatelliteLocator.SatelliteLocatorBuild lb = locators.get(i);
             if (isBlank(lb.selectedSignal) || !SignalChannel.hasLiveSource(team, lb.selectedSignal)) continue;
             float d2 = Mathf.dst2(x, y, lb.x, lb.y);
             if (d2 <= bestD2) {
@@ -289,9 +298,9 @@ public final class SignalAutoBind {
         float limit2 = Float.isInfinite(maxRadius) ? Float.MAX_VALUE : maxRadius * maxRadius;
         String best = null;
         float bestD2 = limit2;
-        for (Building b : Groups.build) {
-            if (b.team != team || !b.isValid()) continue;
-            if (!(b instanceof AsatInterceptor.AsatInterceptorBuild ab)) continue;
+        Seq<AsatInterceptor.AsatInterceptorBuild> asats = AsatInterceptor.allInterceptors(team);
+        for (int i = 0; i < asats.size; i++) {
+            AsatInterceptor.AsatInterceptorBuild ab = asats.get(i);
             if (isBlank(ab.selectedSignal) || !SignalChannel.hasLiveSource(team, ab.selectedSignal)) continue;
             float d2 = Mathf.dst2(x, y, ab.x, ab.y);
             if (d2 <= bestD2) {

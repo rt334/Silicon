@@ -19,7 +19,7 @@
 | 矿物转换器 | 按地图矿点稀有度，把可开采的矿物相互转化 |
 | 物品传输中枢 | 零缓冲物流网络：按需拉取、盈余自动推送至核心，可跨中枢级联 |
 | 电力保护器 | 电网崩溃时锁定电量并进入保护，记录消耗电力后在恢复模式下逐步偿还 |
-| 利滚利发电机 | 按已存电力的 1%/秒复合产出电力，产出随电网状态自适应 |
+| 利滚利发电机 | 按已存电力的 0.1%/秒复合产出电力，产出随电网状态自适应 |
 | 发电泵 | 抽水同时消耗水发电 |
 | 两用交叉器 | 传送带 / 导管两用的交叉路口 |
 | 两用仓储 | 3×3 仓储与合成一体，配套液体行为 |
@@ -119,6 +119,12 @@ powershell -ExecutionPolicy Bypass -File scripts\hub-deep-check.ps1
 ## 更新日志
 
 ### 近期更新（fork 滚动版）
+- **全仓安全漏洞修复、性能优化与体验升级**：
+  - **安全与权限加固**：移除多人暂停权限中可借玩家名伪造 `map.author()` 的越权校验，改为严格校验服务端管理员或本机听服房主并限制白名单条目/长度；重写 `NetSync` 为真正按队/按单人定向单播（消除原先 `Call.tileConfig` 循环向敌队泄漏发射中枢快照、信号信道、中继状态与中枢拓扑及 $O(K\cdot N)$ 广播放大）；为全部 `sat-*`/`pause-*`、`ItemTransferHub` 拓扑对账与 `MineConverter` 成本请求补齐服务端与客机回包空判、按玩家限流、时间回绕保护、参数有限值/队伍越界/轨道与类型校验及 `NumberFormatException` 静默丢弃；修复 `MessageSync` 越权删改全局消息与提权漏洞并补充频控/上限清洗；修复 `SignalSpectrum` 敌方干扰器计数情报泄露与卫星完工/击落告警阵营可见性；**卫星发射通知按阵营区分**——本队收到含卫星类型、轨道与可跳转发射井坐标的入轨通知，敌方仅收到“探测到敌方轨道发射活动”的迷雾告警（不暴露卫星类型、轨道与坐标）
+  - **崩溃、内存泄漏与正确性修复**：修复无头服务器构造 `Message`/`SatelliteUiTheme` 及控制台禁用提示时 `Tex.whiteui`/`Vars.ui`/`Vars.net` 空指针；修复长局内存泄漏（`SatelliteIntel` 敌星击落后速度轨迹未清除、`SatelliteAlerts` 击落未清理 `lastLoicAlert`、客机 `sat-state` 同步后残留失效 `LoicWeapon` 状态、`MessagePanel` `readMessages` 累积）；补齐 `SignalSource`/`SignalJammer` 整型配置空拆箱与失效干扰器剔除、`ItemTransferHub` 拖线配置数组空判及 256/128 上限防护、`PowerProtector` 恢复期强转 `BeamNode` 崩溃、空网/读档非有限值保护、节点归属校验与恢复寻路节流及 $O(1)$ 连线绘制、`GeneratorPump` 启动期负发电量钳制、图鉴净输出修正、混液与 `power`/`floor`/读档 `liquidId` 越界防护、`RollGenerator` 电网亏电防倒抽雪崩钳制、`PowerSource` 停用早退与空电网防护、`Junction` 零 `timeScale` 除零卡死、损坏存档空物品永久堵道及非邻接/空来源越界崩溃、`Switch` 布尔配置空拆箱与每帧重复 `front()` 查找、`DualPurposeStorager` 换液痕量残液卡死与非有限注入量防护、`SatelliteLauncher` 读档进度/电量有限值钳制与 `Vars.net` 空判、`SatelliteConsole` `onProximityAdded` 缓存刷新、`ItemTransferHub` 供源越界顺序反转与放置预览中枢连线、`SignalDetector` 被动测向缓存、`MessageTest` 非法 HEX 崩溃、`Switch` 蓝图与串联修复、`DualPurposeStorager` 动态液体条、`UpdateChecker` 重启竞态/ZIP 读取/Z-Order 互抢及 `.part` 清理、`SiliconSounds` 播放失败误锁冷却
+  - **离子炮（LOIC）索敌优化与指定优先目标种类**：在原有「常规 / 反防空 / 反星优先」基础上新增 **炮塔优先**（炮塔 > 护盾/修复/超速投影）、**电力优先**（发电机/反应堆 > 电力节点/电池）、**工业产线**（单位工厂/重构厂 > 合成工厂 > 钻头）与 **核心仓储**（敌方核心 > 卫星发射设施 > 仓库/传输中枢）四类目标优先级，支持单星弹窗一键直选与舰队两行快捷统一切换（完全兼容旧存档与联机同步）；优化索敌策略——自动降权墙体/普通传送带/导管等低价值杂物、反星优先时敌方 LOIC 高于普通低轨星、手动地面打击区内同步按优先种类择优、统一按 `hitSize` 边缘测距、切换优先种类或目标失效时同帧立即换锁、仅锁到兜底目标时缩短至 15 tick 复检升级，并在停火留弹时跳过冗余索敌扫描
+  - **卫星选点发射精准选点升级**：新增三种互补精准选点方式——① **实景地图选点**（`WorldLaunchPicker`，点击「地图选点」暂时收起终端，在真实世界自由平移/缩放镜头直接左键点选，自动吸附可见建筑中心且严格遵守战争迷雾，按住 `Shift` 强制按 1 格中心逐格选点，`R` 键实时切换 NE/SE/NW/SW 走廊，世界空间实时绘制解析过顶轨迹、边缘钳制偏移线与覆盖/LOIC 射程及 10 格溅射预览圈，确认或右键/ESC 取消后自动返回终端）；② **精确格坐标直输与快捷取点**（发射页新增 `X / Y` 坐标框 + 回车/「设定」应用 +「视角中心」一键取点 +「定位」跳镜头校验）；③ **轨道战术雷达缩放与实时选点预览**（支持滚轮以光标为中心 `1×~6×` 缩放、标题栏 `-/1×/+` 缩放按钮与放大后拖拽平移，雷达选点自动吸附格中心并在落点前实时绘制解析走廊曲线、过顶偏移与坐标角标）
+  - **性能与玩家体验**：新增 `SatelliteConsole.allConsoles`、`SatelliteLauncher.allLaunchers`、`SatelliteLocator.allLocators` 与 `AsatInterceptor.allInterceptors` 按队/全图缓存（统一接入 `placed`/`onProximityAdded`/`onRemoved`/`changeTeam` 与世界重载失效），彻底消除控制台终端、定位器/拦截塔悬停连线、防空自动绑定/批量同步、发射中枢配对与 ECM 失锁时的全图 `Groups.build` 扫描；优化 `LoicWeapon.findTarget` 为 AABB 包围盒初筛 + 平方距离零开方比较并跳过已劣于当前最优目标的干扰穹顶评估；复用 `ItemTransferHub` 消费者排序与跨中枢 `bfsPath`/`chargePath` 临时缓冲消除热路径逐次堆分配，复用 `SatelliteManager` 周期广播缓冲与 `SatelliteAlerts` 无头静态颜色；消除 `MessagePanel`/`UniversalJunctionDialog`/`ItemTransferHub.drawPlace` 逐帧分配；缓存 `MineConverter` 成本序列化载荷、`SignalSource`/`SignalRelay` 零分配空表与信道缓存；优化 `PowerProtector` 单遍扫网、`ItemTransferHub` 单次 BFS 去重 `drawConfigure` 与 `SignalBindUI` 编码去重节流；完善多人暂停配置持久化、拒绝回包提示、电力保护器倒计时/偿还进度条，并为 H/I/暂停/`/` 搜索与卫星轨迹快捷钉选补齐聊天/输入框/弹窗防误触守卫
 - **矿物转换器全面修复与中枢联动**：
   - 联机与单机同步：客机成本请求从 `ClientLoadEvent` 迁至 `WorldLoadEvent`，补齐单机进图立即重算与 `ResetEvent` 清理
   - 中枢联动修复：新增 `HubRouting.isProducerOutput` 并在 `ItemTransferHub` 推/拉供源判定接入，修复中枢连接矿物转换器时无法提取产物 `craft` 的问题（同时保护输入矿种不被抽走）

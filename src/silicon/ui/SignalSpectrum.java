@@ -212,7 +212,8 @@ public class SignalSpectrum {
                 if (rc >= 1 && rc <= SignalJammer.CHANNEL_MAX) srcCnt[rc]++;
             }
             for (SignalJammer.SignalJammerBuild jb : SignalJammer.allJammers()) {
-                if (!jb.jamming()) continue;
+                // 仅统计本队干扰器，防止透视全图敌方干扰器数量与信道（敌方干扰功率仍通过本点 I 列与被动测向体现）
+                if (jb.team != at.team || !jb.jamming()) continue;
                 if (jb.jamChannel == SignalJammer.ALL) {
                     for (int ch = 1; ch <= SignalJammer.CHANNEL_MAX; ch++) jamCnt[ch]++;
                 } else if (jb.jamChannel >= 1 && jb.jamChannel <= SignalJammer.CHANNEL_MAX) {
@@ -220,7 +221,7 @@ public class SignalSpectrum {
                 }
             }
             int bestCleanCh = SignalChannel.cleanestChannel(at.team, at.x, at.y, at);
-            float bestCleanNoise = Math.max(0f, intBuf[bestCleanCh] - SignalChannel.NOISE_FLOOR);
+            float bestCleanNoise = Math.max(0f, SignalChannel.lastCleanNoise(bestCleanCh));
             for (int ch = 1; ch <= SignalJammer.CHANNEL_MAX; ch++) {
                 int src = srcCnt[ch] + satCnt[ch];
                 int jam = jamCnt[ch];

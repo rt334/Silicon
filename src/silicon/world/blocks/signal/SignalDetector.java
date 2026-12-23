@@ -16,6 +16,7 @@ import mindustry.gen.Groups;
 import mindustry.graphics.Pal;
 import mindustry.ui.Styles;
 import mindustry.world.Block;
+import mindustry.world.Tile;
 import mindustry.world.meta.BlockGroup;
 import silicon.world.blocks.signal.SignalJammer.SignalJammerBuild;
 
@@ -44,27 +45,45 @@ public class SignalDetector extends Block {
     public static final float DF_SECTOR_RADIUS = 52f;
 
     private static final ObjectMap<Team, Seq<SignalDetectorBuild>> detectorCache = new ObjectMap<>();
+    private static final Seq<SignalDetectorBuild> EMPTY = new Seq<>(0);
     private static boolean dirty = true;
 
     public static void markDirty() {
         dirty = true;
+        detectorCache.clear();
     }
 
     private static void rebuildCache() {
         if (!dirty) return;
         dirty = false;
         detectorCache.clear();
-        for (Building b : Groups.build) {
-            if (b instanceof SignalDetectorBuild db && !db.removed) {
-                detectorCache.get(db.team, Seq::new).add(db);
+        // SignalDetector has update=false, so instances are NOT added to Groups.build.
+        // Scan world tiles once after load/dirty; subsequent adds/removes update the cache incrementally.
+        if (Vars.world != null && Vars.world.tiles != null) {
+            for (Tile t : Vars.world.tiles) {
+                if (t.build instanceof SignalDetectorBuild db && !db.removed && db.tile == t) {
+                    Seq<SignalDetectorBuild> list = detectorCache.get(db.team, Seq::new);
+                    if (!list.contains(db, true)) list.add(db);
+                }
+            }
+        }
+        // Fallback for headless tests that register directly in Groups.build
+        if (Groups.build != null) {
+            for (Building b : Groups.build) {
+                if (b instanceof SignalDetectorBuild db && !db.removed) {
+                    Seq<SignalDetectorBuild> list = detectorCache.get(db.team, Seq::new);
+                    if (!list.contains(db, true)) list.add(db);
+                }
             }
         }
     }
 
     /** 某队全部信号检测器（供 H 键覆盖层绘制被动测向扇区） */
     public static Seq<SignalDetectorBuild> allDetectors(Team team) {
+        if (team == null) return EMPTY;
         rebuildCache();
-        Seq<SignalDetectorBuild> list = detectorCache.get(team, Seq::new);
+        Seq<SignalDetectorBuild> list = detectorCache.get(team);
+        if (list == null) return EMPTY;
         for (int i = list.size - 1; i >= 0; i--) {
             SignalDetectorBuild db = list.get(i);
             if (db.removed || !db.isValid() || db.team != team) {
@@ -212,7 +231,10 @@ public class SignalDetector extends Block {
         public void onProximityAdded() {
             super.onProximityAdded();
             removed = false;
-            SignalDetector.markDirty();
+            if (!dirty && team != null) {
+                Seq<SignalDetectorBuild> list = detectorCache.get(team, Seq::new);
+                if (!list.contains(this, true)) list.add(this);
+            }
         }
 
         @Override
@@ -222,13 +244,20 @@ public class SignalDetector extends Block {
             for (Seq<SignalDetectorBuild> list : detectorCache.values()) {
                 list.remove(this, true);
             }
-            SignalDetector.markDirty();
         }
 
         @Override
         public void changeTeam(Team next) {
+            Team prev = this.team;
+            if (prev != null) {
+                Seq<SignalDetectorBuild> prevList = detectorCache.get(prev);
+                if (prevList != null) prevList.remove(this, true);
+            }
             super.changeTeam(next);
-            SignalDetector.markDirty();
+            if (!dirty && !removed && this.team != null) {
+                Seq<SignalDetectorBuild> nextList = detectorCache.get(this.team, Seq::new);
+                if (!nextList.contains(this, true)) nextList.add(this);
+            }
         }
 
         /** 配置面板：标题 + 本点信号频谱（传 0 = 无当前信道高亮） */
@@ -265,7 +294,7 @@ public class SignalDetector extends Block {
                         }
                     }
                     int cleanCh = SignalChannel.cleanestChannel(team, x, y, null);
-                    float cleanNoise = Math.max(0f, hoverInt[cleanCh] - SignalChannel.NOISE_FLOOR);
+                    float cleanNoise = Math.max(0f, SignalChannel.lastCleanNoise(cleanCh));
                     String noiseStr = cleanNoise <= 0.01f ? "0" : arc.util.Strings.fixed(cleanNoise, 1);
                     String base;
                     if (bestCh > 0) {

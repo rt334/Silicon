@@ -341,8 +341,11 @@ public class SignalOverlay {
             lockedCode = null;
             invalidateHeatmap();
         }
+        boolean blockKey = Vars.state.isMenu()
+                || (Core.scene != null && Core.scene.hasKeyboard())
+                || (Vars.ui != null && Vars.ui.chatfrag != null && Vars.ui.chatfrag.shown());
         boolean toggleMode = Core.settings.getBool("signal.hkey.toggle", true);
-        boolean hold = silicon.Silicon.keySignalView != null && Core.input.keyDown(silicon.Silicon.keySignalView);
+        boolean hold = !blockKey && silicon.Silicon.keySignalView != null && Core.input.keyDown(silicon.Silicon.keySignalView);
         if (toggleMode) {
             if (hold && !prevDown) toggleVisible = !toggleVisible;
             prevDown = hold;
@@ -646,9 +649,10 @@ public class SignalOverlay {
                 && (viewCode == null ? cacheViewCode == null : viewCode.equals(cacheViewCode))
                 && cacheFilterCh == filterChannel
                 && cacheTopoRev == topoRev;
-        // 静态地面网无需高频重算；有在轨卫星移动时按 5 tick 节流平滑刷新
+        // 有在轨卫星移动时按 5 tick 节流平滑刷新；静态地面网靠 topoRev 即时刷新，并保留 30 tick 兜底（覆盖应急窗口到期等边界）
         boolean hasMovingSat = !SatelliteManager.satellites(team).isEmpty();
-        boolean expired = hasMovingSat && (Time.time - cacheBuiltTime >= RANGE_REFRESH_TICKS || Time.time < cacheBuiltTime);
+        float refreshTicks = hasMovingSat ? RANGE_REFRESH_TICKS : 30f;
+        boolean expired = Time.time - cacheBuiltTime >= refreshTicks || Time.time < cacheBuiltTime;
 
         if (!sameView || expired) {
             rebuildRangeHeatmap(team, viewCode, x0, y0, pw, ph, step, topoRev);

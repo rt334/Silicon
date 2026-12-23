@@ -20,11 +20,13 @@ public class Vars {
 
     public static class Pause {
         String time;
-        boolean complete;
+        volatile boolean complete;
+        int retries;
 
         Pause(String time, boolean complete) {
             this.time = time;
             this.complete = complete;
+            this.retries = 0;
         }
 
         Pause(String time) {

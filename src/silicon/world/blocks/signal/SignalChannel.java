@@ -471,6 +471,11 @@ public class SignalChannel {
         return bestCh;
     }
 
+    /** 返回最近一次 {@link #cleanestChannel} 计算出的指定信道外部干扰值（不含底噪与被忽略源自身）。 */
+    public static float lastCleanNoise(int ch) {
+        return (ch >= 1 && ch <= SignalJammer.CHANNEL_MAX) ? cleanNoise[ch] : 0f;
+    }
+
     private static void addExternalNoise(int ch, float s, boolean sameCode, float[] out) {
         if (ch < 1 || ch > SignalJammer.CHANNEL_MAX) return;
         if (!sameCode) out[ch] += s;

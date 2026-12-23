@@ -54,13 +54,23 @@ public class UniversalJunctionDialog extends BaseDialog {
     public static final Color BG_CARD_FLAT = Color.valueOf("161f2b");
     public static final Color BG_CARD_LIFT = Color.valueOf("142838");
     public static final Color BG_SOCKET = Color.valueOf("0e1822");
+    public static final Color BG_SOCKET_SELECTED = Color.valueOf("102433");
     public static final Color COL_BORDER = Color.valueOf("2b3646");
+    public static final Color COL_SOCKET_BORDER = Color.valueOf("366882");
 
     public static final Color COL_MAIN = Color.valueOf("47e6ff");
     public static final Color COL_SPLIT = Color.valueOf("4ce69a");
     public static final Color COL_OVERFLOW = Color.valueOf("ffb443");
     public static final Color COL_WARN = Color.valueOf("ff5b5b");
     public static final Color COL_DIM = Color.valueOf("7c8ea3");
+
+    private static final int[] LANE_SEG_IDS = {
+            UniversalJunctionLogic.LANE_MAIN,
+            UniversalJunctionLogic.LANE_OVERFLOW,
+            UniversalJunctionLogic.LANE_OFF
+    };
+    private static final Color[] LANE_SEG_COLS = {COL_MAIN, COL_OVERFLOW, COL_DIM};
+    private static final String[] LANE_SEG_LABELS = new String[3];
 
     private static Drawable bgPanelDrawable;
     private static Drawable bgHeaderDrawable;
@@ -956,7 +966,7 @@ public class UniversalJunctionDialog extends BaseDialog {
 
             // 2. 卡片底面（空位蓝图槽 vs 真实方块底座）
             if (empty) {
-                Draw.color(isSelected ? Color.valueOf("102433") : BG_SOCKET, 0.96f * parentAlpha);
+                Draw.color(isSelected ? BG_SOCKET_SELECTED : BG_SOCKET, 0.96f * parentAlpha);
             } else {
                 Draw.color(isSelected ? BG_CARD_LIFT : BG_CARD_FLAT, 0.96f * parentAlpha);
             }
@@ -1046,19 +1056,15 @@ public class UniversalJunctionDialog extends BaseDialog {
                 Lines.line(kx - hw, stripBottom + stripH, kx + hw, stripBottom + stripH);
 
                 float segW = w / 3f;
-                int[] laneIds = {UniversalJunctionLogic.LANE_MAIN, UniversalJunctionLogic.LANE_OVERFLOW, UniversalJunctionLogic.LANE_OFF};
-                String[] labels = {
-                        Core.bundle.get("universal-junction.v5.shortMain"),
-                        Core.bundle.get("universal-junction.v5.shortOverflow"),
-                        Core.bundle.get("universal-junction.v5.shortOff")
-                };
-                Color[] cols = {COL_MAIN, COL_OVERFLOW, COL_DIM};
+                LANE_SEG_LABELS[0] = Core.bundle.get("universal-junction.v5.shortMain");
+                LANE_SEG_LABELS[1] = Core.bundle.get("universal-junction.v5.shortOverflow");
+                LANE_SEG_LABELS[2] = Core.bundle.get("universal-junction.v5.shortOff");
 
                 for (int s = 0; s < 3; s++) {
                     float sx = (kx - hw) + segW * (s + 0.5f);
-                    boolean active = outLane == laneIds[s];
+                    boolean active = outLane == LANE_SEG_IDS[s];
                     if (active) {
-                        Draw.color(cols[s], s == 2 ? 0.20f * parentAlpha : 0.32f * parentAlpha);
+                        Draw.color(LANE_SEG_COLS[s], s == 2 ? 0.20f * parentAlpha : 0.32f * parentAlpha);
                         Fill.rect(sx, stripCy, segW - 1f, stripH - 1f);
                     }
                     if (s > 0) {
@@ -1067,8 +1073,8 @@ public class UniversalJunctionDialog extends BaseDialog {
                         float divX = (kx - hw) + segW * s;
                         Lines.line(divX, stripBottom + 2f, divX, stripBottom + stripH - 2f);
                     }
-                    drawCenteredText(labels[s], sx, stripCy,
-                            active ? (s == 2 ? Color.white : cols[s]) : COL_DIM,
+                    drawCenteredText(LANE_SEG_LABELS[s], sx, stripCy,
+                            active ? (s == 2 ? Color.white : LANE_SEG_COLS[s]) : COL_DIM,
                             0.72f, (active ? 1.0f : 0.65f) * parentAlpha);
                 }
             } else {
@@ -1102,7 +1108,7 @@ public class UniversalJunctionDialog extends BaseDialog {
             } else if (!panoramaMode && outLane == UniversalJunctionLogic.LANE_OVERFLOW) {
                 borderCol = COL_OVERFLOW;
             } else {
-                borderCol = empty ? Color.valueOf("366882") : COL_BORDER;
+                borderCol = empty ? COL_SOCKET_BORDER : COL_BORDER;
             }
 
             float flash = flashPulse[dir];

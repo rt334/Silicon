@@ -113,11 +113,18 @@ public class MessageTest extends Block {
         if (s == null) return false;
         int o = !s.isEmpty() && s.charAt(0) == '#' ? 1 : 0;
         int n = s.length() - o;
-        return n == 6 || n == 8;
+        if (n != 6 && n != 8) return false;
+        for (int i = o; i < s.length(); i++) {
+            char c = s.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) return false;
+        }
+        return true;
     }
 
     /** 把 given Color 染成一块纯色 swatch（程序绘制，不依赖贴图）。 */
     private static Drawable swatch(Color c) {
+        if (Tex.whiteui == null) return null;
         return ((arc.scene.style.TextureRegionDrawable) Tex.whiteui).tint(c);
     }
 
@@ -157,6 +164,18 @@ public class MessageTest extends Block {
         private TextField colorInput;
         /** 消失时间滑块引用（持续型消息禁用）。 */
         private Slider lifeInput;
+        /** 色块预览缓存，避免每帧新建染色 Drawable。 */
+        private Drawable swatchCache;
+        private int swatchRgba;
+
+        private Drawable currentSwatch() {
+            int rgba = color.rgba8888();
+            if (swatchCache == null || swatchRgba != rgba) {
+                swatchRgba = rgba;
+                swatchCache = swatch(color);
+            }
+            return swatchCache;
+        }
 
         @Override
         public void updateTile() {
@@ -207,14 +226,18 @@ public class MessageTest extends Block {
 
             // —— 气泡颜色（选择模板时禁用）+ 实时预览色块 ——
             formRow(inner, Core.bundle.get("block.silicon-message-test.bubbleLabel"), row -> {
-                row.imageDraw(() -> swatch(color)).size(22f).padRight(6f);
+                row.imageDraw(this::currentSwatch).size(22f).padRight(6f);
                 colorInput = row.field(colorHex, text -> {
                     colorHex = text;
                     hexValid = isValidHex(text);
                     if (hexValid) {
-                        color = Color.valueOf(text); // 合法才更新颜色（非法保持原色，避免报错）
-                        // 持续型已投递：实时同步气泡颜色到面板
-                        if (persistent != null) pushOrEdit(() -> applyColor(persistent));
+                        try {
+                            color = Color.valueOf(text); // 合法才更新颜色（非法保持原色，避免报错）
+                            // 持续型已投递：实时同步气泡颜色到面板
+                            if (persistent != null) pushOrEdit(() -> applyColor(persistent));
+                        } catch (IllegalArgumentException ignored) {
+                            hexValid = false;
+                        }
                     }
                 }).growX().height(34f).get();
             });

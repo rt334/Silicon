@@ -167,8 +167,8 @@ public class SiliconSounds {
         Sound s = get(name);
         if (s != null) {
             if (exclusive.contains(name) && playing.contains(name)) return;
-            s.at(x, y, pitch, volume);
-            if (exclusive.contains(name)) {
+            int id = s.at(x, y, pitch, volume);
+            if (id >= 0 && exclusive.contains(name)) {
                 playing.add(name);
                 Float dur = exclusiveDuration.get(name);
                 if (dur == null || dur <= 0f) dur = 3f;

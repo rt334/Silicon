@@ -9,6 +9,7 @@ import arc.input.KeyBind;
 import arc.input.KeyCode;
 import arc.scene.style.TextureRegionDrawable;
 import arc.scene.ui.TextField;
+import arc.struct.ObjectFloatMap;
 import arc.util.Time;
 import mindustry.core.GameState;
 import mindustry.game.EventType;
@@ -25,15 +26,14 @@ import mindustry.ui.dialogs.SettingsMenuDialog;
 import silicon.content.SatelliteUnits;
 import silicon.content.block.Blocks;
 import silicon.content.item.Items;
+import silicon.util.NetSync;
 import silicon.util.SatelliteManager;
 import silicon.util.MessageSync;
 import silicon.util.MessageSystem;
 import silicon.util.SiliconLog;
 import silicon.util.SignalOverlay;
 import silicon.util.UpdateChecker;
-import silicon.world.blocks.distribution.ItemTransferHubNetwork;
 import silicon.world.blocks.distribution.ItemTransferHub;
-import silicon.world.blocks.power.PowerProtector;
 import silicon.world.blocks.production.MineConverter;
 import silicon.world.blocks.signal.SignalRelay;
 import silicon.world.blocks.signal.SignalSource;
@@ -76,10 +76,35 @@ public class Silicon extends Mod {
 
     /** 卫星状态周期广播计时（约 30 tick / 0.5s） */
     private static int satelliteBroadcastTick = 0;
-    /** sat-launch 速率限制（tick）：同一控制台两次请求的最小间隔，挡客户端重放刷扫描 */
     /** sat-launch 速率限制（tick）：同一控制台两次请求的最小间隔，挡客户端重放刷扫描。
      *  单位是 tick 而非秒（与 {@code Time.time} 的量纲一致），30 tick ≈ 0.5 秒。 */
     public static final int LAUNCH_REQUEST_COOLDOWN_TICKS = 30;
+    /** 服务端自定义包按玩家限流表（key = uuid + "|" + channel → 上次受理的 Time.time） */
+    private static final ObjectFloatMap<String> serverPacketCooldowns = new ObjectFloatMap<>();
+    private static final int MAX_PAUSE_WHITELIST = 128;
+    private static final int MAX_PAUSE_NAME_LEN = 64;
+
+    /** 校验某玩家是否具备多人暂停管理权限（仅服务端管理员或本机听服房主，禁止凭可伪造的玩家名匹配地图作者越权）。 */
+    private static boolean isPauseAdmin(Player p) {
+        if (p == null) return false;
+        return p.admin || (!headless && p == player);
+    }
+
+    /** 服务端自定义包基础限流：防止恶意客机高频重放引发全图扫描、全队广播风暴或日志刷屏。 */
+    private static boolean allowServerPacket(Player p, String channel, float cooldownTicks) {
+        if (p == null) return false;
+        if (serverPacketCooldowns.size > 512) serverPacketCooldowns.clear();
+        String id = p.uuid();
+        if (id == null || id.isEmpty()) id = String.valueOf(p.id);
+        String key = id + "|" + channel;
+        float now = Time.time;
+        float last = serverPacketCooldowns.get(key, Float.NEGATIVE_INFINITY);
+        if (now >= last && now - last < cooldownTicks) {
+            return false;
+        }
+        serverPacketCooldowns.put(key, now);
+        return true;
+    }
 
     public Silicon() {
         Events.on(EventType.ClientLoadEvent.class, e -> {
@@ -112,12 +137,24 @@ public class Silicon extends Mod {
         // 卫星名册的清空挂在 ResetEvent（存档读入前/返回主菜单/新开局都会触发）——
         // 读档流程是 ResetEvent 清空 → 控制台存档块（map 区域）读入重建名册 → WorldLoadEvent
         // （此时单位实体尚未读入！）→ entities 区域读入单位 → app.post 延迟一拍做真正生效的对账。
-        Events.on(EventType.ResetEvent.class, e -> SatelliteManager.reset());
+        Events.on(EventType.ResetEvent.class, e -> {
+            SatelliteManager.reset();
+            silicon.world.blocks.satellite.SatelliteConsole.markDirty();
+            silicon.world.blocks.satellite.SatelliteLauncher.markDirty();
+            silicon.world.blocks.signal.SatelliteLocator.markDirty();
+            silicon.world.blocks.defense.AsatInterceptor.markDirty();
+            serverPacketCooldowns.clear();
+        });
         Events.on(EventType.WorldLoadEvent.class, e -> {
+            serverPacketCooldowns.clear();
             SignalSource.markDirty();
             SignalRelay.markDirty();
             silicon.world.blocks.signal.SignalJammer.markDirty();
             silicon.world.blocks.signal.SignalDetector.markDirty();
+            silicon.world.blocks.satellite.SatelliteConsole.markDirty();
+            silicon.world.blocks.satellite.SatelliteLauncher.markDirty();
+            silicon.world.blocks.signal.SatelliteLocator.markDirty();
+            silicon.world.blocks.defense.AsatInterceptor.markDirty();
             // 诊断：世界加载探针（不依赖是否已发射卫星）——用来区分"世界没加载"与"加载了但没有卫星"
             silicon.util.LoicWeapon.diagWorldLoaded();
             // 名册↔卫星实体对账：存档读入时 WorldLoadEvent 早于单位读入（readMap→endMapLoad→readEntities），
@@ -132,18 +169,19 @@ public class Silicon extends Mod {
         Events.on(EventType.UnitDestroyEvent.class, e -> SatelliteManager.onUnitDestroyed(e.unit));
         // 玩家中途加入时：主机向新玩家补发卫星状态 + 中继器激活状态
         Events.on(EventType.PlayerJoin.class, e -> {
-            if (net.server()) {
+            if (net.server() && e.player != null) {
                 SatelliteManager.broadcastState(e.player.team());
-                // 补发该队所有中继器当前 active（active 是自定义字段不随实体同步；新玩家加入时已稳定的
-                // 中继器不会再有变化事件，必须全量发一次，否则客机 H 键覆盖缺中继器级联段）
+                // 定向单播补发该队所有中继器当前 active（不向敌队泄漏，也不发冗余全服广播）
                 for (SignalRelay.SignalRelayBuild rb : SignalRelay.allRelays(e.player.team())) {
-                    Call.tileConfig(e.player, rb, rb.active);
+                    NetSync.sendPlayerConfig(e.player, rb, rb.active);
                 }
                 // 补发该队当前处于定时发射倒计时状态的控制台排程（同队隔离，不泄漏给敌队）
                 if (e.player.con != null) {
-                    for (mindustry.gen.Building b : mindustry.gen.Groups.build) {
-                        if (b instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb
-                                && cb.team == e.player.team() && cb.scheduleActive) {
+                    arc.struct.Seq<silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild> consoles =
+                            silicon.world.blocks.satellite.SatelliteConsole.allConsoles(e.player.team());
+                    for (int i = 0; i < consoles.size; i++) {
+                        silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb = consoles.get(i);
+                        if (cb.scheduleActive) {
                             Call.clientPacketReliable(e.player.con, "sat-schedule-sync",
                                     cb.encodeScheduleSync(silicon.world.blocks.satellite.SatelliteConsole.ABORT_NONE));
                         }
@@ -154,6 +192,7 @@ public class Silicon extends Mod {
         });
 
         BlockSearch.init();
+        NetSync.init();
         MineConverter.initNetworking();
         ItemTransferHub.initNetworking();
         SignalOverlay.init();
@@ -164,6 +203,7 @@ public class Silicon extends Mod {
         // 卫星发射请求（客机 → 服务器）：注册在 init 而非 ClientLoadEvent——dedicated 服务器（无客户端，
         // 不触发 ClientLoadEvent）也必须能处理发射请求。主机权威执行，失败原因定向回发，成功走全图播报+状态广播
         netServer.addPacketHandler("sat-launch", (p, data) -> {
+            if (p == null || data == null || world == null) return;
             try {
                 String[] parts = data.split("\\|", -1);
                 // 以下三条是**畸形/无效包**的快路径：只回包、不记日志。
@@ -193,7 +233,7 @@ public class Silicon extends Mod {
                 // 这里按控制台限流（合法双击本来也会因 produced 已清空而失败，限流只挡重放）。
                 // 限流必须与"真实失败"用不同回包：都回 "fail" 会让合法双击的第二次弹「发射失败」，
                 // 把"点太快"误导成"配置有问题"。
-                if (Time.time - cb.lastLaunchRequest < LAUNCH_REQUEST_COOLDOWN_TICKS) {
+                if (Time.time >= cb.lastLaunchRequest && Time.time - cb.lastLaunchRequest < LAUNCH_REQUEST_COOLDOWN_TICKS) {
                     Call.clientPacketReliable(p.con, "sat-result", "busy");
                     return;
                 }
@@ -253,6 +293,11 @@ public class Silicon extends Mod {
                 if (result != SatelliteManager.LAUNCH_OK) {
                     Call.clientPacketReliable(p.con, "sat-result", String.valueOf(result));
                 }
+            } catch (NumberFormatException ignored) {
+                try {
+                    Call.clientPacketReliable(p.con, "sat-result", "fail");
+                } catch (Throwable ignored2) {
+                }
             } catch (Exception e) {
                 SiliconLog.err("sat-launch: handler error", e);
                 // 异常路径也必须回包;再兜一层防止回包本身抛异常
@@ -267,6 +312,7 @@ public class Silicon extends Mod {
         // 校验与 sat-launch 同级：坐标→控制台存在→队伍匹配→enabled，另加"该 unitId 确实是本队的
         // 离子炮卫星"（否则等于让任意客户端改别人卫星的武器状态）。权威端写入后回执最终状态。
         netServer.addPacketHandler("sat-loic", (p, data) -> {
+            if (p == null || data == null || world == null || !allowServerPacket(p, "sat-loic", 6f)) return;
             try {
                 String[] parts = data.split("\\|", -1);
                 if (parts.length != 4) return;
@@ -274,11 +320,9 @@ public class Silicon extends Mod {
                 if (xy.length != 2) return;
                 mindustry.world.Tile tile = world.tile(
                         Integer.parseInt(xy[0].trim()), Integer.parseInt(xy[1].trim()));
-                if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild)) {
+                if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb)) {
                     return;
                 }
-                silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb =
-                        (silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild) tile.build;
                 if (cb.team != p.team() || !cb.enabled) return;
                 int unitId = Integer.parseInt(parts[1].trim());
                 mindustry.gen.Unit su = mindustry.gen.Groups.unit.getByID(unitId);
@@ -292,6 +336,7 @@ public class Silicon extends Mod {
                 Call.clientPacketReliable(p.con, "sat-loic-result",
                         unitId + "|" + (st.autoFire ? 1 : 0) + "|" + (st.attackSats ? 1 : 0));
                 SatelliteManager.broadcastState(p.team());
+            } catch (NumberFormatException ignored) {
             } catch (Exception ex) {
                 SiliconLog.err("sat-loic: handler error", ex);
             }
@@ -300,6 +345,7 @@ public class Silicon extends Mod {
         // 离子炮手动优先打击标定请求（客机 → 服务器）：格式 "tx,ty|unitId|mode|p1|p2"
         // 鉴权与 sat-loic 同级：控制台存在→同队→enabled→unitId 确属本队离子炮卫星。
         netServer.addPacketHandler("sat-loic-target", (p, data) -> {
+            if (p == null || data == null || world == null || !allowServerPacket(p, "sat-loic-target", 6f)) return;
             try {
                 String[] parts = data.split("\\|", -1);
                 if (parts.length != 5) return;
@@ -322,9 +368,9 @@ public class Silicon extends Mod {
                 if (mode == silicon.util.LoicWeapon.MANUAL_GROUND) {
                     float wx = Float.parseFloat(parts[3].trim());
                     float wy = Float.parseFloat(parts[4].trim());
-                    if (Float.isNaN(wx) || Float.isNaN(wy) || Float.isInfinite(wx) || Float.isInfinite(wy)) return;
-                    float worldW = world == null ? wx : Math.max(8f, world.unitWidth());
-                    float worldH = world == null ? wy : Math.max(8f, world.unitHeight());
+                    if (!Float.isFinite(wx) || !Float.isFinite(wy)) return;
+                    float worldW = Math.max(8f, world.unitWidth());
+                    float worldH = Math.max(8f, world.unitHeight());
                     st.setManualGround(arc.math.Mathf.clamp(wx, 0f, worldW), arc.math.Mathf.clamp(wy, 0f, worldH));
                 } else if (mode == silicon.util.LoicWeapon.MANUAL_UNIT) {
                     int targetId = Integer.parseInt(parts[3].trim());
@@ -347,6 +393,7 @@ public class Silicon extends Mod {
                     return;
                 }
                 silicon.world.blocks.satellite.SatelliteConsole.broadcastLoicTarget(p.team(), unitId, st);
+            } catch (NumberFormatException ignored) {
             } catch (Exception ex) {
                 SiliconLog.err("sat-loic-target: handler error", ex);
             }
@@ -356,6 +403,7 @@ public class Silicon extends Mod {
         // 卫星退役请求（客机 → 服务器）：主动击落本队一颗在轨卫星。
         // 鉴权与 sat-loic 同级：坐标→控制台存在→队伍匹配→enabled→unitId 确属本队卫星→限流。
         netServer.addPacketHandler("sat-retire", (p, data) -> {
+            if (p == null || data == null || world == null) return;
             try {
                 String[] parts = data.split("\\|", -1);
                 if (parts.length != 2) return;
@@ -363,13 +411,11 @@ public class Silicon extends Mod {
                 if (xy.length != 2) return;
                 mindustry.world.Tile tile = world.tile(
                         Integer.parseInt(xy[0].trim()), Integer.parseInt(xy[1].trim()));
-                if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild)) {
+                if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb)) {
                     return;
                 }
-                silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb =
-                        (silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild) tile.build;
                 if (cb.team != p.team() || !cb.enabled) return;
-                if (Time.time - cb.lastRetireRequest < LAUNCH_REQUEST_COOLDOWN_TICKS) return;
+                if (Time.time >= cb.lastRetireRequest && Time.time - cb.lastRetireRequest < LAUNCH_REQUEST_COOLDOWN_TICKS) return;
                 cb.lastRetireRequest = Time.time;
                 int unitId = Integer.parseInt(parts[1].trim());
                 mindustry.gen.Unit su = mindustry.gen.Groups.unit.getByID(unitId);
@@ -377,6 +423,7 @@ public class Silicon extends Mod {
                 // 只允许退役真正的卫星实体：否则这条包等于"任意客户端可击杀本队任意单位"
                 if (!silicon.content.SatelliteUnits.isSatellite(su)) return;
                 su.kill();
+            } catch (NumberFormatException ignored) {
             } catch (Exception ex) {
                 SiliconLog.err("sat-retire: handler error", ex);
             }
@@ -385,6 +432,7 @@ public class Silicon extends Mod {
         // 在轨卫星重绑信号编码请求（客机 → 服务器）：把本队一颗在轨卫星切到新的存活信号源编码（或解绑）。
         // 鉴权与 sat-loic 同级：坐标→控制台存在→队伍匹配→enabled→rebindSignal 内校验名册归属与活源。
         netServer.addPacketHandler("sat-rebind", (p, data) -> {
+            if (p == null || data == null || world == null || !allowServerPacket(p, "sat-rebind", 10f)) return;
             try {
                 String[] parts = data.split("\\|", -1);
                 if (parts.length != 3) return;
@@ -392,16 +440,15 @@ public class Silicon extends Mod {
                 if (xy.length != 2) return;
                 mindustry.world.Tile tile = world.tile(
                         Integer.parseInt(xy[0].trim()), Integer.parseInt(xy[1].trim()));
-                if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild)) {
+                if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb)) {
                     return;
                 }
-                silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb =
-                        (silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild) tile.build;
                 if (cb.team != p.team() || !cb.enabled) return;
                 int unitId = Integer.parseInt(parts[1].trim());
                 String newCode = parts[2].trim();
                 if (!newCode.isEmpty() && !silicon.world.meta.Signal.isValidCode(newCode)) return;
                 SatelliteManager.rebindSignal(p.team(), unitId, newCode);
+            } catch (NumberFormatException ignored) {
             } catch (Exception ex) {
                 SiliconLog.err("sat-rebind: handler error", ex);
             }
@@ -410,6 +457,7 @@ public class Silicon extends Mod {
         // 全域 LOIC 火控批处理请求（客机 → 服务器）：一键停火 / 一键开火 / 全员对星开关。
         // 协议：tx,ty|auto|sats（-1=不变，0=关，1=开）；服务端广播 sat-state 同步所有同队客机。
         netServer.addPacketHandler("sat-loic-all", (p, data) -> {
+            if (p == null || data == null || world == null || !allowServerPacket(p, "sat-loic-all", 15f)) return;
             try {
                 String[] parts = data.split("\\|", -1);
                 if (parts.length != 3) return;
@@ -417,17 +465,16 @@ public class Silicon extends Mod {
                 if (xy.length != 2) return;
                 mindustry.world.Tile tile = world.tile(
                         Integer.parseInt(xy[0].trim()), Integer.parseInt(xy[1].trim()));
-                if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild)) {
+                if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb)) {
                     return;
                 }
-                silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb =
-                        (silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild) tile.build;
                 if (cb.team != p.team() || !cb.enabled) return;
                 int autoCode = Integer.parseInt(parts[1].trim());
                 int satsCode = Integer.parseInt(parts[2].trim());
                 Boolean autoVal = autoCode < 0 ? null : (autoCode != 0);
                 Boolean satsVal = satsCode < 0 ? null : (satsCode != 0);
                 SatelliteManager.setAllLoic(p.team(), autoVal, satsVal);
+            } catch (NumberFormatException ignored) {
             } catch (Exception ex) {
                 SiliconLog.err("sat-loic-all: handler error", ex);
             }
@@ -435,6 +482,7 @@ public class Silicon extends Mod {
 
         // 全域 LOIC 一键清除手动点名标定请求（客机 → 服务器）：格式 "tx,ty"
         netServer.addPacketHandler("sat-loic-clear", (p, data) -> {
+            if (p == null || data == null || world == null || !allowServerPacket(p, "sat-loic-clear", 15f)) return;
             try {
                 String[] xy = data.split(",");
                 if (xy.length != 2) return;
@@ -445,6 +493,7 @@ public class Silicon extends Mod {
                 }
                 if (cb.team != p.team() || !cb.enabled) return;
                 SatelliteManager.clearAllLoicTargets(p.team());
+            } catch (NumberFormatException ignored) {
             } catch (Exception ex) {
                 SiliconLog.err("sat-loic-clear: handler error", ex);
             }
@@ -452,6 +501,7 @@ public class Silicon extends Mod {
 
         // 防空阵地批量信号同步请求（客机 → 服务器）：格式 "tx,ty|CODE|onlyUnbound(0/1)"
         netServer.addPacketHandler("sat-aa-bind", (p, data) -> {
+            if (p == null || data == null || world == null || !allowServerPacket(p, "sat-aa-bind", 20f)) return;
             try {
                 String[] parts = data.split("\\|", -1);
                 if (parts.length != 3) return;
@@ -467,6 +517,7 @@ public class Silicon extends Mod {
                 if (!silicon.world.meta.Signal.isValidCode(code)) return;
                 boolean onlyUnbound = Integer.parseInt(parts[2].trim()) != 0;
                 silicon.util.SignalAutoBind.batchBindAirDefense(p.team(), code, onlyUnbound);
+            } catch (NumberFormatException ignored) {
             } catch (Exception ex) {
                 SiliconLog.err("sat-aa-bind: handler error", ex);
             }
@@ -474,6 +525,7 @@ public class Silicon extends Mod {
 
         // 全队反卫星拦截塔目标优先策略批量切换请求（客机 → 服务器）：格式 "tx,ty|priority(0..3)"
         netServer.addPacketHandler("sat-aa-prio", (p, data) -> {
+            if (p == null || data == null || world == null || !allowServerPacket(p, "sat-aa-prio", 20f)) return;
             try {
                 String[] parts = data.split("\\|", -1);
                 if (parts.length != 2) return;
@@ -487,6 +539,7 @@ public class Silicon extends Mod {
                 if (cb.team != p.team() || !cb.enabled) return;
                 int prio = silicon.world.blocks.defense.AsatInterceptor.clampPriority(Integer.parseInt(parts[1].trim()));
                 silicon.util.SignalAutoBind.batchSetAsatPriority(p.team(), prio);
+            } catch (NumberFormatException ignored) {
             } catch (Exception ex) {
                 SiliconLog.err("sat-aa-prio: handler error", ex);
             }
@@ -494,6 +547,7 @@ public class Silicon extends Mod {
 
         // 定时/TOT 发射排程请求（客机 → 服务器）：格式 "tx,ty|arm(1/0)|orbit|hasTarget|targetX|targetY|corridor|timingMode|delaySec"
         netServer.addPacketHandler("sat-schedule", (p, data) -> {
+            if (p == null || data == null || world == null || !allowServerPacket(p, "sat-schedule", 15f)) return;
             try {
                 String[] parts = data.split("\\|", -1);
                 if (parts.length != 9) return;
@@ -510,21 +564,27 @@ public class Silicon extends Mod {
                     cb.cancelScheduleAuthority(silicon.world.blocks.satellite.SatelliteConsole.ABORT_MANUAL);
                     return;
                 }
-                int orbit = Integer.parseInt(parts[2].trim());
+                int orbit = arc.math.Mathf.clamp(Integer.parseInt(parts[2].trim()),
+                        silicon.world.blocks.satellite.SatelliteConsole.ORBIT_LEO,
+                        silicon.world.blocks.satellite.SatelliteConsole.ORBIT_SSO);
                 boolean hasTarget = Integer.parseInt(parts[3].trim()) != 0;
                 float tx = Float.parseFloat(parts[4].trim());
                 float ty = Float.parseFloat(parts[5].trim());
-                int corridor = Integer.parseInt(parts[6].trim());
+                if (hasTarget && (!Float.isFinite(tx) || !Float.isFinite(ty))) return;
+                int corridor = SatelliteManager.clampCorridor(Integer.parseInt(parts[6].trim()));
                 int timingMode = Integer.parseInt(parts[7].trim());
                 float delaySec = Float.parseFloat(parts[8].trim());
+                if (!Float.isFinite(delaySec)) return;
                 cb.armSchedule(hasTarget, tx, ty, corridor, timingMode, delaySec, orbit);
+            } catch (NumberFormatException ignored) {
             } catch (Exception ex) {
                 SiliconLog.err("sat-schedule: handler error", ex);
             }
         });
 
-        // LOIC 目标优先教范切换请求（客机 → 服务器）：格式 "tx,ty|unitId(-1=全队)|priority(0..2)"
+        // LOIC 目标优先种类切换请求（客机 → 服务器）：格式 "tx,ty|unitId(-1=全队)|priority(0..6)"
         netServer.addPacketHandler("sat-loic-prio", (p, data) -> {
+            if (p == null || data == null || world == null || !allowServerPacket(p, "sat-loic-prio", 10f)) return;
             try {
                 String[] parts = data.split("\\|", -1);
                 if (parts.length != 3) return;
@@ -543,59 +603,65 @@ public class Silicon extends Mod {
                 } else {
                     SatelliteManager.setLoicPriority(p.team(), unitId, prio);
                 }
+            } catch (NumberFormatException ignored) {
             } catch (Exception ex) {
                 SiliconLog.err("sat-loic-prio: handler error", ex);
             }
         });
 
+        // 启动时加载持久化的多人暂停模式与白名单（主机与专用服务器均可生效）
+        loadPauseSettings();
+
         // 多人暂停的服务端包处理器：必须注册在 init()——dedicated 服务器只触发 ServerLoadEvent、
         // 不触发 ClientLoadEvent，原先注册在 ClientLoadEvent 里时这四个处理器在专属服务器上
         // 永远不会生效（与 sat-launch 同因，故移到同一位置）
         netServer.addPacketHandler("pause", (p, time) -> {
-            if (p.admin || p.name.equals(state.map.author())) {
+            if (p == null || time == null || !allowServerPacket(p, "pause", 15f)) return;
+            boolean isHost = isPauseAdmin(p);
+            if (isHost) {
                 state.set(state.isPaused() ? GameState.State.playing : GameState.State.paused);
                 Call.clientPacketReliable(p.con, "paused", time);
                 SiliconLog.info(p.name + " pause");
                 return;
             }
 
-            if (Vars.pauseMode == 0) return;
-
-            if (Vars.pauseMode == 1) {
+            if (Vars.pauseMode == 1 || (Vars.pauseMode == 2 && p.name != null && Vars.pauseWhitelist.contains(p.name))) {
                 state.set(state.isPaused() ? GameState.State.playing : GameState.State.paused);
                 Call.clientPacketReliable(p.con, "paused", time);
                 SiliconLog.info(p.name + " pause");
                 return;
             }
 
-            if (Vars.pauseMode == 2 && Vars.pauseWhitelist.contains(p.name)) {
-                state.set(state.isPaused() ? GameState.State.playing : GameState.State.paused);
-                Call.clientPacketReliable(p.con, "paused", time);
-                SiliconLog.info(p.name + " pause");
-            }
+            // 拒绝时显式回包，终止客户端重试并提示无权限
+            Call.clientPacketReliable(p.con, "pause-denied", time);
         });
 
         netServer.addPacketHandler("pause-setmode", (p, data) -> {
-            if (!p.admin && !p.name.equals(state.map.author())) return;
+            if (p == null || data == null || !isPauseAdmin(p) || !allowServerPacket(p, "pause-cfg", 10f)) return;
             try {
                 Vars.pauseMode = Integer.parseInt(data.trim());
                 if (Vars.pauseMode < 0 || Vars.pauseMode > 2) Vars.pauseMode = 0;
+                savePauseSettings();
             } catch (NumberFormatException ignored) {}
         });
 
         netServer.addPacketHandler("pause-grant", (p, data) -> {
-            if (!p.admin && !p.name.equals(state.map.author())) return;
-            String target = data.trim();
-            if (target.isEmpty()) return;
+            if (p == null || data == null || !isPauseAdmin(p) || !allowServerPacket(p, "pause-cfg", 10f)) return;
+            String target = data.replace("\r", "").replace("\n", "").trim();
+            if (target.isEmpty() || target.length() > MAX_PAUSE_NAME_LEN) return;
+            if (Vars.pauseWhitelist.size >= MAX_PAUSE_WHITELIST) return;
             if (!Vars.pauseWhitelist.contains(target)) {
                 Vars.pauseWhitelist.add(target);
+                savePauseSettings();
             }
         });
 
         netServer.addPacketHandler("pause-revoke", (p, data) -> {
-            if (!p.admin && !p.name.equals(state.map.author())) return;
-            String target = data.trim();
-            Vars.pauseWhitelist.remove(target);
+            if (p == null || data == null || !isPauseAdmin(p) || !allowServerPacket(p, "pause-cfg", 10f)) return;
+            String target = data.replace("\r", "").replace("\n", "").trim();
+            if (Vars.pauseWhitelist.remove(target)) {
+                savePauseSettings();
+            }
         });
 
         // 主界面自动检查 GitHub 更新（可在设置中关闭；有更新才显示横幅，初始隐藏）
@@ -689,9 +755,10 @@ public class Silicon extends Mod {
             netClient.addPacketHandler("sat-state", s -> Core.app.post(() -> SatelliteManager.applyState(s)));
             // 卫星发射五阶段动画同步（服务器 → 全员客机）：格式 "ltx,lty|type|orbit|ctx,cty"
             netClient.addPacketHandler("sat-launch-fx", s -> Core.app.post(() -> {
+                if (s == null || world == null) return;
                 try {
                     String[] parts = s.split("\\|", -1);
-                    if (parts.length < 3 || world == null) return;
+                    if (parts.length < 3) return;
                     String[] lxy = parts[0].split(",");
                     if (lxy.length != 2) return;
                     int ltx = Integer.parseInt(lxy[0].trim());
@@ -722,6 +789,7 @@ public class Silicon extends Mod {
             }));
             // 离子炮开关回执（服务器 → 请求者）：用权威值覆盖客机的乐观更新
             netClient.addPacketHandler("sat-loic-result", s -> Core.app.post(() -> {
+                if (s == null) return;
                 try {
                     String[] f = s.split("\\|", -1);
                     if (f.length != 3) return;
@@ -734,14 +802,16 @@ public class Silicon extends Mod {
             }));
             // 离子炮手动优先打击标定广播（服务器 → 同队客机）：格式 "unitId|mode|p1|p2"
             netClient.addPacketHandler("sat-loic-target", s -> Core.app.post(() -> {
+                if (s == null) return;
                 try {
                     String[] f = s.split("\\|", -1);
                     if (f.length != 4) return;
-                    silicon.world.blocks.satellite.SatelliteConsole.applyLoicTarget(
-                            Integer.parseInt(f[0].trim()),
-                            Integer.parseInt(f[1].trim()),
-                            Float.parseFloat(f[2].trim()),
-                            Float.parseFloat(f[3].trim()));
+                    int unitId = Integer.parseInt(f[0].trim());
+                    int mode = Integer.parseInt(f[1].trim());
+                    float p1 = Float.parseFloat(f[2].trim());
+                    float p2 = Float.parseFloat(f[3].trim());
+                    if (!Float.isFinite(p1) || !Float.isFinite(p2)) return;
+                    silicon.world.blocks.satellite.SatelliteConsole.applyLoicTarget(unitId, mode, p1, p2);
                 } catch (NumberFormatException ignoredBadTarget) {
                 }
             }));
@@ -750,19 +820,23 @@ public class Silicon extends Mod {
                     silicon.world.blocks.satellite.SatelliteConsole.applyScheduleSync(s)));
             // 高价值卫星被动 ECM 诱饵爆闪特效与客机拦截塔失锁镜像（服务器 → 全员客机）：格式 "x|y[|unitId]"
             netClient.addPacketHandler("sat-ecm-fx", s -> Core.app.post(() -> {
+                if (s == null) return;
                 try {
                     String[] f = s.split("\\|", -1);
                     if (f.length < 2) return;
-                    silicon.util.SatelliteLaunchVfx.triggerEcmFx(
-                            Float.parseFloat(f[0].trim()),
-                            Float.parseFloat(f[1].trim()));
-                    if (f.length >= 3) {
+                    float ex = Float.parseFloat(f[0].trim());
+                    float ey = Float.parseFloat(f[1].trim());
+                    if (!Float.isFinite(ex) || !Float.isFinite(ey)) return;
+                    silicon.util.SatelliteLaunchVfx.triggerEcmFx(ex, ey);
+                    if (f.length >= 3 && mindustry.gen.Groups.unit != null) {
                         int uid = Integer.parseInt(f[2].trim());
                         mindustry.gen.Unit u = mindustry.gen.Groups.unit.getByID(uid);
                         if (u != null) {
-                            for (mindustry.gen.Building b : mindustry.gen.Groups.build) {
-                                if (b instanceof silicon.world.blocks.defense.AsatInterceptor.AsatInterceptorBuild ab
-                                        && ab.target == u) {
+                            arc.struct.Seq<silicon.world.blocks.defense.AsatInterceptor.AsatInterceptorBuild> asats =
+                                    silicon.world.blocks.defense.AsatInterceptor.allInterceptors();
+                            for (int i = 0; i < asats.size; i++) {
+                                silicon.world.blocks.defense.AsatInterceptor.AsatInterceptorBuild ab = asats.get(i);
+                                if (ab.target == u) {
                                     ab.lockTimer = 0f;
                                     ab.ecmBlindTimer = SatelliteManager.ECM_BLIND_TICKS;
                                 }
@@ -774,6 +848,7 @@ public class Silicon extends Mod {
             }));
             // 发射失败反馈（服务器 → 请求者）
             netClient.addPacketHandler("sat-result", s -> Core.app.post(() -> {
+                if (s == null || ui == null) return;
                 if (s.equals("disabled")) {
                     ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                     return;
@@ -807,10 +882,12 @@ public class Silicon extends Mod {
                 }
             }));
 
-            // 暂停请求的确认回包（服务器 → 请求者）：不置 complete 的话，客户端会每 60 秒
-            // 重发一次 "pause"（见下方 Trigger.update 的重试分支），且 pauseMode=0 时服务器不回包。
-            // 注意：本回调在 PR #50 同步上游时被误删过，勿再删。
+            // 暂停请求的确认/拒绝回包（服务器 → 请求者）
             netClient.addPacketHandler("paused", s -> Vars.pause.complete = true);
+            netClient.addPacketHandler("pause-denied", s -> Core.app.post(() -> {
+                Vars.pause.complete = true;
+                if (ui != null) ui.showInfoToast(Core.bundle.get("pause.denied"), 3f);
+            }));
         });
 
         Events.run(EventType.Trigger.update, () -> {
@@ -821,16 +898,28 @@ public class Silicon extends Mod {
                 SatelliteManager.periodicBroadcastAll();
             }
             if (net.client() && Core.settings.getBool("pauseRequest", true)) {
-                if (Core.input.keyTap(Binding.pause)) {
+                boolean typing = (Core.scene != null && Core.scene.hasKeyboard())
+                        || (ui != null && ui.chatfrag != null && ui.chatfrag.shown());
+                if (!typing && Core.input.keyTap(Binding.pause)) {
                     String time = String.valueOf((long) Time.time);
                     Call.serverPacketReliable("pause", time);
                     Vars.pause = new Vars.Pause(time);
                 } else if (!Vars.pause.complete && Vars.pause.time != null && !Vars.pause.time.isEmpty()) {
-                    float sentAt = Float.parseFloat(Vars.pause.time);
-                    if (Time.time - sentAt > 60f * 60f || Time.time < sentAt) {
-                        String time = String.valueOf((long) Time.time);
-                        Call.serverPacketReliable("pause", time);
-                        Vars.pause = new Vars.Pause(time);
+                    try {
+                        float sentAt = Float.parseFloat(Vars.pause.time);
+                        if (Time.time - sentAt > 60f * 60f || Time.time < sentAt) {
+                            if (Vars.pause.retries >= 2) {
+                                // 兼容不回包 pause-denied 的旧服务器：最多重试 2 次即停止，防止无休止重发
+                                Vars.pause.complete = true;
+                            } else {
+                                String time = String.valueOf((long) Time.time);
+                                Call.serverPacketReliable("pause", time);
+                                Vars.pause.time = time;
+                                Vars.pause.retries++;
+                            }
+                        }
+                    } catch (NumberFormatException ignored) {
+                        Vars.pause.complete = true;
                     }
                 }
             }
@@ -843,10 +932,12 @@ public class Silicon extends Mod {
         });
 
         // —— 消息面板开关按键 ——
-        // 默认 I 键切换面板展开/收起（可在按键设置中重绑定，仅游戏内生效）
+        // 默认 I 键切换面板展开/收起（可在按键设置中重绑定，仅游戏内且非输入态生效）
         Events.run(EventType.Trigger.update, () -> {
             if (!state.isGame()) return;
-            if (messagePanel != null && keyToggleMessagePanel != null
+            boolean typing = (Core.scene != null && Core.scene.hasKeyboard())
+                    || (ui != null && ui.chatfrag != null && ui.chatfrag.shown());
+            if (!typing && messagePanel != null && keyToggleMessagePanel != null
                 && Core.input.keyTap(keyToggleMessagePanel)) {
                 messagePanel.toggle();
             }
@@ -872,6 +963,7 @@ public class Silicon extends Mod {
                         t.add(name).growX().left();
                         t.button(Core.bundle.get("hubWhitelist.remove"), Styles.flatBordert, () -> {
                             Vars.pauseWhitelist.remove(name);
+                            savePauseSettings();
                             if (net.client()) Call.serverPacketReliable("pause-revoke", name);
                             rebuild[0].run();
                         }).padLeft(8f);
@@ -884,9 +976,12 @@ public class Silicon extends Mod {
                 TextField field = t.field("", text -> {}).growX().pad(8f).get();
                 field.setMessageText(Core.bundle.get("hubWhitelist.placeholder"));
                 t.button(Core.bundle.get("hubWhitelist.add"), Styles.flatBordert, () -> {
-                    String input = field.getText().trim();
-                    if (!input.isEmpty() && !Vars.pauseWhitelist.contains(input)) {
+                    String input = field.getText().replace("\r", "").replace("\n", "").trim();
+                    if (!input.isEmpty() && input.length() <= MAX_PAUSE_NAME_LEN
+                            && Vars.pauseWhitelist.size < MAX_PAUSE_WHITELIST
+                            && !Vars.pauseWhitelist.contains(input)) {
                         Vars.pauseWhitelist.add(input);
+                        savePauseSettings();
                         if (net.client()) Call.serverPacketReliable("pause-grant", input);
                         field.clearText();
                         rebuild[0].run();
@@ -900,40 +995,82 @@ public class Silicon extends Mod {
         dialog.show();
     }
 
+    /** 从持久化设置恢复多人暂停模式与白名单。 */
+    private static void loadPauseSettings() {
+        if (Core.settings == null) return;
+        int m = Core.settings.getInt("pauseMode", 0);
+        Vars.pauseMode = (m < 0 || m > 2) ? 0 : m;
+        Vars.pauseWhitelist.clear();
+        String saved = Core.settings.getString("pauseWhitelist", "");
+        if (saved != null && !saved.isEmpty()) {
+            for (String line : saved.split("\n")) {
+                String name = line.trim();
+                if (!name.isEmpty() && !Vars.pauseWhitelist.contains(name)) {
+                    Vars.pauseWhitelist.add(name);
+                }
+            }
+        }
+    }
+
+    /** 持久化多人暂停模式与白名单，避免重启服务器/客户端后配置丢失。 */
+    private static void savePauseSettings() {
+        if (Core.settings == null) return;
+        Core.settings.put("pauseMode", Vars.pauseMode);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < Vars.pauseWhitelist.size; i++) {
+            String n = Vars.pauseWhitelist.get(i);
+            if (n == null) continue;
+            n = n.replace("\r", "").replace("\n", "").trim();
+            if (n.isEmpty()) continue;
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(n);
+        }
+        Core.settings.put("pauseWhitelist", sb.toString());
+    }
+
     private void handlePauseCommand(Player p, String msg) {
+        if (p == null) return;
         String[] parts = msg.split(" ");
         if (parts.length < 2) return;
 
-        boolean isHost = p.admin || p.name.equals(state.map.author());
+        boolean isHost = isPauseAdmin(p);
 
         switch (parts[1]) {
             case "on":
                 if (!isHost) return;
                 Vars.pauseMode = 1;
-                Call.infoMessage(p.con, "[accent]Pause mode: Admins only");
+                savePauseSettings();
+                Call.infoMessage(p.con, "[accent]Pause mode: All players");
                 break;
             case "off":
                 if (!isHost) return;
                 Vars.pauseMode = 0;
-                Call.infoMessage(p.con, "[accent]Pause mode: Off");
+                savePauseSettings();
+                Call.infoMessage(p.con, "[accent]Pause mode: Admins only");
                 break;
             case "custom":
                 if (!isHost) return;
                 Vars.pauseMode = 2;
+                savePauseSettings();
                 Call.infoMessage(p.con, "[accent]Pause mode: Custom whitelist");
                 break;
             case "grant":
                 if (!isHost || parts.length < 3) return;
-                String grantTarget = parts[2];
-                if (!Vars.pauseWhitelist.contains(grantTarget)) {
+                String grantTarget = parts[2].replace("\r", "").replace("\n", "").trim();
+                if (!grantTarget.isEmpty() && grantTarget.length() <= MAX_PAUSE_NAME_LEN
+                        && Vars.pauseWhitelist.size < MAX_PAUSE_WHITELIST
+                        && !Vars.pauseWhitelist.contains(grantTarget)) {
                     Vars.pauseWhitelist.add(grantTarget);
+                    savePauseSettings();
                 }
                 Call.infoMessage(p.con, "[accent]Granted pause to: " + grantTarget);
                 break;
             case "revoke":
                 if (!isHost || parts.length < 3) return;
-                String revokeTarget = parts[2];
-                Vars.pauseWhitelist.remove(revokeTarget);
+                String revokeTarget = parts[2].trim();
+                if (Vars.pauseWhitelist.remove(revokeTarget)) {
+                    savePauseSettings();
+                }
                 Call.infoMessage(p.con, "[accent]Revoked pause from: " + revokeTarget);
                 break;
             case "list":

@@ -76,7 +76,7 @@ public class SatelliteIntel {
             Seq<Long> dead = null;
             for (ObjectMap.Entry<Long, Seq<Unit>> e : byPublisher) {
                 Float t = updatedAt.get(e.key);
-                if (t == null || now - t > STALE_TICKS) {
+                if (t == null || now < t || now - t > STALE_TICKS) {
                     if (dead == null) dead = new Seq<>();
                     dead.add(e.key);
                     continue;
@@ -148,8 +148,16 @@ public class SatelliteIntel {
      *   <li>间隔达到 {@link #MIN_SAMPLE_DT} 后计算差分速度并做指数平滑。</li>
      * </ul>
      */
+    /** 敌方卫星坠毁时清除所有队伍对该单位的速度轨迹记录，防止长局 tracks 表持续累积 */
+    public static void forgetUnit(int unitId) {
+        if (unitId < 0) return;
+        for (ObjectMap<Integer, ObservedTrack> teamTracks : tracks.values()) {
+            teamTracks.remove(unitId);
+        }
+    }
+
     public static void recordObservation(Team team, int unitId, float ux, float uy, float now) {
-        if (team == null || unitId < 0 || Float.isNaN(ux) || Float.isNaN(uy) || Float.isNaN(now)) return;
+        if (team == null || unitId < 0 || !Float.isFinite(ux) || !Float.isFinite(uy) || !Float.isFinite(now)) return;
         ObjectMap<Integer, ObservedTrack> teamTracks = tracks.get(team);
         if (teamTracks == null) {
             teamTracks = new ObjectMap<>();

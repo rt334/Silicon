@@ -105,16 +105,18 @@ public class GeneratorPump extends LiquidBlock {
         super.setBars();
 
         if (hasPower && outputsPower) {
-            boolean buffered = consPower.buffered;
-            float capacity = consPower.capacity;
+            if (consPower != null && (consPower.buffered || consPower.usage > 0f)) {
+                boolean buffered = consPower.buffered;
+                float capacity = consPower.capacity;
 
-            addBar("poweramount", entity -> new Bar(
-                    () -> buffered ? Core.bundle.format("bar.poweramount",
-                            Float.isNaN(entity.power.status * capacity) ? "<ERROR>" : UI.formatAmount((int)(entity.power.status * capacity))) :
-                            Core.bundle.get("bar.power"),
-                    () -> Pal.powerBar,
-                    () -> Mathf.zero(consPower.requestedPower(entity)) && entity.power.graph.getPowerProduced() + entity.power.graph.getBatteryStored() > 0f ? 1f : entity.power.status)
-            );
+                addBar("poweramount", entity -> new Bar(
+                        () -> buffered ? Core.bundle.format("bar.poweramount",
+                                Float.isNaN(entity.power.status * capacity) ? "<ERROR>" : UI.formatAmount((int)(entity.power.status * capacity))) :
+                                Core.bundle.get("bar.power"),
+                        () -> Pal.powerBar,
+                        () -> Mathf.zero(consPower.requestedPower(entity)) && entity.power.graph.getPowerProduced() + entity.power.graph.getBatteryStored() > 0f ? 1f : entity.power.status)
+                );
+            }
 
             addBar("power", (EasierMdyGeneratorPumpBuild entity) -> new Bar(() ->
                     Core.bundle.format("bar.poweroutput",
@@ -128,7 +130,9 @@ public class GeneratorPump extends LiquidBlock {
     @Override
     public void setStats() {
         super.setStats();
-        stats.add(Stat.powerUse, powerConsumption * 60f, StatUnit.powerSecond);
+        if (powerConsumption > 0f) {
+            stats.add(Stat.powerUse, powerConsumption * 60f, StatUnit.powerSecond);
+        }
         if (hasItems) {
             stats.add(Stat.productionTime, consumeTime / 60f, StatUnit.seconds);
         }
@@ -154,10 +158,12 @@ public class GeneratorPump extends LiquidBlock {
 
                             b.table(bt -> {
                                 bt.right().defaults().padRight(3).left();
-                                if(powerProduction * 60 != Float.MAX_VALUE)
+                                float netPowerPerSec = Math.max(0f, (powerProduction - powerConsumption) * 60f);
+                                if (powerProduction * 60f != Float.MAX_VALUE) {
                                     bt.add("[stat]"
-                                            + Strings.autoFixed(powerProduction * 60 * 1f
-                                            + 0f, 2) + "[lightgray]" + StatUnit.powerUnits.localized()).pad(5);
+                                            + Strings.autoFixed(netPowerPerSec, 2)
+                                            + "[lightgray]" + StatUnit.powerUnits.localized()).pad(5);
+                                }
                             }).right().grow().pad(10f).padRight(15f);
                         }).growX().pad(5).row();
                     }
@@ -201,7 +207,8 @@ public class GeneratorPump extends LiquidBlock {
 
     /** 检查图块能否生产某种液体 */
     protected boolean canPump(Tile tile){
-        return tile != null && tile.floor().liquidDrop != null && canPumpLiquids.contains(tile.floor().liquidDrop);
+        return tile != null && tile.floor() != null && tile.floor().liquidDrop != null
+                && canPumpLiquids.contains(tile.floor().liquidDrop);
     }
 
     @Override
@@ -261,9 +268,10 @@ public class GeneratorPump extends LiquidBlock {
 
         @Override
         public float getPowerProduction() {
-            return shouldConsume() ?
-                    (Mathf.lerp(0, powerProduction, optionalEfficiency)
-                            - (amount != 0 ? powerConsumption : 0)) * productionEfficiency : 0;
+            if (!shouldConsume()) return 0f;
+            float net = Mathf.lerp(0f, powerProduction, optionalEfficiency)
+                    - (amount != 0f ? powerConsumption : 0f);
+            return Math.max(0f, net * productionEfficiency);
         }
 
         @Override
@@ -287,6 +295,11 @@ public class GeneratorPump extends LiquidBlock {
 
             for(Tile other : tile.getLinkedTiles(tempTiles)){
                 if(canPump(other)){
+                    if(liquidDrop != null && other.floor().liquidDrop != liquidDrop){
+                        liquidDrop = null;
+                        amount = 0f;
+                        break;
+                    }
                     liquidDrop = other.floor().liquidDrop;
                     amount += other.floor().liquidMultiplier;
                 }
@@ -305,7 +318,7 @@ public class GeneratorPump extends LiquidBlock {
                     // 那是"满负荷"不是"冷启动"，只看产量会绕过欠压停转语义、从电池倒抽电
                     && power.graph.getLastPowerStored() <= 0.0001f;
             return enabled && (amount != 0 || liquids.currentAmount() != 0)
-                    && (power.status != 0 || graphCold);
+                    && power != null && (power.status != 0 || graphCold);
         }
 
         @Override
@@ -371,13 +384,20 @@ public class GeneratorPump extends LiquidBlock {
         public void read(Reads read, byte revision) {
             super.read(read, revision);
             warmup = read.f();
+            if (!Float.isFinite(warmup)) warmup = 0f;
             efficiencyMultiplier = read.f();
+            if (!Float.isFinite(efficiencyMultiplier) || efficiencyMultiplier < 0f) efficiencyMultiplier = 1f;
             productionEfficiency = read.f();
+            if (!Float.isFinite(productionEfficiency) || productionEfficiency < 0f) productionEfficiency = 0f;
             consTimer = read.f();
+            if (!Float.isFinite(consTimer) || consTimer < 0f) consTimer = 0f;
             totalProgress = read.f();
+            if (!Float.isFinite(totalProgress) || totalProgress < 0f) totalProgress = 0f;
             short liquidId = read.s();
-            liquidDrop = liquidId >= 0 ? content.liquids().get(liquidId) : null;
+            liquidDrop = (liquidId >= 0 && liquidId < content.liquids().size)
+                    ? content.liquids().get(liquidId) : null;
             amount = read.f();
+            if (!Float.isFinite(amount) || amount < 0f) amount = 0f;
         }
     }
 }

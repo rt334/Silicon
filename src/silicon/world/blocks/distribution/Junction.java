@@ -88,20 +88,26 @@ public class Junction extends LiquidJunction {
                     long l = buffer.buffers[i][0];
                     float time = BufferItem.time(l);
 
-                    // Check if item has waited long enough to move
-                    if (Time.time >= time + speed / timeScale || Time.time < time) {
+                    // Check if item has waited long enough to move (guard timeScale <= 0 against div-by-zero stall)
+                    if (timeScale > 0f && (Time.time >= time + speed / timeScale || Time.time < time)) {
 
                         Item item = content.item(BufferItem.item(l));
+                        if (item == null) {
+                            // 存档中若有已移除/无效物品 ID，直接弹出避免该通道永久卡死
+                            System.arraycopy(buffer.buffers[i], 1, buffer.buffers[i], 0, buffer.indexes[i] - 1);
+                            buffer.indexes[i]--;
+                            continue;
+                        }
                         Building dest = nearby(i);
 
                         // Skip blocks that don't want the item, keep waiting until they do
-                        if (item == null || dest == null || !dest.acceptItem(this, item) || dest.team != team) {
+                        if (dest == null || !dest.acceptItem(this, item) || dest.team != team) {
                             continue;
                         }
 
-                    // Transfer item to destination and shift buffer
-                    dest.handleItem(this, item);
-                    System.arraycopy(buffer.buffers[i], 1, buffer.buffers[i], 0, buffer.indexes[i] - 1);
+                        // Transfer item to destination and shift buffer
+                        dest.handleItem(this, item);
+                        System.arraycopy(buffer.buffers[i], 1, buffer.buffers[i], 0, buffer.indexes[i] - 1);
                         buffer.indexes[i]--;
                     }
                 }
@@ -115,7 +121,9 @@ public class Junction extends LiquidJunction {
          */
         @Override
         public void handleItem(Building source, Item item) {
+            if (source == null || item == null) return;
             int relative = source.relativeTo(tile);
+            if (relative < 0 || relative >= 4) return;
             buffer.accept(relative, item);
         }
 
@@ -127,9 +135,10 @@ public class Junction extends LiquidJunction {
          */
         @Override
         public boolean acceptItem(Building source, Item item) {
+            if (source == null || item == null) return false;
             int relative = source.relativeTo(tile);
 
-            if (relative == -1 || !buffer.accepts(relative)) return false;
+            if (relative < 0 || relative >= 4 || !buffer.accepts(relative)) return false;
             Building to = nearby(relative);
             return to != null && to.team == team;
         }

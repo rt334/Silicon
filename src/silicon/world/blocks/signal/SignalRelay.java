@@ -39,6 +39,8 @@ public class SignalRelay extends Block {
      *  与覆盖显示、频谱"可用度"同一口径，阈值以下=压不过底噪+干扰（或弱到无法解调）。
      *  取值 = 标度上限 / 30（原 15 标度下的 0.5），保持相对语义不变 */
     public static final float FORWARD_THRESHOLD = 3.3f;
+    /** 纯卫星供信选中菱标颜色（常量复用，避免 drawSelect 逐帧分配 Color） */
+    private static final arc.graphics.Color SAT_DIAMOND_COLOR = arc.graphics.Color.valueOf("4de0ff");
 
     public SignalRelay(String name) {
         super(name);
@@ -88,6 +90,7 @@ public class SignalRelay extends Block {
      * 每队中继器缓存（建筑放置/拆除/加载时标记失效重建，避免每帧遍历 Groups.build）。
      */
     private static final ObjectMap<Team, Seq<SignalRelayBuild>> relayCache = new ObjectMap<>();
+    private static final Seq<SignalRelayBuild> EMPTY = new Seq<>(0);
     private static boolean dirty = true;
 
     /** 标记缓存失效（建筑增删时调用） */
@@ -107,10 +110,12 @@ public class SignalRelay extends Block {
         }
     }
 
-    /** 收集某队伍的所有中继器（走缓存） */
+    /** 收集某队伍的所有中继器（走缓存，无命中返回静态空表避免每次调用分配） */
     public static Seq<SignalRelayBuild> allRelays(Team team) {
+        if (team == null) return EMPTY;
         rebuildCache();
-        Seq<SignalRelayBuild> list = relayCache.get(team, new Seq<>());
+        Seq<SignalRelayBuild> list = relayCache.get(team);
+        if (list == null) return EMPTY;
         // 自愈：同 SignalSource.allSources——拆除流程中 onRemoved() 早于建筑离开 Groups.build，
         // 那一瞬间触发的重建会把死中继器带回缓存，之后 H 覆盖会一直画出不存在的级联段。
         if (list.size > 0) {
@@ -224,17 +229,36 @@ public class SignalRelay extends Block {
             return null;
         }
 
+        /** signalChannel() 拓扑版本缓存：避免覆盖热路径每格线性扫描全部源与卫星 */
+        private int cachedChannelRev = Integer.MIN_VALUE;
+        private int cachedChannel = 1;
+        private String cachedChannelSrc = null;
+
         /** 发射信道：绑定信号源后与其保持一致；绑定卫星编码时用在轨卫星发射时固化的信道
          *  （源被拆不影响卫星信道的固化值；但卫星广播有上行门控——编码无存活地面源时卫星静默，
          *  本中继器也会随之去活，此方法仅在激活状态下被广播路径调用）；未绑定用自身 channel */
         public int signalChannel() {
-            SignalSource.SignalSourceBuild src = findSource();
-            if (src != null) return src.channel;
-            // 卫星中继：绑定编码有在轨卫星 → 用其发射时固化的信道（ SatelliteManager 名册）
-            for (silicon.util.SatelliteManager.SatelliteRecord r : silicon.util.SatelliteManager.satellites(team)) {
-                if (r.code != null && r.code.equals(selectedSource) && r.channel >= 1) return r.channel;
+            int rev = SignalChannel.topologyRevision();
+            if (cachedChannelRev == rev && java.util.Objects.equals(cachedChannelSrc, selectedSource)) {
+                return cachedChannel;
             }
-            return channel;
+            int resolved = channel;
+            SignalSource.SignalSourceBuild src = findSource();
+            if (src != null) {
+                resolved = src.channel;
+            } else if (selectedSource != null && !selectedSource.isEmpty()) {
+                // 卫星中继：绑定编码有在轨卫星 → 用其发射时固化的信道（SatelliteManager 名册）
+                for (silicon.util.SatelliteManager.SatelliteRecord r : silicon.util.SatelliteManager.satellites(team)) {
+                    if (r.code != null && r.code.equals(selectedSource) && r.channel >= 1) {
+                        resolved = r.channel;
+                        break;
+                    }
+                }
+            }
+            cachedChannelRev = rev;
+            cachedChannelSrc = selectedSource;
+            cachedChannel = resolved;
+            return resolved;
         }
 
         /**
@@ -458,7 +482,7 @@ public class SignalRelay extends Block {
                     Lines.circle(up.x, up.y, 6f);
                 } else if (active) {
                     Lines.stroke(1.6f);
-                    Draw.color(arc.graphics.Color.valueOf("4de0ff"), 0.85f);
+                    Draw.color(SAT_DIAMOND_COLOR, 0.85f);
                     Lines.poly(x, y, 4, 10f, 45f);
                 }
             }

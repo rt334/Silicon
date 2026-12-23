@@ -9,6 +9,7 @@ import arc.scene.ui.ScrollPane;
 import arc.scene.ui.TextButton;
 import arc.scene.ui.TextField;
 import arc.scene.ui.layout.Table;
+import arc.struct.ObjectSet;
 import arc.struct.Seq;
 import mindustry.game.Team;
 import mindustry.ui.Styles;
@@ -59,15 +60,19 @@ public class SignalBindUI {
         String[] lastSignature = {sourceSignature(team)};
         groupRef[0] = rebuild(grid, team, current.get(), onSelect, "");
 
-        // 实时刷新：地图上新增/拆除信号源或修改信道时自动重建列表，选中高亮始终与 current 同步
+        // 实时刷新：地图上新增/拆除信号源或修改信道时自动重建列表，选中高亮始终与 current 同步（5 tick 节流避免逐帧拼接签名）
+        int[] sigTick = {0};
         pane.update(() -> {
-            String sig = sourceSignature(team);
-            if (!sig.equals(lastSignature[0])) {
-                lastSignature[0] = sig;
-                groupRef[0] = rebuild(grid, team, current.get(), onSelect, search.getText().trim());
-            } else {
-                syncChecked(groupRef[0], current.get());
+            if (++sigTick[0] >= 5) {
+                sigTick[0] = 0;
+                String sig = sourceSignature(team);
+                if (!sig.equals(lastSignature[0])) {
+                    lastSignature[0] = sig;
+                    groupRef[0] = rebuild(grid, team, current.get(), onSelect, search.getText().trim());
+                    return;
+                }
             }
+            syncChecked(groupRef[0], current.get());
         });
     }
 
@@ -100,9 +105,11 @@ public class SignalBindUI {
         // 允许未选择信号：默认 minCheckCount=1 会在 add() 时强制勾选第一个按钮
         ButtonGroup<TextButton> group = new ButtonGroup<>();
         group.setMinCheckCount(0);
+        ObjectSet<String> seen = new ObjectSet<>();
         int count = 0;
         for (SignalSource.SignalSourceBuild sb : srcs) {
             String code = sb.signal == null ? "----" : sb.signal.name;
+            if (!seen.add(code)) continue;
             if (!filter.isEmpty() && !SatelliteConsole.fuzzyMatch(code, filter)) continue;
             any = true;
             String label = code + " [lightgray]#" + sb.channel + "[]";

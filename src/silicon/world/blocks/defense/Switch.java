@@ -35,7 +35,9 @@ public class Switch extends Block {
         rotate = true;
         group = BlockGroup.logic;
         // 配置同步开关自身状态 fE（联网经 Call.tileConfig 全端一致）；front 目标由 updateTile 同帧应用
-        config(Boolean.class, (building, value) -> ((SwitchBuild) building).fE = value);
+        config(Boolean.class, (building, value) -> {
+            if (value != null) ((SwitchBuild) building).fE = value;
+        });
         state = new TextureRegion[2];
     }
 
@@ -51,10 +53,20 @@ public class Switch extends Block {
 
     @Override
     public void drawDefaultPlanRegion(BuildPlan plan, Eachable<BuildPlan> list){
-        int trns = size / 2 + 1;
-        Building front = Vars.world.build(plan.tile().x + Geometry.d4(plan.rotation).x * trns, plan.tile().y + Geometry.d4(plan.rotation).y * trns);
+        boolean on;
+        if (plan.config instanceof Boolean b) {
+            on = b;
+        } else {
+            int trns = size / 2 + 1;
+            Tile pt = plan.tile();
+            Building front = (pt != null && Vars.world != null)
+                    ? Vars.world.build(pt.x + Geometry.d4(plan.rotation).x * trns, pt.y + Geometry.d4(plan.rotation).y * trns)
+                    : null;
+            on = front != null && !(front instanceof SwitchBuild)
+                    && (player == null || front.team == player.team()) && front.enabled;
+        }
         float a = Draw.getColorAlpha();
-        Draw.rect(front != null && front.enabled ? state[1] : state[0], plan.drawx(), plan.drawy(), !rotate || !rotateDraw ? 0 : plan.rotation * 90 + 90);
+        Draw.rect(on ? state[1] : state[0], plan.drawx(), plan.drawy(), !rotate || !rotateDraw ? 0 : plan.rotation * 90 + 90);
         if(plan.worldContext && player != null && teamRegion != null && teamRegion.found()){
             if(teamRegions[player.team().id] == teamRegion) Draw.color(player.team().color, a);
             Draw.rect(teamRegions[player.team().id], plan.drawx(), plan.drawy());
@@ -66,9 +78,12 @@ public class Switch extends Block {
 
     @Override
     public void placeEnded(Tile tile, @Nullable Unit builder, int rotation, @Nullable Object config) {
-        if (tile.build instanceof SwitchBuild build && build.front() != null
-            && build.front().team == build.team) { // #28 同队校验
-            build.fE = build.front().enabled;
+        // 仅在无预设配置时继承前方同队建筑的当前状态，保留蓝图/复制粘贴的开关预设
+        if (config == null && tile != null && tile.build instanceof SwitchBuild build) {
+            Building f = build.front();
+            if (f != null && !(f instanceof SwitchBuild) && f.team == build.team) { // #28 同队校验
+                build.fE = f.enabled;
+            }
         }
     }
 
@@ -77,34 +92,39 @@ public class Switch extends Block {
         @Override
         public void drawSelect() {
             super.drawSelect();
-            if (front() == null || (front() instanceof SwitchBuild)) return;
-            Drawf.selected(front(), SiliconTmp.c1.set(front().enabled ? Color.green : Color.red).a(Mathf.absin(4f, 1f)));
+            Building f = front();
+            if (f == null || (f instanceof SwitchBuild)) return;
+            if (player != null && f.team != player.team()) return;
+            Drawf.selected(f, SiliconTmp.c1.set(f.enabled ? Color.green : Color.red).a(Mathf.absin(4f, 1f)));
 
         }
 
         @Override
         public void draw() {
             super.draw();
-            Draw.rect(fE ? state[1] : state[0], x, y, this.drawrot() + 90);
+            TextureRegion reg = fE ? state[1] : state[0];
+            if (reg != null) Draw.rect(reg, x, y, this.drawrot() + 90);
         }
-
-
 
         @Override
         public void updateTile() {
             super.updateTile();
-            // #28 同队校验：不控制其它队伍建筑
-            if (front() != null && front().team == team && front().enabled != fE) front().enabled = fE;
+            // #28 同队校验：不控制其它队伍建筑，也不联动其它开关方块
+            Building f = front();
+            if (f != null && !(f instanceof SwitchBuild) && f.team == team && f.enabled != fE) {
+                f.enabled = fE;
+            }
         }
 
-/**
+        /**
          * 点按切换：对同队且非开关的目标建筑翻转其启用状态（标准 configure 链路，联网全端一致，
          * 与原版 SwitchBlock 相同）。返回 false 表示不弹配置菜单——点按即切换。
          */
         @Override
         public boolean configTapped() {
             // #28 同队校验
-            if (front() != null && front().team == team && !(front() instanceof SwitchBuild)) {
+            Building f = front();
+            if (f != null && f.team == team && !(f instanceof SwitchBuild)) {
                 configure(!fE);
                 Sounds.click.at(this);
             }

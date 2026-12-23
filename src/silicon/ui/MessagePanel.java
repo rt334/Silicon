@@ -31,8 +31,6 @@ import arc.struct.ObjectSet;
 import arc.struct.Seq;
 import arc.util.Align;
 import arc.util.Time;
-import java.util.ArrayList;
-import java.util.List;
 import mindustry.Vars;
 import mindustry.gen.Icon;
 import mindustry.gen.Tex;
@@ -84,7 +82,11 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
     /** 顶部标题栏（颜色逐帧按最顶部消息刷新）。 */
     private Table titleBar;
     /** 上一帧标题栏颜色（用于判断是否需要重设底色）。 */
-    private Color prevTitleColor;
+    private final Color prevTitleColor = new Color();
+    private boolean hasPrevTitleColor = false;
+    private final Color tmpTitleColor = new Color();
+    private final Vec2 tmpVec1 = new Vec2();
+    private final Vec2 tmpVec2 = new Vec2();
     /** 已读消息集合：客户端面板视图状态，独立于消息系统；新消息默认未读。 */
     private final ObjectSet<Message> readMessages = new ObjectSet<>();
     /** 上次展开时间（秒）：展开过渡期内不标记已读。 */
@@ -187,7 +189,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
         }
         if (unread != this.lastUnreadCount) {
             this.lastUnreadCount = unread;
-            this.unreadLabel.setText("【未读消息：" + unread + "】");
+            this.unreadLabel.setText(Core.bundle.format("message-panel.unread", unread));
         }
         float targetAlpha = unread > 0 ? 1f : 0f;
         if (Math.abs(this.unreadLabelAlpha - targetAlpha) > 0.005f) {
@@ -246,9 +248,10 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
             return;
         }
         Color target = this.titleBarColor();
-        if (this.prevTitleColor == null || Math.abs(this.prevTitleColor.r - target.r) > 0.01f || Math.abs(this.prevTitleColor.g - target.g) > 0.01f || Math.abs(this.prevTitleColor.b - target.b) > 0.01f || Math.abs(this.prevTitleColor.a - target.a) > 0.01f) {
+        if (!this.hasPrevTitleColor || Math.abs(this.prevTitleColor.r - target.r) > 0.01f || Math.abs(this.prevTitleColor.g - target.g) > 0.01f || Math.abs(this.prevTitleColor.b - target.b) > 0.01f || Math.abs(this.prevTitleColor.a - target.a) > 0.01f) {
             this.titleBar.background(this.tintBar(target));
-            this.prevTitleColor = target;
+            this.prevTitleColor.set(target);
+            this.hasPrevTitleColor = true;
         }
     }
 
@@ -265,10 +268,10 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
         for (Element e : this.list.getChildren()) {
             MessageRow r = (MessageRow) e;
             if (r.read || r.removing || r.entering) continue;
-            float topY = r.localToAscendantCoordinates(this.pane, new Vec2(0.0f, 0.0f)).y;
-            float bottomY = r.localToAscendantCoordinates(this.pane, new Vec2(0.0f, r.getHeight())).y;
             float rh = r.getHeight();
             if (rh <= 0.0f) continue;
+            float topY = r.localToAscendantCoordinates(this.pane, this.tmpVec1.set(0.0f, 0.0f)).y;
+            float bottomY = r.localToAscendantCoordinates(this.pane, this.tmpVec2.set(0.0f, rh)).y;
             float overlap = Math.min(bottomY, paneH) - Math.max(topY, 0.0f);
             if (overlap < rh * 0.95f) continue;
             r.read = true;
@@ -373,7 +376,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
         float toWidth = this.targetWidth();
         float contentWidth = toWidth - 8.0f; // 面板内容宽（去掉两侧 padding）
         this.clearChildren();
-        this.prevTitleColor = null;
+        this.hasPrevTitleColor = false;
         this.setSize(fromWidth, panelHeight);
         this.margin(0.0f);
         this.background(Styles.black3);
@@ -514,9 +517,9 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
                 case MEDIUM -> 0.55f; // 警告：基准透明度
                 case LOW -> 0.38f;    // 提示/常规：更透明
             };
-            return new Color(top.bubbleColor.r, top.bubbleColor.g, top.bubbleColor.b, alpha);
+            return this.tmpTitleColor.set(top.bubbleColor.r, top.bubbleColor.g, top.bubbleColor.b, alpha);
         }
-        return new Color(0.15f, 0.15f, 0.15f, 0.55f);
+        return this.tmpTitleColor.set(0.15f, 0.15f, 0.15f, 0.55f);
     }
 
     private Drawable tintBar(Color tint) {
@@ -575,6 +578,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
 
     @Override
     public void messageRemoved(Message msg, int index) {
+        this.readMessages.remove(msg);
         MessageRow row = this.findRow(msg);
         if (row == null || row.removing) {
             return;
@@ -586,6 +590,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
 
     @Override
     public void messageTrimmed(Message msg, int index) {
+        this.readMessages.remove(msg);
         MessageRow row = this.findRow(msg);
         if (row == null) {
             return;
@@ -597,6 +602,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
 
     @Override
     public void messagesCleared() {
+        this.readMessages.clear();
         this.list.clearChildren();
         this.list.setHeight(0.0f);
         this.list.invalidateHierarchy();
@@ -683,6 +689,10 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
         Cons<Message> expireListener;
         /** 移除动画完成回调（真正从列表删除该行）。 */
         Cons<MessageRow> onRemoveFinished;
+        /** 复用临时容器，避免每帧分配 ArrayList/Seq。 */
+        private final Seq<MessageRow> tmpRows = new Seq<>();
+        private final Seq<MessageRow> tmpExpired = new Seq<>();
+        private final Seq<MessageRow> tmpFinished = new Seq<>();
 
         private MessageList() {
         }
@@ -692,23 +702,25 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
             super.act(delta);
             this.reflow(delta);
             if (this.expireListener != null) {
-                ArrayList<MessageRow> expired = new ArrayList<>();
-                this.tickTimers(delta, expired);
-                for (MessageRow r : expired) {
-                    this.expireListener.get(r.msg);
+                this.tmpExpired.clear();
+                this.tickTimers(delta, this.tmpExpired);
+                for (int i = 0; i < this.tmpExpired.size; i++) {
+                    this.expireListener.get(this.tmpExpired.get(i).msg);
                 }
+                this.tmpExpired.clear();
             }
             if (this.onRemoveFinished != null) {
-                ArrayList<MessageRow> finished = new ArrayList<>();
+                this.tmpFinished.clear();
                 for (Element e : this.getChildren()) {
                     MessageRow r = (MessageRow) e;
                     if (r.removing && r.removedFinished) {
-                        finished.add(r);
+                        this.tmpFinished.add(r);
                     }
                 }
-                for (MessageRow r : finished) {
-                    this.onRemoveFinished.get(r);
+                for (int i = 0; i < this.tmpFinished.size; i++) {
+                    this.onRemoveFinished.get(this.tmpFinished.get(i));
                 }
+                this.tmpFinished.clear();
             }
         }
 
@@ -813,7 +825,8 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
         private void reflow(float delta) {
             float contentW = this.bubbleW;
             float inset = this.expanded ? 4.0f : 0.0f; // 气泡起始 x（左侧滚动条已由 pane 内部预留位）
-            Seq<MessageRow> rows = new Seq<>();
+            Seq<MessageRow> rows = this.tmpRows;
+            rows.clear();
             for (Element e : this.getChildren()) {
                 rows.add((MessageRow) e);
             }
@@ -898,7 +911,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
         }
 
         /** 推进已读且带时限消息的存活倒计时，到点记入 expiredOut。持续型消息不受时限约束（由消息源控制生命周期）。 */
-        void tickTimers(float delta, List<MessageRow> expiredOut) {
+        void tickTimers(float delta, Seq<MessageRow> expiredOut) {
             for (Element e : this.getChildren()) {
                 MessageRow r = (MessageRow) e;
                 if (r.msg.type == MessageType.PERSISTENT) continue;
@@ -941,8 +954,15 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
         private Label titleLabel;
         /** 内容标签引用（持续型消息每帧刷新其文本）。 */
         private Label contentLabel;
+        /** 展开态文本列（持续型消息初始无内容后续补内容时动态挂载）。 */
+        private Table textTable;
+        /** 图标控件引用（持续型消息图标变更时同步刷新）。 */
+        private Image iconImage;
+        private Drawable lastIcon;
         /** 上次应用的气泡填充色（持续型消息实时刷新用，避免每帧重建）。 */
-        private Color lastFill;
+        private final Color lastFill = new Color();
+        private boolean hasLastFill = false;
+        private final Color tmpFill = new Color();
         /** 是否为收起态（仅显示小方块）。 */
         private boolean collapsed = false;
         /** 正在播放插入（从左侧滑入淡入）动画。 */
@@ -1059,10 +1079,25 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
             }
         }
 
-        /** 持续型消息实时同步：每帧比较并应用消息源对标题/内容/颜色/图标的最新修改。 */
+        /** 持续型消息实时同步：每帧比较并应用消息源对标题/内容/颜色/图标的最新修改（展开与收起态均同步）。 */
         private void refreshLive() {
-            if (this.collapsed) return;
             boolean changed = false;
+            if (this.iconImage != null && this.msg.icon != this.lastIcon) {
+                this.iconImage.setDrawable(this.msg.icon);
+                this.lastIcon = this.msg.icon;
+                changed = true;
+            }
+            if (this.collapsed) {
+                Color want = this.msg.bubbleColor;
+                if (!this.hasLastFill || !sameColor(this.lastFill, want)) {
+                    this.background(tintStatic(want.r, want.g, want.b, want.a));
+                    this.lastFill.set(want);
+                    this.hasLastFill = true;
+                    changed = true;
+                }
+                if (changed) this.invalidateHierarchy();
+                return;
+            }
             if (this.titleLabel != null) {
                 String t = this.msg.currentTitle();
                 if (t != null && !t.equals(this.titleLabel.getText().toString())) {
@@ -1071,15 +1106,23 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
                 }
             }
             String c = this.msg.currentContent();
-            if (this.contentLabel != null && c != null && !c.equals(this.contentLabel.getText().toString())) {
+            if (this.contentLabel == null && this.textTable != null && c != null && !c.isEmpty()) {
+                this.contentLabel = new Label(c, Styles.outlineLabel);
+                this.contentLabel.setColor(this.msg.contentColor);
+                this.contentLabel.setWrap(true);
+                this.contentLabel.setFontScale(this.msg.contentScale);
+                this.textTable.add(this.contentLabel).growX().left().wrap().padTop(2.0f);
+                changed = true;
+            } else if (this.contentLabel != null && c != null && !c.equals(this.contentLabel.getText().toString())) {
                 this.contentLabel.setText(c);
                 changed = true;
             }
             // 按实际显示颜色（bubbleColor + 时限折半）比较，避免每帧因新 Drawable 实例而重建
             Color want = this.bubbleFillColor();
-            if (this.lastFill == null || !sameColor(this.lastFill, want)) {
+            if (!this.hasLastFill || !sameColor(this.lastFill, want)) {
                 this.background(tintStatic(want.r, want.g, want.b, want.a));
-                this.lastFill = want;
+                this.lastFill.set(want);
+                this.hasLastFill = true;
                 changed = true;
             }
             if (changed) {
@@ -1112,7 +1155,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
         /** 气泡填充色：时限消息透明度折半（让倒计时条更醒目）。 */
         private Color bubbleFillColor() {
             float a = this.msg.bubbleColor.a * (this.msg.ttl >= 0.0f ? 0.5f : 1.0f);
-            return new Color(this.msg.bubbleColor.r, this.msg.bubbleColor.g, this.msg.bubbleColor.b, a);
+            return this.tmpFill.set(this.msg.bubbleColor.r, this.msg.bubbleColor.g, this.msg.bubbleColor.b, a);
         }
 
         /** 画时限倒计时条：展开为满高条、收起为底部细条（仅已读瞬时型时限消息；持续型不受时限约束）。 */
@@ -1191,30 +1234,42 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
             this.squareBtn = null;
             this.titleLabel = null;
             this.contentLabel = null;
-            this.lastFill = null;
+            this.textTable = null;
+            this.iconImage = null;
+            this.lastIcon = this.msg.icon;
+            this.hasLastFill = false;
             if (this.collapsed) {
                 // 收起态：方块底色画在行上，图标与交互由铺满整方格的按钮负责（非单元格子项，逐帧对齐方块位置/尺寸）。
-                // 按钮承载悬停提示（Tooltip 挂按钮上，与标题栏切换按钮同一机制）与「点击=已读」。
+                // 按钮承载悬停提示（Tooltip 挂按钮上，与标题栏切换按钮同一机制）与「点击=已读+转发 onClick」。
                 this.background(tintStatic(this.msg.bubbleColor.r, this.msg.bubbleColor.g, this.msg.bubbleColor.b, this.msg.bubbleColor.a));
+                this.lastFill.set(this.msg.bubbleColor);
+                this.hasLastFill = true;
                 Button.ButtonStyle style = new Button.ButtonStyle();
                 style.up = tintStatic(1.0f, 1.0f, 1.0f, 0.0f);     // 平时透明，露出方块底色
                 style.over = tintStatic(1.0f, 1.0f, 1.0f, 0.22f);  // 悬停微微提亮，兼作 hover 反馈
                 style.down = tintStatic(1.0f, 1.0f, 1.0f, 0.35f);
                 this.squareBtn = new Button(style);
                 this.squareBtn.touchable = Touchable.enabled;
-                this.squareBtn.clicked(() -> MessagePanel.instance().markRead(MessageRow.this.msg));
+                this.squareBtn.clicked(() -> {
+                    MessagePanel panel = MessagePanel.instance();
+                    if (panel != null) panel.markRead(MessageRow.this.msg);
+                    if (MessageRow.this.msg.onClick != null) MessageRow.this.msg.onClick.run();
+                });
                 if (MessageRow.this.tooltip != null) {
                     this.squareBtn.addListener(MessageRow.this.tooltip);
                 }
                 this.addChild(this.squareBtn);
-                this.squareBtn.add(new Image(this.msg.icon)).size(ICON_SIZE).center();
+                this.iconImage = new Image(this.msg.icon);
+                this.squareBtn.add(this.iconImage).size(ICON_SIZE).center();
             } else {
                 Color fill = this.bubbleFillColor();
                 this.background(tintStatic(fill.r, fill.g, fill.b, fill.a));
-                this.lastFill = fill;
+                this.lastFill.set(fill);
+                this.hasLastFill = true;
                 this.margin(6.0f, 8.0f, 6.0f, 8.0f);
                 Table text = new Table();
                 text.left().top();
+                this.textTable = text;
                 this.titleLabel = new Label(this.msg.currentTitle(), Styles.outlineLabel);
                 this.titleLabel.setColor(this.msg.titleColor);
                 this.titleLabel.setWrap(true);
@@ -1229,10 +1284,10 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
                     text.add(this.contentLabel).growX().left().wrap().padTop(2.0f);
                 }
                 this.add(text).growX().left().padRight(8.0f);
-                this.image(this.msg.icon).size(ICON_SIZE).right();
-            }
-            if (this.msg.onClick != null) {
-                this.clicked(this.msg.onClick);
+                this.iconImage = this.image(this.msg.icon).size(ICON_SIZE).right().get();
+                if (this.msg.onClick != null) {
+                    this.clicked(this.msg.onClick);
+                }
             }
         }
 

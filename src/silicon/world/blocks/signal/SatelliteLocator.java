@@ -5,6 +5,7 @@ import arc.graphics.Color;
 import arc.graphics.g2d.Draw;
 import arc.graphics.g2d.Lines;
 import arc.scene.ui.layout.Table;
+import arc.struct.ObjectMap;
 import arc.struct.Seq;
 import arc.util.Time;
 import arc.util.io.Reads;
@@ -64,6 +65,42 @@ public class SatelliteLocator extends Block {
         return DEGRADED_RANGE_MIN_TILES + (DETECT_RANGE_TILES - DEGRADED_RANGE_MIN_TILES) * ratio;
     }
 
+    /** 每队卫星定位器缓存（建筑增删/换队/世界加载时失效重建，避免悬停/UI/自动绑定扫全图 Groups.build） */
+    private static final ObjectMap<Team, Seq<SatelliteLocatorBuild>> locatorCache = new ObjectMap<>();
+    private static final Seq<SatelliteLocatorBuild> EMPTY_LOCATORS = new Seq<>(0);
+    private static boolean cacheDirty = true;
+
+    public static void markDirty() {
+        cacheDirty = true;
+    }
+
+    private static void rebuildCache() {
+        if (!cacheDirty) return;
+        cacheDirty = false;
+        locatorCache.clear();
+        if (Groups.build == null) return;
+        for (Building b : Groups.build) {
+            if (b instanceof SatelliteLocatorBuild lb && !lb.removed) {
+                locatorCache.get(lb.team, Seq::new).add(lb);
+            }
+        }
+    }
+
+    /** 某队全部存活卫星定位器（零分配只读视图；自愈剔除已移除/换队实例） */
+    public static Seq<SatelliteLocatorBuild> allLocators(Team team) {
+        if (team == null) return EMPTY_LOCATORS;
+        rebuildCache();
+        Seq<SatelliteLocatorBuild> list = locatorCache.get(team);
+        if (list == null) return EMPTY_LOCATORS;
+        for (int i = list.size - 1; i >= 0; i--) {
+            SatelliteLocatorBuild lb = list.get(i);
+            if (lb.removed || !lb.isValid() || lb.team != team) {
+                list.remove(i);
+            }
+        }
+        return list;
+    }
+
     /**
      * 图鉴条目：探测半径与运行功耗。
      * <p>
@@ -74,7 +111,6 @@ public class SatelliteLocator extends Block {
     public void setStats() {
         super.setStats();
         stats.add(Stat.range, DETECT_RANGE_TILES, StatUnit.blocks);
-        stats.add(Stat.powerUse, 2000f, StatUnit.powerSecond);
     }
 
     /**
@@ -230,9 +266,11 @@ public class SatelliteLocator extends Block {
             Drawf.dashCircle(x, y, r, ringCol);
             if ((Vars.player == null || Vars.player.team() == team)
                     && selectedSignal != null && !selectedSignal.isEmpty()) {
-                for (Building b : Groups.build) {
-                    if (b instanceof silicon.world.blocks.defense.AsatInterceptor.AsatInterceptorBuild ab
-                            && ab.team == team && selectedSignal.equals(ab.selectedSignal)) {
+                Seq<silicon.world.blocks.defense.AsatInterceptor.AsatInterceptorBuild> asats =
+                        silicon.world.blocks.defense.AsatInterceptor.allInterceptors(team);
+                for (int i = 0; i < asats.size; i++) {
+                    silicon.world.blocks.defense.AsatInterceptor.AsatInterceptorBuild ab = asats.get(i);
+                    if (selectedSignal.equals(ab.selectedSignal)) {
                         Drawf.dashLine(ringCol, x, y, ab.x, ab.y);
                         Drawf.select(ab.x, ab.y, ab.block.size * 4f + 2f, ringCol);
                     }
@@ -267,6 +305,23 @@ public class SatelliteLocator extends Block {
             }).color(Color.lightGray).pad(2f).width(190f).wrap().left();
         }
 
+        /** 是否已进入拆除流程（onRemoved 置位）：避免拆除瞬间触发缓存重建时回流 */
+        public boolean removed = false;
+
+        @Override
+        public void placed() {
+            super.placed();
+            removed = false;
+            markDirty();
+        }
+
+        @Override
+        public void onProximityAdded() {
+            super.onProximityAdded();
+            removed = false;
+            markDirty();
+        }
+
         @Override
         public void changeTeam(Team next) {
             // 必须在 super.changeTeam 之前撤掉旧队下本座定位器的贡献：
@@ -276,10 +331,16 @@ public class SatelliteLocator extends Block {
             detected.clear();
             lastCount = 0;
             super.changeTeam(next);
+            markDirty();
         }
 
         @Override
         public void onRemoved() {
+            removed = true;
+            for (Seq<SatelliteLocatorBuild> list : locatorCache.values()) {
+                list.remove(this, true);
+            }
+            markDirty();
             SatelliteIntel.clearPublisher(team, selectedSignal, id);
             super.onRemoved();
         }

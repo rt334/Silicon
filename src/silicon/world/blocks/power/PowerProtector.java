@@ -33,8 +33,6 @@ import silicon.util.SiliconLog;
 
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import static mindustry.Vars.world;
-import static mindustry.content.Blocks.powerVoid;
 import static silicon.Vars.*;
 
 /**
@@ -59,8 +57,6 @@ public class PowerProtector extends PowerGenerator {
      * Speed of warmup animation transition
      */
     public float warmupSpeed = 0.1f;
-
-    private static final Seq<Building> emptySeq = new Seq<>(0);
 
     /**
      * Constructor for PowerProtector
@@ -103,22 +99,27 @@ public class PowerProtector extends PowerGenerator {
                         Strings.fixed(entity.getPowerProduction() * 60 * entity.timeScale(), 1) :
                         Strings.fixed(entity.tickRPower * 60 * entity.timeScale() * entity.repayStatus(), 1)),
                 () -> Pal.powerBar,
-                () -> entity.productionEfficiency));
+                () -> entity.status == 1 ? 1f : entity.status == -1 ? entity.repayStatus() : 0f));
 
         addBar("spent-power", (PowerProtectorBuild entity) -> new Bar(
                 () -> Core.bundle.format("bar.spent-power", UI.formatAmount((long) (entity.totalSpentPower))),
                 () -> Pal.powerBar,
-                () -> entity.totalSpentPower > 0 ? 1f : 0f
+                () -> entity.recoveryInitialDebt > 0d
+                        ? Mathf.clamp((float) (entity.totalSpentPower / entity.recoveryInitialDebt))
+                        : (entity.totalSpentPower > 0d ? 1f : 0f)
         ));
 
         addBar("protection", (PowerProtectorBuild entity) -> new Bar(
                 () -> entity.isInRecoveryMode() ? Core.bundle.get("block.silicon-power-protector.recovery") :
                         entity.isError() ? Core.bundle.get("block.silicon-power-protector.error") :
-                                entity.isInProtectionMode() ? Core.bundle.get("block.silicon-power-protector.protection") :
+                                entity.isInProtectionMode() ? Core.bundle.get("block.silicon-power-protector.protection")
+                                        + " (" + UI.formatTime(Math.max(0f, protectionTime - entity.protectionTimer)) + ")" :
                                         Core.bundle.get("block.silicon-power-protector.normal"),
                 () -> entity.isInRecoveryMode() ? Color.orange : entity.isError() ? Color.red :
                         entity.isInProtectionMode() ? Color.green : Color.white,
-                () -> 1f)
+                () -> entity.isInProtectionMode() ? Mathf.clamp(1f - entity.protectionTimer / Math.max(protectionTime, 1f)) :
+                        entity.isInRecoveryMode() && entity.recoveryInitialDebt > 0d
+                                ? Mathf.clamp((float) (entity.totalSpentPower / entity.recoveryInitialDebt)) : 1f)
         );
     }
 
@@ -131,27 +132,34 @@ public class PowerProtector extends PowerGenerator {
     public boolean canPlaceOn(Tile tile, Team team, int rotation) {
         AtomicBoolean canPlace = new AtomicBoolean(true);
         PowerNode.getNodeLinks(tile, this, team, other -> {
-            for (Building e : other.power.graph.consumers.items) {
-                if (e instanceof PowerProtectorBuild) {
+            if (!canPlace.get() || other == null || other.power == null) return;
+            Seq<Building> consumers = other.power.graph.consumers;
+            for (int i = 0; i < consumers.size; i++) {
+                if (consumers.items[i] instanceof PowerProtectorBuild) {
                     canPlace.set(false);
                     return;
                 }
             }
         });
+        if (!canPlace.get()) return false;
         BeamNode.getNodeLinks(tile, this, team, other -> {
-            for (Building e : other.power.graph.consumers.items) {
-                if (e instanceof PowerProtectorBuild) {
+            if (!canPlace.get() || other == null || other.power == null) return;
+            Seq<Building> consumers = other.power.graph.consumers;
+            for (int i = 0; i < consumers.size; i++) {
+                if (consumers.items[i] instanceof PowerProtectorBuild) {
                     canPlace.set(false);
                     return;
                 }
             }
         });
+        if (!canPlace.get()) return false;
         for (Point2 p : Edges.getEdges(size)) {
             Tile t = tile.nearby(p);
-            if (t != null && t.build != null && t.build.power != null && canPlace.get()) {
-                for (Building e : t.build.power.graph.consumers.items) {
-                    if (e instanceof PowerProtectorBuild) {
-                        canPlace.set(false);
+            if (t != null && t.build != null && t.build.power != null) {
+                Seq<Building> consumers = t.build.power.graph.consumers;
+                for (int i = 0; i < consumers.size; i++) {
+                    if (consumers.items[i] instanceof PowerProtectorBuild) {
+                        return false;
                     }
                 }
             }
@@ -169,14 +177,13 @@ public class PowerProtector extends PowerGenerator {
      * Internal building class for PowerProtector
      */
     public class PowerProtectorBuild extends GeneratorBuild {
-        /**
-         * Interval timer for periodic operations
-         */
-        private final Interval interval = new Interval();
+        /** 恢复期自动寻路连线节流计时（避免无可用电力节点时每帧全队扫建筑排序） */
+        private float linkRetryTimer = 0f;
         private byte status = 0;
         private float protectionTimer = 0f;
         private float growthTimer = 0f;
         private double totalSpentPower = 0f;
+        private double recoveryInitialDebt = 0d;
         private float tickPPower = 0f;
         private float lastTickPPower = 0f;
         private double rPowerPrincipal = 0f;
@@ -190,29 +197,62 @@ public class PowerProtector extends PowerGenerator {
          */
         @Override
         public void updateTile() {
+            if (power == null || power.graph == null) {
+                tickPPower = 0f;
+                lastTickPPower = 0f;
+                tickRPower = 0f;
+                lastTickRPower = 0f;
+                return;
+            }
             {
                 // #23 保护/恢复期间免疫外部关停（开关方块、逻辑控制等）：
                 // 被关停会把 status 清零进入空闲态，进而可被直接拆除
                 if (isInProtectionMode() || isInRecoveryMode()) {
                     if (!enabled) enabled = true;
                 }
-                if (!enabled && status == 0) return;
+                if (!enabled && status == 0) {
+                    tickPPower = 0f;
+                    lastTickPPower = 0f;
+                    tickRPower = 0f;
+                    lastTickRPower = 0f;
+                    return;
+                }
                 if (!enabled && status != 0) { status = 0; }
-                for (Building b : team.data().buildingTypes.get(block, emptySeq)) {
-                    if (power.graph.all.contains(b) && b != self()) {
-                        error = true;
-                        return;
+                boolean hasOtherProtector = false;
+                boolean hasPowerVoid = false;
+                Seq<Building> all = power.graph.all;
+                for (int i = 0; i < all.size; i++) {
+                    Building b = all.items[i];
+                    if (b == self()) continue;
+                    if (b instanceof PowerProtectorBuild) {
+                        hasOtherProtector = true;
+                        break;
+                    }
+                    if (b.block instanceof PowerVoid) {
+                        hasPowerVoid = true;
                     }
                 }
+                if (hasOtherProtector) {
+                    error = true;
+                    tickPPower = 0f;
+                    lastTickPPower = 0f;
+                    tickRPower = 0f;
+                    lastTickRPower = 0f;
+                    return;
+                }
                 error = false;
-                for (Building b : team.data().buildingTypes.get(powerVoid, emptySeq)) {
-                    if (b.block instanceof PowerVoid && power.graph.all.contains(b)) return;
+                if (hasPowerVoid) {
+                    tickPPower = 0f;
+                    lastTickPPower = 0f;
+                    tickRPower = 0f;
+                    lastTickRPower = 0f;
+                    return;
                 }
             }
 
             // Check if we should enter protection mode (when power is 0 or negative)
             if (status == 0 && powerStored.get(self()) <= Mathf.FLOAT_ROUNDING_ERROR &&
-                    power.graph.all.items.length > 0 && powerChanged.get(self()) < 0f && powerCapacity.get(self()) > 0 && !error) {
+                    power.graph.all.size > 0 && powerChanged.get(self()) < 0f && powerCapacity.get(self()) > 0 && !error) {
                 enterProtectionMode();
             }
 
@@ -224,7 +264,7 @@ public class PowerProtector extends PowerGenerator {
                 // 1. After 5 minutes have passed
                 // 2. After 30 seconds of continuous power growth
                 if (protectionTimer >= protectionTime || growthTimer >= exitGrowthTime
-                        || totalSpentPower >= Float.MAX_VALUE || power.graph.all.items.length == 0
+                        || totalSpentPower >= Float.MAX_VALUE || power.graph.all.size == 0
                         || powerCapacity.get(self()) == 0 || error || Double.isNaN(totalSpentPower)) {
                     exitProtectionMode(); // Exit protection mode
                 }
@@ -269,27 +309,43 @@ public class PowerProtector extends PowerGenerator {
                 updateTick();
             }
 
-            // 进入恢复时建立电网连接（仅首次或断开后重连），之后保持不中断
+            // 进入恢复时建立电网连接（仅首次或断开后节流重试，避免无可用节点时每帧全队扫描排序），之后保持不中断
+            if (node != null && (!node.isValid() || node.team != team)) {
+                node = null;
+            }
             if (node == null || !power.graph.all.contains(node)) {
-                // 尝试连接电网（如果尚未连接）
-                getLink(team, other -> {
-                    node = other;
-                    other.power.links.addUnique(pos());
-                    if (team == other.team) {
-                        power.links.addUnique(other.pos());
-                    }
-                    power.graph.addGraph(other.power.graph);
-                });
+                if (linkRetryTimer <= 0f) {
+                    linkRetryTimer = 30f;
+                    // 尝试连接电网（如果尚未连接）
+                    getLink(team, other -> {
+                        node = other;
+                        other.power.links.addUnique(pos());
+                        if (team == other.team) {
+                            power.links.addUnique(other.pos());
+                        }
+                        power.graph.addGraph(other.power.graph);
+                        linkRetryTimer = 0f;
+                    });
+                } else {
+                    linkRetryTimer = Math.max(0f, linkRetryTimer - Time.delta);
+                }
+            } else {
+                linkRetryTimer = 0f;
             }
 
             // Exit recovery mode when time is up or all spent power is consumed
             if (totalSpentPower <= 0 || Double.isNaN(totalSpentPower)) {
                 status = 0;
                 totalSpentPower = 0f;
+                recoveryInitialDebt = 0d;
                 tickRPower = 0f;
-                // 恢复完成：断开临时电网连接
+                lastTickRPower = 0f;
+                linkRetryTimer = 0f;
+                // 恢复完成：断开临时电网连接（仅断开仍存活且属于本队的节点）
                 if (node != null) {
-                    node.configureAny(pos());
+                    if (node.isValid() && node.team == team && node.power != null && node.power.links.contains(pos())) {
+                        node.configureAny(pos());
+                    }
                     node = null;
                 }
             }
@@ -297,7 +353,9 @@ public class PowerProtector extends PowerGenerator {
 
         private void exitProtectionMode() {
             growthTimer = tickPPower = lastTickPPower = 0f;
+            linkRetryTimer = 0f;
             status = -1;
+            recoveryInitialDebt = Math.max(totalSpentPower, 0d);
             // The Recovery period is the same as the protection period
             // How long the recovery period should last
             float rTime = Math.max(protectionTimer, 1f);
@@ -317,12 +375,12 @@ public class PowerProtector extends PowerGenerator {
             // Reduce the current spent power by the recovery amount
             totalSpentPower -= lastTickRPower;
 
-
-            // Also add interest at 1% per second of remaining spent power
-            double interestPerSecond = totalSpentPower * secondRecoveryRate / 60;// 0.1% per second
-
-            double interestPerTick = interestPerSecond / 60;
+            // Add interest at secondRecoveryRate (0.1%/s) of remaining spent power
+            double interestPerTick = totalSpentPower > 0d ? (totalSpentPower * secondRecoveryRate) / 60.0 : 0d;
             totalSpentPower += interestPerTick;
+            if (totalSpentPower > recoveryInitialDebt) {
+                recoveryInitialDebt = totalSpentPower;
+            }
             double dP = rPowerPrincipal + interestPerTick;
             if (dP < Float.MAX_VALUE) {
                 tickRPower = (float) Mathf.clamp(powerStored.get(self()) / 2 + powerChanged.get(self()) + lastTickRPower,
@@ -376,12 +434,13 @@ public class PowerProtector extends PowerGenerator {
         public void draw() {
             super.draw();
 
-            if (Mathf.zero(Renderer.laserOpacity) || isPayload() || team == Team.derelict) return;
+            if (Mathf.zero(Renderer.laserOpacity) || isPayload() || team == Team.derelict
+                    || power == null || power.graph == null) return;
 
             Draw.z(Layer.power);
             setupColor(power.graph.getSatisfaction());
 
-            if (node != null && team.data().buildings.contains(node)) {
+            if (node != null && node.isValid() && node.team == team) {
                 if (node instanceof PowerNode.PowerNodeBuild p)
                     ((PowerNode) p.block).drawLaser(x, y, node.x, node.y, size, node.block.size);
                 if (node instanceof BeamNode.BeamNodeBuild p) {
@@ -419,8 +478,14 @@ public class PowerProtector extends PowerGenerator {
 
             Seq<Building> buildings = team.data().buildings;
             if (buildings != null) {
-                buildings.each(b -> b instanceof PowerNode.PowerNodeBuild p && p.power.links.size < ((PowerNode) p.block).maxNodes, tempBuilds::add);
-                buildings.each(b -> b instanceof BeamNode.BeamNodeBuild p && p.power.links.size < ((PowerNode) p.block).maxNodes, tempBuilds::add);
+                // Only PowerNode supports arbitrary pos() link toggling; BeamNode uses orthogonal beams
+                // and cannot be cast to PowerNode.
+                for (int i = 0; i < buildings.size; i++) {
+                    Building b = buildings.items[i];
+                    if (b instanceof PowerNode.PowerNodeBuild p && p.power != null && p.power.links.size < ((PowerNode) p.block).maxNodes) {
+                        tempBuilds.add(p);
+                    }
+                }
             }
 
             tempBuilds.sort((a, b) -> {
@@ -459,16 +524,27 @@ public class PowerProtector extends PowerGenerator {
         public void read(Reads read, byte revision) {
             super.read(read, revision);
             status = read.b();
+            if (status != -1 && status != 0 && status != 1) status = 0;
             protectionTimer = read.f();
+            if (!Float.isFinite(protectionTimer) || protectionTimer < 0f) protectionTimer = 0f;
             growthTimer = read.f();
+            if (!Float.isFinite(growthTimer) || growthTimer < 0f) growthTimer = 0f;
             totalSpentPower = read.d();
+            if (!Double.isFinite(totalSpentPower) || totalSpentPower < 0d) totalSpentPower = 0d;
             tickPPower = read.f();
+            if (!Float.isFinite(tickPPower) || tickPPower < 0f) tickPPower = 0f;
             lastTickPPower = read.f();
+            if (!Float.isFinite(lastTickPPower) || lastTickPPower < 0f) lastTickPPower = 0f;
             rPowerPrincipal = read.d();
+            if (!Double.isFinite(rPowerPrincipal) || rPowerPrincipal < 0d) rPowerPrincipal = 0d;
             tickRPower = read.f();
+            if (!Float.isFinite(tickRPower) || tickRPower < 0f) tickRPower = 0f;
             lastTickRPower = read.f();
+            if (!Float.isFinite(lastTickRPower) || lastTickRPower < 0f) lastTickRPower = 0f;
             error = read.b() == 1;
             node = TypeIO.readBuilding(read);
+            linkRetryTimer = 0f;
+            recoveryInitialDebt = status == -1 ? Math.max(totalSpentPower, 0d) : 0d;
         }
     }
 }

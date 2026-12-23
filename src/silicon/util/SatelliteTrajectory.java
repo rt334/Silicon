@@ -142,6 +142,7 @@ public class SatelliteTrajectory {
     /** 取消全部轨迹钉选（换图/读档或一键清空时调用） */
     public static void clearPins() {
         pinnedUnits.clear();
+        WorldLaunchPicker.reset();
     }
 
     /** 当前已钉选的卫星数 */
@@ -150,6 +151,7 @@ public class SatelliteTrajectory {
     }
 
     public static void init() {
+        Events.on(EventType.ClientLoadEvent.class, e -> WorldLaunchPicker.initHud());
         Events.run(EventType.Trigger.drawOver, SatelliteTrajectory::update);
     }
 
@@ -352,8 +354,11 @@ public class SatelliteTrajectory {
         int hoveredId = hoveredUnit == null ? -1 : hoveredUnit.id;
         boolean hoveredDrawn = false;
 
-        // 世界画面快捷钉选：鼠标悬停在己方卫星上时，中键或 Shift+左键直接切换轨迹钉选
-        if (hoveredUnit != null && Core.scene != null && !Core.scene.hasMouse() && Core.input != null) {
+        // 世界画面快捷钉选：鼠标悬停在己方卫星上时，中键或 Shift+左键直接切换轨迹钉选（实景选点模式下让位）
+        if (!WorldLaunchPicker.isActive() && hoveredUnit != null && Vars.state != null && !Vars.state.isMenu()
+                && Core.scene != null && !Core.scene.hasMouse()
+                && !Core.scene.hasKeyboard() && !Core.scene.hasDialog()
+                && Core.input != null) {
             boolean quickPin = Core.input.keyTap(KeyCode.mouseMiddle)
                     || (Core.input.shift() && Core.input.keyTap(KeyCode.mouseLeft));
             if (quickPin) {
@@ -405,6 +410,9 @@ public class SatelliteTrajectory {
                 drawLoicManualControlOverlay(playerUnit, rangeDrawn);
             }
         }
+
+        // 实景地图精准发射选点覆层与交互
+        WorldLaunchPicker.update();
     }
 
     /**
@@ -568,8 +576,8 @@ public class SatelliteTrajectory {
         }
     }
 
-    private static void drawWorldDashedLine(float x1, float y1, float x2, float y2,
-                                            Color col, float alpha, float stroke, float dashLen) {
+    static void drawWorldDashedLine(float x1, float y1, float x2, float y2,
+                                    Color col, float alpha, float stroke, float dashLen) {
         float dist = Mathf.dst(x1, y1, x2, y2);
         if (dist < 4f || dashLen <= 0f) return;
         int segs = Math.max(2, (int) (dist / dashLen));
@@ -946,7 +954,7 @@ public class SatelliteTrajectory {
     }
 
     /** 世界空间紧凑战术标牌（暗底微框 + 描边字，保证各种地形清晰不糊） */
-    private static void drawWorldBadge(String text, float cx, float cy, Color col, float alpha, float zoomScl) {
+    static void drawWorldBadge(String text, float cx, float cy, Color col, float alpha, float zoomScl) {
         if (text == null || text.isEmpty() || Fonts.outline == null) return;
         Color prevColor = Tmp.c2.set(Fonts.outline.getColor());
         float prevSX = Fonts.outline.getData().scaleX;

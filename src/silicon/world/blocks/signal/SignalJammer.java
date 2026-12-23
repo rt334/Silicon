@@ -64,6 +64,7 @@ public class SignalJammer extends Block {
         // jamChannel == ch 统计）永远看不到它，而 addJammer 会按"信道 0"把 40%/12% 泄漏给信道 1/2
         // ——静默压制却无法从面板诊断。这里把 -1 之外的值一律夹到 [1, CHANNEL_MAX]。
         config(Integer.class, (SignalJammerBuild b, Integer v) -> {
+            if (v == null) return;
             b.jamChannel = (v == ALL) ? ALL : Mathf.clamp(v, 1, CHANNEL_MAX);
             SignalChannel.bumpRevision();
         });
@@ -109,11 +110,12 @@ public class SignalJammer extends Block {
         }
     }
 
-    /** 全部干扰器（走缓存，跨队伍）。顺带自愈剔除已拆除的（与 SignalSource.allSources 同款防护） */
+    /** 全部干扰器（走缓存，跨队伍）。顺带自愈剔除已拆除/失效的（与 SignalSource.allSources 同款防护） */
     public static Seq<SignalJammerBuild> allJammers() {
         rebuildCache();
         for (int i = jammerList.size - 1; i >= 0; i--) {
-            if (jammerList.get(i).removed) jammerList.remove(i);
+            SignalJammerBuild jb = jammerList.get(i);
+            if (jb.removed || !jb.isValid()) jammerList.remove(i);
         }
         return jammerList;
     }
@@ -131,6 +133,18 @@ public class SignalJammer extends Block {
         public int jamChannel = ALL;
         /** 是否已进入拆除流程（onRemoved 置位）：拆除瞬间重建缓存不得再把本干扰器算进去 */
         public boolean removed;
+        /** 上一 tick 是否正在发射干扰（供电/启停变化时立即推进拓扑版本刷新覆盖热力图） */
+        private boolean lastJamming = false;
+
+        @Override
+        public void updateTile() {
+            super.updateTile();
+            boolean nowJamming = jamming();
+            if (nowJamming != lastJamming) {
+                lastJamming = nowJamming;
+                SignalChannel.bumpRevision();
+            }
+        }
 
         @Override
         public void onProximityAdded() {

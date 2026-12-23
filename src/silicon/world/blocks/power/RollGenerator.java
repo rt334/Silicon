@@ -253,8 +253,9 @@ public class RollGenerator extends PowerGenerator {
                 return;
             }
 
-            lastCurrentPowerProduction = Float.isFinite(currentPowerProduction) ? currentPowerProduction : 0f;
-            if (!Float.isFinite(maxPowerGeneration)) {
+            lastCurrentPowerProduction = (Float.isFinite(currentPowerProduction) && currentPowerProduction > 0f)
+                    ? currentPowerProduction : 0f;
+            if (!Float.isFinite(maxPowerGeneration) || maxPowerGeneration < 0f) {
                 maxPowerGeneration = 0f;
             }
             currentPowerProduction = 0f;
@@ -279,13 +280,12 @@ public class RollGenerator extends PowerGenerator {
                 }
             }
 
-            // Update warmup progress
-            float target = Math.min(roll, maxPowerGeneration);
+            // Update warmup progress（钳制下限为 0：电网亏电时只降产停发，不反向倒抽电网加剧雪崩）
+            float target = Math.max(0f, Math.min(roll, maxPowerGeneration));
             warmupProgress = Mathf.approachDelta(warmupProgress, target > 0f ? 1f : 0f, warmupSpeed);
 
-            // Calculate new power generation: 1% per second = 1% / 60 per tick
-            // Limit minimum power generation to avoid stopping
-            currentPowerProduction = Mathf.lerp(lastCurrentPowerProduction, target, warmupProgress);
+            // Calculate new power generation: smoothly approach target
+            currentPowerProduction = Math.max(0f, Mathf.lerp(lastCurrentPowerProduction, target, warmupProgress));
         }
 
         /**

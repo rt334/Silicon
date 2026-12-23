@@ -149,6 +149,7 @@ public class BlockSearch{
                 && Core.scene != null
                 && !Core.scene.hasKeyboard()
                 && !Core.scene.hasDialog()
+                && !(ui != null && ui.chatfrag != null && ui.chatfrag.shown())
                 && field != null
                 && field.getScene() != null
                 && searchRow.visible){

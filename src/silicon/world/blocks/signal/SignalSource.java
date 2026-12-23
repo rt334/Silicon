@@ -83,6 +83,7 @@ public class SignalSource extends Block {
         });
         // 信道（1~5）
         config(Integer.class, (SignalSourceBuild b, Integer v) -> {
+            if (v == null) return;
             b.channel = Math.max(1, Math.min(SignalJammer.CHANNEL_MAX, v));
             SignalChannel.bumpRevision();
         });
@@ -123,6 +124,7 @@ public class SignalSource extends Block {
      * 每队信号源缓存（建筑放置/拆除/加载时标记失效重建，避免每帧遍历 Groups.build）。
      */
     private static final ObjectMap<Team, Seq<SignalSourceBuild>> sourceCache = new ObjectMap<>();
+    private static final Seq<SignalSourceBuild> EMPTY = new Seq<>(0);
     private static boolean dirty = true;
 
     /** 标记缓存失效（建筑增删时调用）；同步失效卫星上行门控缓存（SignalChannel.hasLiveSource） */
@@ -143,10 +145,12 @@ public class SignalSource extends Block {
         }
     }
 
-    /** 收集某队伍的所有信号源（走缓存；get 的 Supplier 形式避免缓存未命中之外也分配） */
+    /** 收集某队伍的所有信号源（走缓存，无命中返回静态空表避免每次调用分配） */
     public static Seq<SignalSourceBuild> allSources(Team team) {
+        if (team == null) return EMPTY;
         rebuildCache();
-        Seq<SignalSourceBuild> list = sourceCache.get(team, Seq::new);
+        Seq<SignalSourceBuild> list = sourceCache.get(team);
+        if (list == null) return EMPTY;
         // 自愈：缓存里不允许留下已拆除的源。拆除流程里 onRemoved() 早于建筑真正离开 Groups.build，
         // 那一刻若有代码查询源列表（中继器每 tick 的实时判定、频谱面板、H 覆盖、控制台面板），
         // 重建出来的缓存会把死源一起带回来并把 dirty 清掉，此后死源就永久留在列表里。
@@ -229,16 +233,23 @@ public class SignalSource extends Block {
         public float hopCooldown = 0f;
         /** 跳频巡检节流计数 */
         private int hopScanTimer = 0;
+        /** 上一 tick 是否正在发射（供电/启停变化时立即推进拓扑版本刷新覆盖热力图） */
+        private boolean lastEmitting = false;
         /** 是否已进入拆除流程（onRemoved 置位）：拆除瞬间触发的缓存重建不得再把本源算进去 */
         public boolean removed;
 
         @Override
         public void updateTile() {
             super.updateTile();
+            boolean nowEmitting = emitting();
+            if (nowEmitting != lastEmitting) {
+                lastEmitting = nowEmitting;
+                SignalChannel.bumpRevision();
+            }
             if (hopCooldown > 0f) {
                 hopCooldown = Math.max(0f, hopCooldown - delta());
             }
-            if (!autoHop || !emitting() || hopCooldown > 0f) return;
+            if (!autoHop || !nowEmitting || hopCooldown > 0f) return;
             if (Vars.net.active() && !silicon.util.SatelliteManager.isAuthority()) return;
             if (++hopScanTimer < HOP_CHECK_INTERVAL) return;
             hopScanTimer = 0;

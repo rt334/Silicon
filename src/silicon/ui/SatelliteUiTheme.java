@@ -45,7 +45,7 @@ public final class SatelliteUiTheme {
     }
 
     public static void ensureSkins() {
-        if (bgDeck != null) return;
+        if (bgDeck != null || mindustry.gen.Tex.whiteui == null) return;
         TextureRegionDrawable white = (TextureRegionDrawable) mindustry.gen.Tex.whiteui;
         bgDeck = white.tint(BG_DECK);
         bgCard = white.tint(BG_CARD);
@@ -96,6 +96,7 @@ public final class SatelliteUiTheme {
     }
 
     public static void panToWorld(float wx, float wy) {
+        if (!Float.isFinite(wx) || !Float.isFinite(wy)) return;
         if (Vars.control == null || Vars.control.input == null) return;
         Vars.control.input.panCamera(new Vec2(wx, wy));
     }
