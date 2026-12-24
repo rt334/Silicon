@@ -556,6 +556,7 @@ public class LoicWeapon extends Weapon {
             float bestToMark2 = Float.MAX_VALUE;
             if (ground) {
                 for (Building b : Groups.build) {
+                    if (!b.isValid() || b.block == null || !b.block.targetable) continue;
                     if (b.team == Team.derelict || b.team == unit.team) continue;
                     if (!unit.type.targetUnderBlocks && b.block.underBullets) continue;
                     float halfHit = b.hitSize() * 0.5f;
@@ -632,6 +633,7 @@ public class LoicWeapon extends Weapon {
         int bestGroundRank = Integer.MAX_VALUE;
         if (ground) {
             for (Building b : Groups.build) {
+                if (!b.isValid() || b.block == null || !b.block.targetable) continue;
                 if (b.team == Team.derelict || b.team == unit.team) continue;
                 if (!unit.type.targetUnderBlocks && b.block.underBullets) continue;
                 float reach = limit + b.hitSize() * 0.5f;
@@ -747,7 +749,7 @@ public class LoicWeapon extends Weapon {
         }
 
         if (target instanceof Building b) {
-            if (!b.isValid() || b.team == Team.derelict) return true;
+            if (!b.isValid() || b.block == null || !b.block.targetable || b.team == Team.derelict) return true;
             // 与 findTarget 对称：建筑永远只打敌方（不使用沙盒放宽）
             if (b.team == unit.team) return true;
             if (!unit.type.targetUnderBlocks && b.block.underBullets) return true;
