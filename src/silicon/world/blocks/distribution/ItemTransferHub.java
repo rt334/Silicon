@@ -525,14 +525,14 @@ public class ItemTransferHub extends Block {
         // 中枢间连接（独立列表）→ 网络邻居
         hub.hubLinks.each(pos -> {
             Building b = world.build(pos);
-            if (b instanceof ItemTransferHubBuild otherHub) {
+            if (b instanceof ItemTransferHubBuild otherHub && otherHub.team == hub.team) {
                 if (!hub.data.hubs.contains(otherHub)) hub.data.add(otherHub);
             }
         });
         // 普通连接（兼容旧存档里可能存在的中枢项）→ 网络/直连建筑
         hub.links.each(pos -> {
             Building b = world.build(pos);
-            if (b == null || !b.isValid() || b == hub) return;
+            if (b == null || !b.isValid() || b == hub || b.team != hub.team) return;
             if (b instanceof ItemTransferHubBuild otherHub) {
                 if (!hub.data.hubs.contains(otherHub)) hub.data.add(otherHub);
             } else if (shouldConnect(b)) {
@@ -904,6 +904,40 @@ public class ItemTransferHub extends Block {
         public void remove() {
             super.remove();
             allHubs.remove(this);
+        }
+
+        @Override
+        public void changeTeam(Team next) {
+            // 换队/被夺取：立即切断全部旧队连接与对端反向链接，防止 120 tick 内跨队盗取敌方核心/仓库物品
+            detachAllLinks();
+            super.changeTeam(next);
+        }
+
+        /** 清理本中枢自身链接、挂起项与数据，并同步摘除邻枢中的反向引用 */
+        private void detachAllLinks() {
+            int myPos = pos();
+            for (int i = 0; i < hubLinks.size; i++) {
+                Building nb = world.build(hubLinks.get(i));
+                if (nb instanceof ItemTransferHubBuild oh && oh != this) {
+                    oh.hubLinks.removeValue(myPos);
+                    oh.links.removeValue(myPos);
+                    rebuildData(oh);
+                }
+            }
+            for (int i = 0; i < allHubs.size; i++) {
+                ItemTransferHubBuild oh = allHubs.get(i);
+                if (oh != null && oh != this && (oh.hubLinks.contains(myPos) || oh.links.contains(myPos))) {
+                    oh.hubLinks.removeValue(myPos);
+                    oh.links.removeValue(myPos);
+                    rebuildData(oh);
+                }
+            }
+            links.clear();
+            hubLinks.clear();
+            pendingLinks.clear();
+            pendingAt.clear();
+            feedSnapshot.clear();
+            data.clear();
         }
 
         @Override
@@ -1285,7 +1319,7 @@ public class ItemTransferHub extends Block {
             // 收集待补消费者
             arc.struct.Seq<Building> consumers = new arc.struct.Seq<>();
             for (Building b : data.buildings) {
-                if (b.items == null || !b.isValid()) continue;
+                if (b.items == null || !b.isValid() || b.team != team) continue;
                 if (!isFactory(b)) continue;
                 if (b instanceof ItemTurret.ItemTurretBuild tb) {
                     ItemTurret tur = (ItemTurret) tb.block;
@@ -1441,7 +1475,7 @@ public class ItemTransferHub extends Block {
 
             for (Building producer : data.buildings) {
 
-                if (producer.items == null || producer.items.empty() || !producer.isValid()) {
+                if (producer.items == null || producer.items.empty() || !producer.isValid() || producer.team != team) {
                     continue;
                 }
 
@@ -1519,7 +1553,7 @@ public class ItemTransferHub extends Block {
          */
         private boolean forceTransferToStorage(Building supplier, StorageBlock.StorageBuild storage, Item item, int maxAmount){
             if (!relayable(this)) return false;
-            if (supplier.items == null || !supplier.isValid() || item.id >= supplier.items.length()) return false;
+            if (supplier.items == null || !supplier.isValid() || supplier.team != team || storage.team != team || item.id >= supplier.items.length()) return false;
             // 端点归属枢不可中转（欠压/禁用）→ 整条路径不可用：不搬运、不计费
             ItemTransferHubBuild srcHub = findOwnerHub(supplier);
             if (srcHub != null && !relayable(srcHub)) return false;
@@ -1601,7 +1635,7 @@ public class ItemTransferHub extends Block {
 
                 // 直连建筑：距离 1
                 for (Building b : data.buildings) {
-                    if (b == consumer || !b.isValid() || b.items == null) continue;
+                    if (b == consumer || !b.isValid() || b.team != team || b.items == null) continue;
                     if (item.id >= b.items.length() || b.items.get(item) <= 0) continue;
                     if (!supplierMatchesPass(b, item, pass)) continue;
                     if (!consumer.acceptItem(b, item)) continue;
@@ -1626,7 +1660,7 @@ public class ItemTransferHub extends Block {
                     ItemTransferHubBuild hub = bfsQueue.get(idx);
                     int d = bfsDists.get(idx) + 1;
                     for (Building b : hub.data.buildings) {
-                        if (b == consumer || !b.isValid() || b.items == null) continue;
+                        if (b == consumer || !b.isValid() || b.team != team || b.items == null) continue;
                         if (item.id >= b.items.length() || b.items.get(item) <= 0) continue;
                         if (!supplierMatchesPass(b, item, pass)) continue;
                         if (!consumer.acceptItem(b, item)) continue;
@@ -1674,7 +1708,7 @@ public class ItemTransferHub extends Block {
                 if (!(b instanceof StorageBlock.StorageBuild st)) continue;
                 if (b instanceof CoreBlock.CoreBuild) continue;
                 if (b == producer) continue; // 防自投自收：推送源不能作为自己的落点
-                if (!b.isValid() || b.items == null || item.id >= b.items.length()) continue;
+                if (!b.isValid() || b.team != team || b.items == null || item.id >= b.items.length()) continue;
                 // 不检查 acceptItem：原版仓库与核心容量联动，核心满会连带拒收；
                 // 以仓库自身容量为准即可
                 if (b.items.get(item) >= b.block.itemCapacity) continue;
@@ -1703,7 +1737,7 @@ public class ItemTransferHub extends Block {
                     if (!(b instanceof StorageBlock.StorageBuild st)) continue;
                     if (b instanceof CoreBlock.CoreBuild) continue;
                     if (b == producer) continue; // 防自投自收
-                    if (!b.isValid() || b.items == null || item.id >= b.items.length()) continue;
+                    if (!b.isValid() || b.team != team || b.items == null || item.id >= b.items.length()) continue;
                     if (b.items.get(item) >= b.block.itemCapacity) continue;
                     if (d < bestDist) {
                         best = st;
@@ -1736,7 +1770,7 @@ public class ItemTransferHub extends Block {
             int bestDist = Integer.MAX_VALUE;
 
             for (Building b : data.buildings) {
-                if (b instanceof CoreBlock.CoreBuild core && b.isValid()
+                if (b instanceof CoreBlock.CoreBuild core && b.isValid() && b.team == team
                     && core.acceptItem(producer, item) && coreHasRoomFor(core, item)) {
                     best = core;
                     bestDist = 1;
@@ -1788,7 +1822,7 @@ public class ItemTransferHub extends Block {
                 return false;
             }
 
-            if (supplier.items == null || !supplier.isValid() || item.id >= supplier.items.length() || supplier.items.get(item) <= 0) {
+            if (supplier.items == null || !supplier.isValid() || supplier.team != team || consumer.team != team || item.id >= supplier.items.length() || supplier.items.get(item) <= 0) {
                 return false;
             }
 
@@ -1914,7 +1948,7 @@ public class ItemTransferHub extends Block {
          * 「电力不足时完全停止工作」，路径选择不得经过不满足条件的中枢。
          */
         boolean relayable(ItemTransferHubBuild h) {
-            return h.enabled && h.power != null && h.power.status >= POWER_OK && !h.powerStarved;
+            return h.team == team && h.enabled && h.power != null && h.power.status >= POWER_OK && !h.powerStarved;
         }
 
         /** 单跳计费/计数：本枢写入计费平滑缓冲，远端枢写入延迟队列（下一帧并入）。 */
