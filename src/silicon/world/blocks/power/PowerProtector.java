@@ -381,10 +381,16 @@ public class PowerProtector extends PowerGenerator {
             if (totalSpentPower > recoveryInitialDebt) {
                 recoveryInitialDebt = totalSpentPower;
             }
-            double dP = rPowerPrincipal + interestPerTick;
+            if (totalSpentPower <= 0d) {
+                tickRPower = 0f;
+                return;
+            }
+            double maxRepay = Math.min(totalSpentPower, Float.MAX_VALUE);
+            double dP = Math.min(rPowerPrincipal + interestPerTick, maxRepay);
             if (dP < Float.MAX_VALUE) {
-                tickRPower = (float) Mathf.clamp(powerStored.get(self()) / 2 + powerChanged.get(self()) + lastTickRPower,
-                        Math.max(Mathf.FLOAT_ROUNDING_ERROR, dP), Float.MAX_VALUE);
+                double desired = powerStored.get(self()) / 2.0 + powerChanged.get(self()) + lastTickRPower;
+                tickRPower = (float) Math.min(maxRepay,
+                        Math.max(Math.max(Mathf.FLOAT_ROUNDING_ERROR, dP), desired));
             } else {
                 tickRPower = Float.MAX_VALUE;
             }
