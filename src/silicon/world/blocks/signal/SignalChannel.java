@@ -394,6 +394,14 @@ public class SignalChannel {
     /** 每信道最强身份对应的编码（"S"+编码 身份的第一个字符是 'S'；未绑定中继的 "R<pos>" 身份为 null） */
     private static final String[] bestCodeA = new String[SignalJammer.CHANNEL_MAX + 1];
     private static final float[] otherA = new float[SignalJammer.CHANNEL_MAX + 1];
+    // 全局视图同码多源聚合表（每信道最多 32 个独立身份，避免 S_A → S_B → R_A 遍历顺序产生虚假自干扰）
+    private static final int ID_CAP = 32;
+    private static final float[] totalA = new float[SignalJammer.CHANNEL_MAX + 1];
+    private static final int[] idCountA = new int[SignalJammer.CHANNEL_MAX + 1];
+    private static final String[][] idKeysA = new String[SignalJammer.CHANNEL_MAX + 1][ID_CAP];
+    private static final float[][] idMaxA = new float[SignalJammer.CHANNEL_MAX + 1][ID_CAP];
+    private static final float[][] idSumA = new float[SignalJammer.CHANNEL_MAX + 1][ID_CAP];
+    private static final Building[][] idSrcA = new Building[SignalJammer.CHANNEL_MAX + 1][ID_CAP];
     private static final float[] aciA = new float[SignalJammer.CHANNEL_MAX + 1];
     private static final float[] jamA = new float[SignalJammer.CHANNEL_MAX + 1];
     /** 指定编码视图：该编码在本信道的最强功率 / 其余全部身份的功率和 / 该编码最强那一台的建筑 */
@@ -593,21 +601,41 @@ public class SignalChannel {
         if (ch < SignalJammer.CHANNEL_MAX) aciA[ch + 1] += s * acir(1);
         if (ch > 2) aciA[ch - 2] += s * acir(2);
         if (ch < SignalJammer.CHANNEL_MAX - 1) aciA[ch + 2] += s * acir(2);
-        // 本信道：同身份取最强不互扰，不同身份计 CCI
-        if (id.equals(bestIdA[ch])) {
-            if (s > bestA[ch]) {
-                bestA[ch] = s;
-                bestSrcA[ch] = src;
-                bestCodeA[ch] = codeOfId(id);
+        // 全局视图：按身份聚合 max 与 sum（遍历结束后再用 totalA - sum(winner) 精确得到 CCI，消除虚假自干扰）
+        totalA[ch] += s;
+        if (viewId == null) {
+            int n = idCountA[ch];
+            int found = -1;
+            for (int k = 0; k < n; k++) {
+                if (id.equals(idKeysA[ch][k])) {
+                    found = k;
+                    break;
+                }
             }
-        } else if (s > bestA[ch]) {
-            otherA[ch] += bestA[ch];
-            bestA[ch] = s;
-            bestIdA[ch] = id;
-            bestSrcA[ch] = src;
-            bestCodeA[ch] = codeOfId(id);
-        } else {
-            otherA[ch] += s;
+            if (found >= 0) {
+                idSumA[ch][found] += s;
+                if (s > idMaxA[ch][found]) {
+                    idMaxA[ch][found] = s;
+                    idSrcA[ch][found] = src;
+                }
+            } else if (n < ID_CAP) {
+                idKeysA[ch][n] = id;
+                idMaxA[ch][n] = s;
+                idSumA[ch][n] = s;
+                idSrcA[ch][n] = src;
+                idCountA[ch] = n + 1;
+            } else {
+                // 超出槽位上限的极罕见场景回退到旧的单趟语义
+                if (s > bestA[ch]) {
+                    otherA[ch] += bestA[ch];
+                    bestA[ch] = s;
+                    bestIdA[ch] = id;
+                    bestSrcA[ch] = src;
+                    bestCodeA[ch] = codeOfId(id);
+                } else {
+                    otherA[ch] += s;
+                }
+            }
         }
         // 指定编码视图：本编码取最强（同码多台视为同一路信号），其余身份（含当前最强那一路）
         // 全部计入该编码面对的 CCI——这样显示出的强度就是该编码在该点真实可用的强度
@@ -767,6 +795,8 @@ public class SignalChannel {
             bestIdA[ch] = null;
             bestCodeA[ch] = null;
             otherA[ch] = 0f;
+            totalA[ch] = 0f;
+            idCountA[ch] = 0;
             aciA[ch] = 0f;
             jamA[ch] = 0f;
             viewA[ch] = 0f;
@@ -806,6 +836,32 @@ public class SignalChannel {
         // 每信道有效信号 = 信号功率 × 质量因子(SINR)：干扰压信噪比，不从幅度扣功率
         for (int ch = 1; ch <= SignalJammer.CHANNEL_MAX; ch++) {
             boolean byCode = viewId != null;
+            if (!byCode && idCountA[ch] > 0) {
+                int n = idCountA[ch];
+                int win = 0;
+                float winMax = idMaxA[ch][0];
+                for (int k = 1; k < n; k++) {
+                    if (idMaxA[ch][k] > winMax) {
+                        winMax = idMaxA[ch][k];
+                        win = k;
+                    }
+                }
+                if (winMax >= bestA[ch]) {
+                    bestA[ch] = winMax;
+                    bestIdA[ch] = idKeysA[ch][win];
+                    bestSrcA[ch] = idSrcA[ch][win];
+                    bestCodeA[ch] = codeOfId(bestIdA[ch]);
+                    otherA[ch] = Math.max(0f, totalA[ch] - idSumA[ch][win]);
+                } else {
+                    // 溢出槽位胜出：其余槽位总和计入 CCI
+                    otherA[ch] = Math.max(0f, totalA[ch] - bestA[ch]);
+                }
+                // 释放临时引用防泄漏
+                for (int k = 0; k < n; k++) {
+                    idKeysA[ch][k] = null;
+                    idSrcA[ch][k] = null;
+                }
+            }
             float sig = byCode ? viewA[ch] : bestA[ch];
             float baseI = NOISE_FLOOR + (byCode ? viewOtherA[ch] : otherA[ch]) + aciA[ch];
             float i = baseI + jamA[ch];
