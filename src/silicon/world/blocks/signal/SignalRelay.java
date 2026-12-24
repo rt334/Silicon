@@ -222,12 +222,17 @@ public class SignalRelay extends Block {
             return selfId;
         }
 
-        /** 查找绑定的信号源（按编号） */
-        public SignalSource.SignalSourceBuild findSource() {            if (selectedSource == null || selectedSource.isEmpty()) return null;
+        /** 查找绑定的信号源（按编号；多台同码时优先返回正在发射的源） */
+        public SignalSource.SignalSourceBuild findSource() {
+            if (selectedSource == null || selectedSource.isEmpty()) return null;
+            SignalSource.SignalSourceBuild fallback = null;
             for (SignalSource.SignalSourceBuild sb : SignalSource.allSources(team)) {
-                if (sb.signal != null && selectedSource.equals(sb.signal.name)) return sb;
+                if (sb.signal != null && selectedSource.equals(sb.signal.name)) {
+                    if (sb.emitting()) return sb;
+                    if (fallback == null) fallback = sb;
+                }
             }
-            return null;
+            return fallback;
         }
 
         /** signalChannel() 拓扑版本缓存：避免覆盖热路径每格线性扫描全部源与卫星 */

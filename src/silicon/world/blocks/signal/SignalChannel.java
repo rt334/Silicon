@@ -373,16 +373,22 @@ public class SignalChannel {
             if (outJam != null && outJam.length > 0) outJam[0] = 0f;
             return 0f;
         }
-        int ch = channelForCode(team, code);
-        float jam = (ch >= 1 && ch <= SignalJammer.CHANNEL_MAX) ? jammerAt(ch, wx, wy) : 0f;
-        if (outJam != null && outJam.length > 0) outJam[0] = jam;
         usableAll(team, wx, wy, codeProbeEff, codeProbeSrc, null, codeProbeCode, code);
-        if (ch >= 1 && ch <= SignalJammer.CHANNEL_MAX) {
-            return codeProbeEff[ch];
-        }
+        int bestCh = -1;
         float best = 0f;
+        int jammedCh = -1;
         for (int c = 1; c <= SignalJammer.CHANNEL_MAX; c++) {
-            if (codeProbeEff[c] > best) best = codeProbeEff[c];
+            if (codeProbeEff[c] > best) {
+                best = codeProbeEff[c];
+                bestCh = c;
+            }
+            if (jammedCh < 0 && lastUsableJammedCh[c]) {
+                jammedCh = c;
+            }
+        }
+        if (outJam != null && outJam.length > 0) {
+            int reportCh = bestCh >= 1 ? bestCh : (jammedCh >= 1 ? jammedCh : channelForCode(team, code));
+            outJam[0] = (reportCh >= 1 && reportCh <= SignalJammer.CHANNEL_MAX) ? jamA[reportCh] : 0f;
         }
         return best;
     }
