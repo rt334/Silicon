@@ -56,8 +56,8 @@ public class ItemTransferHub extends Block {
     static final int STARVE_COOLDOWN_TICKS = 60;
     /** 瞬时请求平滑窗口（tick）：批量计费摊入 30 帧衰减，避免突兀的耗电锋；调度先于求值保证守恒。 */
     static final int SMOOTH_TICKS = 30;
-    /** 探测请求下限（电力）：至少相当于一件物品经手的电费，用于实证电网供电能力。 */
-    static final float PROBE_DRAW = 10f;
+    /** 探测请求下限（每 tick 电力）：相当于一件物品经手的电费摊入 SMOOTH_TICKS（10/30 ≈ 0.333/t = 20/s，避免 600/s 死锁低功率电网）。 */
+    static final float PROBE_DRAW = 10f / SMOOTH_TICKS;
     /** 拓扑校正：建筑出现在本端后的延迟校正倒计时（tick；给原一次性广播落地时间再比对）。 */
     static final int HUB_TOPO_PREPARE_TICKS = 40;
     /** 拓扑校正常驻周期（tick）：一次性 config 广播被端端构造竞态丢弃时，靠此自愈。 */
@@ -849,6 +849,8 @@ public class ItemTransferHub extends Block {
         public float powerPerSecond = 0f;
         /** 计费平滑环形缓冲：瞬时请求 = 最近 SMOOTH_TICKS 帧计费均值，杜绝电网侧消耗跳变。 */
         private final float[] smoothBuf = new float[SMOOTH_TICKS];
+        /** 欠压/禁用瞬间尚未摊付完毕的计费余额：恢复后补缴，避免闪断 1 tick 免除 96.7% 电费。 */
+        private float unpaidDebt = 0f;
         private int smoothIdx = 0;
         /** 欠压冷却剩余 tick：>0 时完全停止工作（不调度、不计费、不可中转）。 */
         int starveCooldown = 0;
@@ -1207,6 +1209,9 @@ public class ItemTransferHub extends Block {
             // 工作——杜绝无源电网上因“零请求→status 恒为 1”而产生的白嫖式突发搬运，
             // 也避免逐帧在“要电/不要电”之间抖动造成消耗跳变与半功率偷跑。
             if (!enabled || power == null || power.status < POWER_OK) {
+                if (!powerStarved) {
+                    unpaidDebt += smoothSum();
+                }
                 powerStarved = true;
                 probing = false;
                 starveCooldown = STARVE_COOLDOWN_TICKS;
@@ -1215,9 +1220,9 @@ public class ItemTransferHub extends Block {
             } else if (starveCooldown > 0) {
                 powerStarved = true;
                 if (--starveCooldown == 0) {
-                    // 冷却结束：本帧发出探测请求（至少一件的经手电费），下一帧验证是否足额供给
+                    // 冷却结束：本帧发出探测请求（至少一件的经手电费摊平值），下一帧验证是否足额供给
                     probing = true;
-                    powerConsumed = Math.max(smoothSum() / SMOOTH_TICKS, PROBE_DRAW);
+                    powerConsumed = Math.max((smoothSum() + unpaidDebt) / SMOOTH_TICKS, PROBE_DRAW);
                 } else {
                     probing = false;
                     java.util.Arrays.fill(smoothBuf, 0f);
@@ -1225,6 +1230,10 @@ public class ItemTransferHub extends Block {
                 }
             } else {
                 // 运行态（含探测验证帧——能走到这里说明上一帧请求已被电网足额交付）
+                if (unpaidDebt > 0f) {
+                    smoothBuf[smoothIdx] += unpaidDebt;
+                    unpaidDebt = 0f;
+                }
                 powerStarved = false;
                 probing = false;
                 // 调度节流 6Hz：计费写入当前平滑槽后再求均值，保证每笔费用恰好摊入 10 帧

@@ -49,7 +49,7 @@ public class HubTransferStatsTest {
         static final float POWER_OK = 0.999f;
         static final int COOLDOWN = 60;
         static final int SMOOTH = 30;
-        static final float PROBE_DRAW = 10f;
+        static final float PROBE_DRAW = 10f / SMOOTH;
 
         final String name;
         boolean enabled = true, hasPower = true;
@@ -228,7 +228,7 @@ public class HubTransferStatsTest {
         check(near(d.powerConsumed, 0f, 0.0001f), "场景6b 冷却期请求为零");
         check(d.counts.sum == countsBefore, "场景6b 冷却期零搬运");
         d.frame();                                  // 冷却结束帧：发出探测请求
-        check(near(d.powerConsumed, 10f, 0.001f) && d.powerStarved, "场景6c 冷却结束发探测请求且不搬运");
+        check(near(d.powerConsumed, Hub.PROBE_DRAW, 0.001f) && d.powerStarved, "场景6c 冷却结束发探测请求且不搬运");
         d.frame();                                  // 探测被足额交付 → 恢复
         check(!d.powerStarved && !d.probing, "场景6d 探测通过恢复正常工作");
 
