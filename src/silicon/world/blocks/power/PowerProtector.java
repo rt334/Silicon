@@ -76,6 +76,8 @@ public class PowerProtector extends PowerGenerator {
         saveConfig = false;      // Don't save configuration
         displayFlow = false;     // Don't display flow
         drawArrow = false;  // Don't draw arrow
+        // 禁止超速穹顶缩放：PowerGraph 注入/抽取按 timeScale 放大，而电网净变化记账基于 1x
+        canOverdrive = false;
         consumePowerDynamic((entity) -> ((PowerProtectorBuild) entity).tickRPower).optional(false, false);
     }
 
@@ -293,9 +295,12 @@ public class PowerProtector extends PowerGenerator {
                 growthTimer = 0f;
             }
 
+            float dt = Math.max(delta(), Mathf.FLOAT_ROUNDING_ERROR);
             tickPPower = Math.max(-(powerChanged.get(self()) - lastTickPPower) - powerStored.get(self()), 0f);
 
-            totalSpentPower = Mathf.clamp(tickPPower + totalSpentPower, Mathf.FLOAT_ROUNDING_ERROR, Float.MAX_VALUE);
+            // PowerGraph 按 delta() 注入能量，债务累加必须同步乘 dt，消除 30/60/144 FPS 偏差
+            totalSpentPower = Math.min(Float.MAX_VALUE, Math.max(Mathf.FLOAT_ROUNDING_ERROR,
+                    totalSpentPower + (double) tickPPower * dt));
         }
 
         /**
@@ -379,13 +384,15 @@ public class PowerProtector extends PowerGenerator {
                 tickRPower = 0f;
                 return;
             }
+            float dt = Math.max(delta(), Mathf.FLOAT_ROUNDING_ERROR);
             lastTickRPower = tickRPower * repayStatus(); // #1 按电网实际交付比例偿还（本块为纯消费，generator efficiency 恒 0 曾致恢复期不耗电）
-            // Reduce the current spent power by the recovery amount
-            totalSpentPower -= lastTickRPower;
+            // PowerGraph 按 delta() 扣电，债务抵扣同步乘 dt
+            totalSpentPower -= (double) lastTickRPower * dt;
 
-            // Add interest at secondRecoveryRate (0.1%/s) of remaining spent power
-            double interestPerTick = totalSpentPower > 0d ? (totalSpentPower * secondRecoveryRate) / 60.0 : 0d;
-            totalSpentPower += interestPerTick;
+            // Add interest at secondRecoveryRate (0.1%/s) scaled by Time.delta
+            double interestThisFrame = totalSpentPower > 0d
+                    ? (totalSpentPower * secondRecoveryRate * Time.delta) / 60.0 : 0d;
+            totalSpentPower += interestThisFrame;
             if (totalSpentPower > recoveryInitialDebt) {
                 recoveryInitialDebt = totalSpentPower;
             }
@@ -393,11 +400,12 @@ public class PowerProtector extends PowerGenerator {
                 tickRPower = 0f;
                 return;
             }
-            double maxRepay = Math.min(totalSpentPower, Float.MAX_VALUE);
-            double dP = Math.min(rPowerPrincipal + interestPerTick, maxRepay);
+            double maxRate = Math.min(totalSpentPower / dt, Float.MAX_VALUE);
+            double interestRate = interestThisFrame / dt;
+            double dP = Math.min(rPowerPrincipal + interestRate, maxRate);
             if (dP < Float.MAX_VALUE) {
                 double desired = powerStored.get(self()) / 2.0 + powerChanged.get(self()) + lastTickRPower;
-                tickRPower = (float) Math.min(maxRepay,
+                tickRPower = (float) Math.min(maxRate,
                         Math.max(Math.max(Mathf.FLOAT_ROUNDING_ERROR, dP), desired));
             } else {
                 tickRPower = Float.MAX_VALUE;
