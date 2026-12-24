@@ -463,7 +463,7 @@ public class MessageSystem {
      */
     public static Message emergency(String title, String content) {
         return new Message(title, content).priority(Priority.HIGH)
-            .background(COLOR_EMERGENCY).titleColor(Color.white).icon(Icon.warning);
+            .background(COLOR_EMERGENCY).titleColor(Color.white).icon(Icon.warning, "warning");
     }
 
     /** 紧急模板 + 设时限：等同 {@link #emergency(String, String)} 再 {@link Message#life(float)}。 */
@@ -477,7 +477,7 @@ public class MessageSystem {
      */
     public static Message warning(String title, String content) {
         return new Message(title, content).priority(Priority.MEDIUM)
-            .background(COLOR_WARNING).titleColor(Color.white).icon(Icon.warning);
+            .background(COLOR_WARNING).titleColor(Color.white).icon(Icon.warning, "warning");
     }
 
     /** 警告模板 + 设时限。 */
@@ -490,7 +490,7 @@ public class MessageSystem {
      */
     public static Message info(String title, String content) {
         return new Message(title, content).priority(Priority.LOW)
-            .background(COLOR_INFO).titleColor(Color.white).icon(Icon.info);
+            .background(COLOR_INFO).titleColor(Color.white).icon(Icon.info, "info");
     }
 
     /** 提示模板 + 设时限。 */
@@ -503,7 +503,7 @@ public class MessageSystem {
      */
     public static Message normal(String title, String content) {
         return new Message(title, content).priority(Priority.LOW)
-            .background(COLOR_REGULAR).titleColor(Color.lightGray).icon(Icon.info);
+            .background(COLOR_REGULAR).titleColor(Color.lightGray).icon(Icon.info, "info");
     }
 
     /** 常规模板 + 设时限。 */
@@ -539,6 +539,8 @@ public class MessageSystem {
         public float titleScale = 1f;
         public float contentScale = 0.8f;
         public Drawable icon = Icon.info;
+        /** 图标名称（供无头服务器等 Icon.icons 为空的进程准确序列化图标） */
+        public String iconName = "info";
         public Drawable background = tint(0.45f, 0.45f, 0.45f, 0.4f);
         /** 气泡的基底颜色（rgb + 满透明度）；覆盖层默认自动采用它。 */
         public Color bubbleColor = new Color(0.45f, 0.45f, 0.45f, 1f);
@@ -624,7 +626,25 @@ public class MessageSystem {
         /** 设置正文字体缩放（默认 0.8）。 */
         public Message contentScale(float s) { this.contentScale = s; return this; }
         /** 设置图标：<b>展开行右侧</b>与<b>收起态小方块中央</b>均显示该图标。 */
-        public Message icon(Drawable i) { this.icon = i; return this; }
+        public Message icon(Drawable i) {
+            this.icon = i;
+            if (i == null) {
+                this.iconName = null;
+            } else if (i == Icon.warning) {
+                this.iconName = "warning";
+            } else if (i == Icon.info) {
+                this.iconName = "info";
+            } else {
+                this.iconName = null;
+            }
+            return this;
+        }
+        /** 设置图标并显式记录图标名称（无头服务端同步不丢失图标）。 */
+        public Message icon(Drawable i, String name) {
+            this.icon = i;
+            this.iconName = name;
+            return this;
+        }
         /** 设置优先级（决定分组排序）。 */
         public Message priority(Priority p) { this.priority = p; return this; }
         /** 直接指定气泡背景贴图（覆盖默认底色）。 */

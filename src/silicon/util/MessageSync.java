@@ -201,6 +201,7 @@ public class MessageSync implements MessageSystem.Listener {
         target.titleScale = src.titleScale;
         target.contentScale = src.contentScale;
         target.icon = src.icon;
+        target.iconName = src.iconName;
         target.titleKey = src.titleKey;
         target.contentKey = src.contentKey;
         target.title = src.title;
@@ -217,6 +218,7 @@ public class MessageSync implements MessageSystem.Listener {
         m.titleKey = clampLen(m.titleKey, MAX_CLIENT_KEY_LEN);
         m.contentKey = clampLen(m.contentKey, MAX_CLIENT_KEY_LEN);
         m.soundName = clampLen(m.soundName, MAX_CLIENT_KEY_LEN);
+        m.iconName = clampLen(m.iconName, MAX_CLIENT_KEY_LEN);
         if (!Float.isFinite(m.titleScale)) m.titleScale = 1f;
         else m.titleScale = Math.max(0.5f, Math.min(2f, m.titleScale));
         if (!Float.isFinite(m.contentScale)) m.contentScale = 0.8f;
@@ -424,7 +426,7 @@ public class MessageSync implements MessageSystem.Listener {
         out.writeInt(m.overlayColor.rgba8888());
         out.writeFloat(m.titleScale);
         out.writeFloat(m.contentScale);
-        out.writeUTF(iconName(m.icon));
+        out.writeUTF(m.iconName != null && !m.iconName.isEmpty() ? m.iconName : iconName(m.icon));
         if (includeKeys) {
             out.writeUTF(m.titleKey != null ? m.titleKey : "");
             out.writeUTF(m.contentKey != null ? m.contentKey : "");
@@ -472,6 +474,7 @@ public class MessageSync implements MessageSystem.Listener {
         m.overlayColor = overlayColor;
         m.titleScale = titleScale;
         m.contentScale = contentScale;
+        m.iconName = iconName;
         m.icon = resolveIcon(iconName);
         m.team = teamId >= 0 && teamId < Team.all.length ? Team.get(teamId) : null;
         m.global = global;

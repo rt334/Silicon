@@ -595,7 +595,6 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
         if (row == null) {
             return;
         }
-        this.list.getChildren().remove(row);
         row.remove();
         this.list.invalidateHierarchy();
     }
@@ -799,7 +798,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
             if (index < 0 || index >= this.getChildren().size) {
                 return;
             }
-            this.getChildren().remove(index).remove();
+            this.getChildren().get(index).remove();
             this.invalidateHierarchy();
         }
 

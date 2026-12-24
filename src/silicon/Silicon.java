@@ -155,9 +155,11 @@ public class Silicon extends Mod {
             silicon.world.blocks.signal.SatelliteLocator.markDirty();
             silicon.world.blocks.defense.AsatInterceptor.markDirty();
             serverPacketCooldowns.clear();
+            Vars.pause = new Vars.Pause("", true);
         });
         Events.on(EventType.WorldLoadEvent.class, e -> {
             serverPacketCooldowns.clear();
+            Vars.pause = new Vars.Pause("", true);
             SignalSource.markDirty();
             SignalRelay.markDirty();
             silicon.world.blocks.signal.SignalJammer.markDirty();
@@ -1035,18 +1037,19 @@ public class Silicon extends Mod {
                 boolean typing = (Core.scene != null && Core.scene.hasKeyboard())
                         || (ui != null && ui.chatfrag != null && ui.chatfrag.shown());
                 if (!typing && Core.input.keyTap(Binding.pause)) {
-                    String time = String.valueOf((long) Time.time);
+                    String time = String.valueOf(Time.millis());
                     Call.serverPacketReliable("pause", time);
                     Vars.pause = new Vars.Pause(time);
                 } else if (!Vars.pause.complete && Vars.pause.time != null && !Vars.pause.time.isEmpty()) {
                     try {
-                        float sentAt = Float.parseFloat(Vars.pause.time);
-                        if (Time.time - sentAt > 60f * 60f || Time.time < sentAt) {
+                        long sentAt = Long.parseLong(Vars.pause.time);
+                        long now = Time.millis();
+                        if (now - sentAt > 60_000L || now < sentAt) {
                             if (Vars.pause.retries >= 2) {
                                 // 兼容不回包 pause-denied 的旧服务器：最多重试 2 次即停止，防止无休止重发
                                 Vars.pause.complete = true;
                             } else {
-                                String time = String.valueOf((long) Time.time);
+                                String time = String.valueOf(now);
                                 Call.serverPacketReliable("pause", time);
                                 Vars.pause.time = time;
                                 Vars.pause.retries++;
