@@ -124,6 +124,18 @@ public class SatelliteManager {
         return Math.max(MIN_LEAD_SEC, standardLeadSec(orbit) * 0.6f);
     }
 
+    /** 统一计算当前计划时序下的飞临前置时长（秒），供预览、摘要与排程共用 */
+    public static float plannedLeadSec(int orbit, int timingMode, float delaySec, float worldW, float worldH) {
+        if (orbit == SatelliteConsole.ORBIT_GEO) return 0f;
+        if (timingMode == SatelliteConsole.TIMING_TOT) {
+            return solveTotSchedule(orbit, delaySec, worldW, worldH).leadSec;
+        }
+        if (timingMode == SatelliteConsole.TIMING_DELAY) {
+            return standardLeadSec(orbit);
+        }
+        return immediateLeadSec(orbit);
+    }
+
     /** 某颗在轨卫星是否具备被动自动电子诱饵（MEO / GEO / LOIC 具备，低成本 LEO 信号星不具备） */
     public static boolean hasPassiveEcm(SatelliteRecord r) {
         if (r == null) return false;

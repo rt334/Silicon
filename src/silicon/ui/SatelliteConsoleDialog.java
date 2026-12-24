@@ -1414,7 +1414,7 @@ public class SatelliteConsoleDialog extends BaseDialog {
             return "[#66e38f]" + Core.bundle.format("block.silicon-satellite-console.ui.plan.totReady",
                     Math.round(tot.launchWaitSec), Math.round(tot.leadSec), Math.round(tot.launchWaitSec + tot.leadSec)) + "[]";
         }
-        float lead = SatelliteManager.standardLeadSec(orbit);
+        float lead = SatelliteManager.plannedLeadSec(orbit, console.planTimingMode, console.planDelaySec, w, h);
         return "[#6fd8ff]" + Core.bundle.format("block.silicon-satellite-console.ui.plan.corridorLead",
                 Math.round(lead)) + "[]";
     }
@@ -3049,9 +3049,8 @@ public class SatelliteConsoleDialog extends BaseDialog {
 
             if (planOrbit != SatelliteConsole.ORBIT_GEO) {
                 float inset = SatelliteManager.scanInset(planOrbit);
-                float reqLead = console.planTimingMode == SatelliteConsole.TIMING_TOT
-                        ? SatelliteManager.solveTotSchedule(planOrbit, console.planDelaySec, worldW, worldH).leadSec
-                        : SatelliteManager.standardLeadSec(planOrbit);
+                float reqLead = SatelliteManager.plannedLeadSec(
+                        planOrbit, console.planTimingMode, console.planDelaySec, worldW, worldH);
                 SatelliteManager.solveCorridor(planOrbit, snapWX, snapWY, console.planCorridor,
                         worldW, worldH, inset, reqLead, tmpPickSol);
                 float duPerSec = 60f / SatelliteManager.orbitPeriod(planOrbit);
@@ -3139,9 +3138,8 @@ public class SatelliteConsoleDialog extends BaseDialog {
             float previewDur = SatelliteTrajectory.PREVIEW_SECONDS;
 
             if (console.planHasTarget) {
-                float reqLead = console.planTimingMode == SatelliteConsole.TIMING_TOT
-                        ? SatelliteManager.solveTotSchedule(planOrbit, console.planDelaySec, worldW, worldH).leadSec
-                        : SatelliteManager.standardLeadSec(planOrbit);
+                float reqLead = SatelliteManager.plannedLeadSec(
+                        planOrbit, console.planTimingMode, console.planDelaySec, worldW, worldH);
                 SatelliteManager.solveCorridor(planOrbit, console.planTargetX, console.planTargetY,
                         console.planCorridor, worldW, worldH, inset, reqLead, tmpLaunchSol);
                 u0 = tmpLaunchSol.uLaunch;

@@ -389,9 +389,8 @@ public final class WorldLaunchPicker {
         float passY = snapY;
         if (planOrbit != SatelliteConsole.ORBIT_GEO) {
             float inset = SatelliteManager.scanInset(planOrbit);
-            float reqLead = activeConsole.planTimingMode == SatelliteConsole.TIMING_TOT
-                    ? SatelliteManager.solveTotSchedule(planOrbit, activeConsole.planDelaySec, worldW, worldH).leadSec
-                    : SatelliteManager.standardLeadSec(planOrbit);
+            float reqLead = SatelliteManager.plannedLeadSec(
+                    planOrbit, activeConsole.planTimingMode, activeConsole.planDelaySec, worldW, worldH);
             SatelliteManager.solveCorridor(planOrbit, snapX, snapY, activeConsole.planCorridor,
                     worldW, worldH, inset, reqLead, tmpSol);
             float duPerSec = 60f / SatelliteManager.orbitPeriod(planOrbit);
