@@ -317,6 +317,13 @@ public class SignalSource extends Block {
             // 夺取/换队：旧队的 (team, code) 缓存必须失效，否则旧队中继器/卫星
             // 依据残留缓存继续广播一个已不属于它的编码，直到下一次增删源才纠正
             markDirty();
+            if (Vars.net != null && Vars.net.server()) {
+                if (signal != null) {
+                    silicon.util.NetSync.sendTeamConfig(this, signal.name);
+                }
+                silicon.util.NetSync.sendTeamConfig(this, Integer.valueOf(channel));
+                silicon.util.NetSync.sendTeamConfig(this, Boolean.valueOf(autoHop));
+            }
         }
 
         /** 供电是否充足（power.status：0=无电，1=满电） */
