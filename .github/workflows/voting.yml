@@ -14,10 +14,12 @@ permissions:
 
 jobs:
   democracy:
+    if: github.event_name != 'issue_comment' || github.event.issue.pull_request
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Evaluate vote
-        uses: Xiaobei09/git-democracy@main
+        uses: Xiaobei09/git-democracy@16dda99fd57afc4eed4bb60d6bfe4406ceef88b0 # main
         with:
+          # .voting.yml / .voters.yml 当前位于仓库根目录（.github/workflows/ 下无副本）
           configPath: .
