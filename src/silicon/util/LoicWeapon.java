@@ -340,7 +340,7 @@ public class LoicWeapon extends Weapon {
     public static boolean isLowValueBuilding(Building b) {
         if (b == null || b.block == null) return true;
         if (b instanceof silicon.world.blocks.distribution.ItemTransferHub.ItemTransferHubBuild) return false;
-        if (b instanceof silicon.world.blocks.power.GeneratorPump.GeneratorPumpBuild) return false;
+        if (b.block instanceof silicon.world.blocks.power.GeneratorPump) return false;
         if (b.block instanceof Turret) return false;
         if (b.block instanceof PowerGenerator) return false;
         if (b.block instanceof CoreBlock) return false;
