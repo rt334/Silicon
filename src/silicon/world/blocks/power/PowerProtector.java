@@ -134,7 +134,7 @@ public class PowerProtector extends PowerGenerator {
     public boolean canPlaceOn(Tile tile, Team team, int rotation) {
         AtomicBoolean canPlace = new AtomicBoolean(true);
         PowerNode.getNodeLinks(tile, this, team, other -> {
-            if (!canPlace.get() || other == null || other.power == null) return;
+            if (!canPlace.get() || other == null || other.power == null || other.power.graph == null) return;
             Seq<Building> consumers = other.power.graph.consumers;
             for (int i = 0; i < consumers.size; i++) {
                 if (consumers.items[i] instanceof PowerProtectorBuild) {
@@ -145,7 +145,7 @@ public class PowerProtector extends PowerGenerator {
         });
         if (!canPlace.get()) return false;
         BeamNode.getNodeLinks(tile, this, team, other -> {
-            if (!canPlace.get() || other == null || other.power == null) return;
+            if (!canPlace.get() || other == null || other.power == null || other.power.graph == null) return;
             Seq<Building> consumers = other.power.graph.consumers;
             for (int i = 0; i < consumers.size; i++) {
                 if (consumers.items[i] instanceof PowerProtectorBuild) {
@@ -157,7 +157,8 @@ public class PowerProtector extends PowerGenerator {
         if (!canPlace.get()) return false;
         for (Point2 p : Edges.getEdges(size)) {
             Tile t = tile.nearby(p);
-            if (t != null && t.build != null && t.build.power != null) {
+            if (t != null && t.build != null && t.build.team == team
+                    && t.build.power != null && t.build.power.graph != null) {
                 Seq<Building> consumers = t.build.power.graph.consumers;
                 for (int i = 0; i < consumers.size; i++) {
                     if (consumers.items[i] instanceof PowerProtectorBuild) {
