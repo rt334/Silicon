@@ -404,6 +404,8 @@ public class SatelliteManager {
                     // 从当前位置近似续接轨迹：主轴对齐（EW=经度，SSO=纬度，GEO=定点方位角）
                     if (r.orbit == SatelliteConsole.ORBIT_GEO) {
                         r.phase = Mathf.atan2(u.x - cx, u.y - cy) / Mathf.PI2;
+                        r.geoX = u.x;
+                        r.geoY = u.y;
                     } else if (r.orbit == SatelliteConsole.ORBIT_SSO) {
                         r.phase = u.y / Vars.world.unitHeight();
                     } else {
