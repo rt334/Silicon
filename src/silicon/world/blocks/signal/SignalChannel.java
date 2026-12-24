@@ -868,9 +868,14 @@ public class SignalChannel {
             effOut[ch] = sig * sinrQuality(sig, i);
             groundJammedCh[ch] = sig > 0f && effOut[ch] <= 0f && jamA[ch] > 0f
                     && sig * sinrQuality(sig, baseI) > 0f;
-            srcOut[ch] = byCode ? viewSrcA[ch] : bestSrcA[ch];
+            if (!byCode && effOut[ch] <= 0f) {
+                srcOut[ch] = null;
+                if (codeOut != null) codeOut[ch] = null;
+            } else {
+                srcOut[ch] = byCode ? viewSrcA[ch] : bestSrcA[ch];
+                if (codeOut != null) codeOut[ch] = byCode ? viewCode : bestCodeA[ch];
+            }
             if (intOut != null) intOut[ch] = i;
-            if (codeOut != null) codeOut[ch] = byCode ? viewCode : bestCodeA[ch];
         }
     }
 }
