@@ -189,7 +189,8 @@ public class SignalRelay extends Block {
                     && (!Vars.net.active() || silicon.util.SatelliteManager.isAuthority())
                     && !SignalChannel.hasUplink(team, selectedSource)) {
                 selectedSource = null;
-                configure("");
+                SignalChannel.bumpRevision();
+                if (Vars.net.server()) silicon.util.NetSync.sendTeamConfig(this, "");
             }
             // 实时检测能否转发：每 tick 按 SINR 有效强度重算——干扰器开关、信号源断电/禁用、
             // 绑定变更、级联上下游变化都在同一 tick 生效。

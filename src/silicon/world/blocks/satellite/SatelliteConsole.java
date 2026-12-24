@@ -501,7 +501,7 @@ public class SatelliteConsole extends Block {
             }
             if (selectedSignal != null && !selectedSignal.isEmpty() && !SignalChannel.hasUplink(team, selectedSignal)) {
                 selectedSignal = null;
-                configure("");
+                if (Vars.net != null && Vars.net.server()) silicon.util.NetSync.sendTeamConfig(this, "");
                 if (scheduleActive) {
                     cancelScheduleAuthority(ABORT_SIGNAL_LOST);
                 }

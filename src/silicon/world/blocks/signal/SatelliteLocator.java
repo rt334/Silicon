@@ -197,7 +197,7 @@ public class SatelliteLocator extends Block {
                 SatelliteIntel.clearPublisher(team, selectedSignal, id);
                 if (!Vars.net.active() || SatelliteManager.isAuthority()) {
                     selectedSignal = null;
-                    configure("");
+                    if (Vars.net.server()) silicon.util.NetSync.sendTeamConfig(this, "");
                 }
                 bound = false;
             }
