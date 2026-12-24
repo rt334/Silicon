@@ -150,6 +150,23 @@ public class BlockSearch{
             if(!showHistoryEnabled()) closeHistory();
         }
 
+        //global outside-click dismissal: closes history dropdown and releases field focus even when clicking the map/HUD outside PlacementFragment
+        if(Core.scene != null
+                && ((historyList != null && historyList.visible) || (field != null && Core.scene.getKeyboardFocus() == field))
+                && (Core.input.keyTap(KeyCode.mouseLeft) || Core.input.keyTap(KeyCode.mouseRight))){
+            arc.math.geom.Vec2 stage = Core.scene.screenToStageCoordinates(
+                    arc.util.Tmp.v1.set(Core.input.mouseX(), Core.input.mouseY()));
+            Element hit = Core.scene.hit(stage.x, stage.y, true);
+            boolean insideSearch = hit != null && (hit.isDescendantOf(searchRow)
+                    || (historyList != null && hit.isDescendantOf(historyList)));
+            if(!insideSearch){
+                closeHistory();
+                if(field != null && Core.scene.getKeyboardFocus() == field){
+                    Core.scene.setKeyboardFocus(null);
+                }
+            }
+        }
+
         //shortcut key (default '/') focuses the search input without typing the trigger char into it
         if(state.isGame()
                 && Silicon.keyBlockSearch != null
