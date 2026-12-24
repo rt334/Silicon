@@ -401,15 +401,22 @@ public class ItemTransferHub extends Block {
             if (other == null || !other.isValid() || other == entity) return;
             if (!linkValid(entity, other)) return;
 
+            int targetPos = other.pos();
             // 中枢间连接独立存储（hubLinks，无上限、粉色条）；普通连接走 links（≤maxConnections）
             boolean hubTarget = other instanceof ItemTransferHubBuild;
             IntSeq mine = hubTarget ? entity.hubLinks : entity.links;
 
-            if (mine.contains(pos)) {
-                mine.removeValue(pos);
+            boolean alreadyLinked = mine.contains(targetPos) || (pos != targetPos && mine.contains(pos))
+                    || (hubTarget && (entity.links.contains(targetPos) || (pos != targetPos && entity.links.contains(pos))));
+            if (alreadyLinked) {
+                mine.removeValue(targetPos);
+                if (pos != targetPos) mine.removeValue(pos);
                 if (hubTarget) {
+                    entity.links.removeValue(targetPos);
+                    if (pos != targetPos) entity.links.removeValue(pos);
                     ItemTransferHubBuild oh = (ItemTransferHubBuild) other;
                     oh.hubLinks.removeValue(entity.pos());
+                    oh.links.removeValue(entity.pos());
                     rebuildData(oh);
                 }
                 rebuildData(entity);
@@ -421,7 +428,7 @@ public class ItemTransferHub extends Block {
                 // 单一归属裁决：普通目标若已被其它中枢占有/挂起，先整体抢回再入列——
                 // 否则复制粘贴/挂起补连/双击自动连会产生两枢同拉一目标的重复竞争连接
                 if (!hubTarget) stealFromOtherHubs(entity, other);
-                mine.addUnique(pos);
+                mine.addUnique(targetPos);
                 if (hubTarget) {
                     ItemTransferHubBuild oh = (ItemTransferHubBuild) other;
                     // 中枢间连接双向对称、无上限
@@ -485,13 +492,13 @@ public class ItemTransferHub extends Block {
                     // 从对端发起的 BFS 永远到不了本端(路由不对称)
                     rebuildData(otherHub);
                 } else {
-                    // 从其它中枢抢回属于自己模式的连接（复制粘贴时原网络可能抢先接入）
-                    stealFromOtherHubs(entity, other);
-                    // 普通连接受上限约束；满员转入挂起队列等空位，不静默丢弃
+                    // 普通连接受上限约束；先判容量再抢占，满员转入挂起队列等空位，避免无空位时白白拆断原中枢连接
                     if (entity.links.size >= maxConnections) {
                         entity.addPending(link);
                         continue;
                     }
+                    // 从其它中枢抢回属于自己模式的连接（复制粘贴时原网络可能抢先接入）
+                    stealFromOtherHubs(entity, other);
                     entity.links.addUnique(other.pos());
                 }
             }
