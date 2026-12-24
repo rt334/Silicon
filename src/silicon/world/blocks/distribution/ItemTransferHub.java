@@ -1287,6 +1287,13 @@ public class ItemTransferHub extends Block {
             for (Building b : data.buildings) {
                 if (b.items == null || !b.isValid()) continue;
                 if (!isFactory(b)) continue;
+                if (b instanceof ItemTurret.ItemTurretBuild tb) {
+                    ItemTurret tur = (ItemTurret) tb.block;
+                    if (tb.totalAmmo < tur.maxAmmo) {
+                        consumers.add(b);
+                    }
+                    continue;
+                }
                 for (int i = 0; i < content.items().size; i++) {
                     Item it = content.item(i);
                     if (it == null || it.id >= b.items.length()) continue;
@@ -1317,14 +1324,17 @@ public class ItemTransferHub extends Block {
                 // 候选物品：炮台按伤害降序；其余按缺口比降序（复用缓冲避免逐消费者分配）
                 Seq<Item> ordered = orderedItemsBuf;
                 ordered.clear();
-                if (consumer instanceof ItemTurret.ItemTurretBuild) {
+                if (consumer instanceof ItemTurret.ItemTurretBuild tb) {
                     ItemTurret tur = (ItemTurret) consumer.block;
-                    tur.ammoTypes.each((it, bt) -> {
-                        if (it != null && bt != null && it.id < consumer.items.length()
-                            && consumer.items.get(it) < consumer.getMaximumAccepted(it)) {
-                            ordered.add(it);
-                        }
-                    });
+                    if (tb.totalAmmo < tur.maxAmmo) {
+                        tur.ammoTypes.each((it, bt) -> {
+                            if (it != null && bt != null && it.id < consumer.items.length()
+                                && tb.totalAmmo + bt.ammoMultiplier <= tur.maxAmmo
+                                && consumer.acceptItem(this, it)) {
+                                ordered.add(it);
+                            }
+                        });
+                    }
                     ordered.sort((a, b) -> Float.compare(
                         ((ItemTurret) consumer.block).ammoTypes.get(b).damage,
                         ((ItemTurret) consumer.block).ammoTypes.get(a).damage));
@@ -1831,16 +1841,21 @@ public class ItemTransferHub extends Block {
             }
 
             // 零缓冲代理：供方扣减 + 收方经 handleItem 逐件交付。
-            // 默认 handleItem 为 items.add(1)；炮台等重写实现会把物品转换为弹药，
-            // 直接 items.add 会绕过转换造成"死库存"（既非弹药也无法取出）。
+            // 逐件复检 acceptItem：炮台等 handleItem 不进 items 的建筑，循环前一次校验无法挡住超充（如 Duo 75/30）。
+            int actualMoved = 0;
             for (int i = 0; i < moved; i++) {
+                if (!consumer.acceptItem(supplier, item)) break;
                 consumer.handleItem(supplier, item);
+                actualMoved++;
             }
-            supplier.items.remove(item, moved);
+            if (actualMoved <= 0) {
+                return false;
+            }
+            supplier.items.remove(item, actualMoved);
 
             // 经由计费：路径与费用整批只计算一次，避免逐件重跑 BFS；
             // 计费与吞吐计数统一在 chargeBatch 内完成
-            chargeBatch(supplier, consumer, moved);
+            chargeBatch(supplier, consumer, actualMoved);
 
             return true;
         }
