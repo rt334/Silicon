@@ -1302,11 +1302,8 @@ public class SatelliteManager {
 
     /** 从所选编码的现存信号源解析信道（发射时固化；之后源信道变更/拆除都不影响本卫星） */
     static int resolveChannel(Team team, String code) {
-        for (silicon.world.blocks.signal.SignalSource.SignalSourceBuild sb
-                : silicon.world.blocks.signal.SignalSource.allSources(team)) {
-            if (sb.signal != null && code.equals(sb.signal.name)) return sb.channel;
-        }
-        return -1;
+        if (team == null || code == null || code.isEmpty()) return -1;
+        return SignalChannel.channelForCode(team, code);
     }
 
     /**
