@@ -805,7 +805,8 @@ public class LoicWeapon extends Weapon {
         // 先判定目标是否为低轨卫星（反星打击不受地面干扰穹顶阻断）
         Unit target = null;
         if (manualPlayer) {
-            target = findAimedSatellite(unit, shootX, shootY, mount.aimX, mount.aimY, bullet.range + Math.abs(shootY));
+            // 用 this.shootY（枪口偏移字段），避免被同名形参 shootY（世界 Y 坐标）遮蔽导致射程膨胀到全图
+            target = findAimedSatellite(unit, shootX, shootY, mount.aimX, mount.aimY, bullet.range + Math.abs(this.shootY));
         } else if (mount.target instanceof Unit u && isLowOrbitSatellite(u)) {
             target = u;
         }
