@@ -698,7 +698,7 @@ public class SatelliteLauncher extends Block {
                 if (sig == null || sig.isEmpty()) continue;
                 if (!SignalChannel.inSignalRange(team, sig, cb.x, cb.y)) continue;
                 Seq<SatelliteLauncher.SatelliteLauncherBuild> hubs = SatelliteManager.hubsInSignal(team, sig);
-                if (hubs.size == 1 && hubs.first() == this && SatelliteManager.consolesInSignal(team, sig) == 1) {
+                if (hubs.size == 1 && hubs.first() == this && SatelliteManager.consolesInSignal(team, sig) <= 1) {
                     displayOrbit = cb.selectedOrbit;
                     return cb;
                 }
