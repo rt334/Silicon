@@ -54,8 +54,15 @@ public class UniversalJunction extends Block {
     /** 每个方向的缓冲容量 */
     public int capacity = 16;
 
-    /** 方向图标（标准方位：0=上 1=右 2=下 3=左） */
-    public static final TextureRegionDrawable[] dirIcons = {Icon.up, Icon.right, Icon.down, Icon.left};
+    /** 懒加载方向图标（避免类初始化早于 Icon.load() 导致数组元素全为 null） */
+    public static TextureRegionDrawable dirIcon(int dir) {
+        switch (dir) {
+            case 0: return Icon.up;
+            case 1: return Icon.right;
+            case 2: return Icon.down;
+            default: return Icon.left;
+        }
+    }
 
     /** 鼠标悬停实时流向提示配色：进料（蓝）、出料（橙黄） */
     private static final Color COL_FLOW_IN = Color.valueOf("4aa8ff");
@@ -525,7 +532,7 @@ public class UniversalJunction extends Block {
                 for (int d = 0; d < 4; d++) {
                     final int dir = d;
                     Button btn = inputs.button(b -> {
-                        b.image(dirIcons[dir]).padRight(4f);
+                        b.image(dirIcon(dir)).padRight(4f);
                         b.add(dirName(dir));
                     }, () -> {
                         selIn[0] = dir;
