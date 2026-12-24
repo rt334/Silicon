@@ -74,12 +74,16 @@ public final class WorldLaunchPicker {
         inputShield.addListener(new arc.scene.event.InputListener() {
             float downX, downY;
             boolean draggingPan;
+            boolean panButtonDown;
 
             @Override
             public boolean touchDown(arc.scene.event.InputEvent event, float x, float y, int pointer, KeyCode button) {
                 if (!active) return false;
                 if (button == KeyCode.mouseLeft) {
+                    panButtonDown = false;
+                    draggingPan = false;
                     if (armed) {
+                        refreshSnapAtCursor();
                         confirmTarget(lastSnapX, lastSnapY, lastSnapTx, lastSnapTy, lastSnappedBuild);
                     }
                     return true;
@@ -87,6 +91,7 @@ public final class WorldLaunchPicker {
                 if (button == KeyCode.mouseRight || button == KeyCode.mouseMiddle) {
                     downX = event.stageX;
                     downY = event.stageY;
+                    panButtonDown = true;
                     draggingPan = button == KeyCode.mouseMiddle;
                     return true;
                 }
@@ -95,7 +100,7 @@ public final class WorldLaunchPicker {
 
             @Override
             public void touchDragged(arc.scene.event.InputEvent event, float x, float y, int pointer) {
-                if (!active) return;
+                if (!active || !panButtonDown) return;
                 float dx = event.stageX - downX;
                 float dy = event.stageY - downY;
                 if (!draggingPan && (dx * dx + dy * dy) > 36f) draggingPan = true;
@@ -112,9 +117,10 @@ public final class WorldLaunchPicker {
             @Override
             public void touchUp(arc.scene.event.InputEvent event, float x, float y, int pointer, KeyCode button) {
                 if (!active) return;
-                if (button == KeyCode.mouseRight && !draggingPan && armed) {
+                if (button == KeyCode.mouseRight && panButtonDown && !draggingPan && armed) {
                     cancel(true);
                 }
+                panButtonDown = false;
                 draggingPan = false;
             }
         });
@@ -291,12 +297,38 @@ public final class WorldLaunchPicker {
                 if (Sounds.click != null) Sounds.click.play(0.5f);
             }
         }
-        if (armed && !mouseOnUi && !dialogOpen && Core.input != null && Core.input.keyTap(KeyCode.mouseRight)) {
+        if (inputShield == null && armed && !mouseOnUi && !dialogOpen && Core.input != null && Core.input.keyTap(KeyCode.mouseRight)) {
             cancel(true);
             return;
         }
 
         // 计算光标世界坐标与智能吸附点
+        float worldW = Vars.world.unitWidth();
+        float worldH = Vars.world.unitHeight();
+        boolean rawTileMode = refreshSnapAtCursor();
+        float snapX = lastSnapX;
+        float snapY = lastSnapY;
+        int tx = lastSnapTx;
+        int ty = lastSnapTy;
+        Building snappedBuild = lastSnappedBuild;
+
+        // 左键确认落点（兜底：若 inputShield 未挂载则在此处理）
+        if (inputShield == null && armed && !mouseOnUi && !dialogOpen && Core.input != null && Core.input.keyTap(KeyCode.mouseLeft)) {
+            confirmTarget(snapX, snapY, tx, ty, snappedBuild);
+            return;
+        }
+
+        // 绘制世界空间预览（仅当无模态弹窗遮挡时）
+        if (!dialogOpen) {
+            drawWorldPreview(snapX, snapY, tx, ty, snappedBuild, worldW, worldH);
+        }
+
+        // 更新顶部非阻塞 HUD 条
+        updateHud(tx, ty, snappedBuild, rawTileMode);
+    }
+
+    /** 实时计算当前光标对应的吸附落点并写入 lastSnap*，返回是否处于原始格点模式（未启用建筑吸附） */
+    private static boolean refreshSnapAtCursor() {
         float worldW = Vars.world.unitWidth();
         float worldH = Vars.world.unitHeight();
         Vec2 m = Core.input == null ? Tmp.v1.set(worldW * 0.5f, worldH * 0.5f) : Core.input.mouseWorld();
@@ -306,7 +338,6 @@ public final class WorldLaunchPicker {
         boolean defaultSnapBuilding = Core.settings == null || Core.settings.getBool("satellite.pickSnapBuilding", true);
         boolean shiftHeld = Core.input != null && Core.input.shift();
         boolean snapBuilding = defaultSnapBuilding != shiftHeld;
-        boolean rawTileMode = !snapBuilding;
         Building snappedBuild = null;
         if (snapBuilding) {
             Building b = Vars.world.buildWorld(clampedMX, clampedMY);
@@ -336,20 +367,7 @@ public final class WorldLaunchPicker {
         lastSnapTx = tx;
         lastSnapTy = ty;
         lastSnappedBuild = snappedBuild;
-
-        // 左键确认落点（兜底：若 inputShield 未挂载则在此处理）
-        if (inputShield == null && armed && !mouseOnUi && !dialogOpen && Core.input != null && Core.input.keyTap(KeyCode.mouseLeft)) {
-            confirmTarget(snapX, snapY, tx, ty, snappedBuild);
-            return;
-        }
-
-        // 绘制世界空间预览（仅当无模态弹窗遮挡时）
-        if (!dialogOpen) {
-            drawWorldPreview(snapX, snapY, tx, ty, snappedBuild, worldW, worldH);
-        }
-
-        // 更新顶部非阻塞 HUD 条
-        updateHud(tx, ty, snappedBuild, rawTileMode);
+        return !snapBuilding;
     }
 
     /** 迷雾安全判定：己方建筑或无迷雾局的建筑允许吸附并显示名称；开启迷雾时不透视敌方建筑 */

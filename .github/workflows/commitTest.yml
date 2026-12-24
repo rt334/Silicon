@@ -74,8 +74,8 @@ jobs:
         REPO: ${{ github.repository }}
       run: |
         set -euo pipefail
-        gh release list --repo "$REPO" --json tagName,isPrerelease \
-        | jq -r '.[] | select(.isPrerelease and (.tagName | test("^va?[0-9]"))) | .tagName' \
+        gh release list --repo "$REPO" --json tagName,name,isPrerelease \
+        | jq -r '.[] | select(.isPrerelease and (.tagName | test("^va[0-9]")) and ((.name // "") | startswith("Silicon "))) | .tagName' \
         | xargs -r -I {} gh release delete {} --repo "$REPO" --yes --cleanup-tag
     - name: Create pre-release
       env:

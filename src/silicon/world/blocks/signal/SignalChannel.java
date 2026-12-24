@@ -836,7 +836,7 @@ public class SignalChannel {
             viewOtherA[ch] = 0f;
             viewSrcA[ch] = null;
         }
-        boolean useCulled = overlayBoundsActive && team == overlayBoundsTeam;
+        boolean useCulled = !filterRelaysBySet && overlayBoundsActive && team == overlayBoundsTeam;
         // 信号源
         Seq<SignalSource.SignalSourceBuild> srcs = useCulled ? overlaySources : SignalSource.allSources(team);
         for (int idx = 0; idx < srcs.size; idx++) {
@@ -851,7 +851,10 @@ public class SignalChannel {
         for (int idx = 0; idx < relays.size; idx++) {
             SignalRelay.SignalRelayBuild rb = relays.get(idx);
             if (rb == exclude || !relayAllowed(rb)) continue;
-            float s = rb.strengthAt(wx, wy);
+            // 有根传播松弛期间 relaxWork 中的中继已通过通电与入站校验，不能再被旧 active 状态门控
+            float s = filterRelaysBySet
+                    ? SignalSource.strengthAt(rb.x, rb.y, wx, wy)
+                    : rb.strengthAt(wx, wy);
             if (s <= 0f) continue;
             // 身份串走缓存（见 SignalRelayBuild.cacheId / Signal.id）：热路径每格都要取，不能现拼
             String id = rb.cacheId();

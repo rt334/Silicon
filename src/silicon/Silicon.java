@@ -93,11 +93,44 @@ public class Silicon extends Mod {
     private static final ObjectMap<String, Long> serverPacketCooldowns = new ObjectMap<>();
     private static final int MAX_PAUSE_WHITELIST = 128;
     private static final int MAX_PAUSE_NAME_LEN = 64;
+    /** 远端服务器同步来的暂停白名单镜像（仅客机连接服务器时使用，避免覆写本机房主持久化白名单） */
+    private static final arc.struct.Seq<String> remotePauseWhitelist = new arc.struct.Seq<>();
+    private static Runnable activeWhitelistRebuild = null;
 
     /** 校验某玩家是否具备多人暂停管理权限（仅服务端管理员或本机听服房主，禁止凭可伪造的玩家名匹配地图作者越权）。 */
     private static boolean isPauseAdmin(Player p) {
         if (p == null) return false;
         return p.admin || (!headless && p == player);
+    }
+
+    /** 将服务端权威暂停白名单编码为文本包（首行模式 0..2，后续每行一个 UUID 条目）。 */
+    private static String encodePauseSyncPayload() {
+        StringBuilder sb = new StringBuilder();
+        sb.append(Vars.pauseMode);
+        for (int i = 0; i < Vars.pauseWhitelist.size; i++) {
+            String entry = Vars.pauseWhitelist.get(i);
+            if (entry == null) continue;
+            entry = entry.replace("\r", "").replace("\n", "").trim();
+            if (!entry.isEmpty()) sb.append('\n').append(entry);
+        }
+        return sb.toString();
+    }
+
+    /** 仅向具备暂停管理权限的远端玩家发送白名单镜像。 */
+    private static void sendPauseWhitelist(Player p) {
+        if (!net.server() || p == null || p.con == null || !isPauseAdmin(p)) return;
+        Call.clientPacketReliable(p.con, "pause-sync", encodePauseSyncPayload());
+    }
+
+    /** 白名单或模式变动后，推送给全部在线远端管理员客户端。 */
+    private static void broadcastPauseWhitelistToAdmins() {
+        if (!net.server() || Groups.player == null) return;
+        String payload = encodePauseSyncPayload();
+        for (Player q : Groups.player) {
+            if (q != null && q.con != null && isPauseAdmin(q)) {
+                Call.clientPacketReliable(q.con, "pause-sync", payload);
+            }
+        }
     }
 
     /** 服务端自定义包基础限流：防止恶意客机高频重放引发全图扫描、全队广播风暴或日志刷屏。 */
@@ -677,6 +710,7 @@ public class Silicon extends Mod {
                 Vars.pauseMode = Integer.parseInt(data.trim());
                 if (Vars.pauseMode < 0 || Vars.pauseMode > 2) Vars.pauseMode = 0;
                 savePauseSettings();
+                broadcastPauseWhitelistToAdmins();
             } catch (NumberFormatException ignored) {}
         });
 
@@ -689,6 +723,7 @@ public class Silicon extends Mod {
                 Vars.pauseWhitelist.add(target);
                 savePauseSettings();
             }
+            broadcastPauseWhitelistToAdmins();
         });
 
         netServer.addPacketHandler("pause-revoke", (p, data) -> {
@@ -696,6 +731,26 @@ public class Silicon extends Mod {
             String target = resolvePauseTarget(data.replace("\r", "").replace("\n", ""));
             if (target != null && Vars.pauseWhitelist.remove(target)) {
                 savePauseSettings();
+            }
+            broadcastPauseWhitelistToAdmins();
+        });
+
+        netServer.addPacketHandler("pause-req-sync", (p, data) -> {
+            if (p == null || !isPauseAdmin(p) || !allowServerPacket(p, "pause-sync", 10f)) return;
+            sendPauseWhitelist(p);
+        });
+
+        Events.on(EventType.PlayerJoin.class, e -> {
+            if (net.server() && e.player != null && isPauseAdmin(e.player)) {
+                sendPauseWhitelist(e.player);
+            }
+        });
+
+        Events.on(EventType.ResetEvent.class, e -> {
+            remotePauseWhitelist.clear();
+            if (!net.server() && Core.settings != null) {
+                int m = Core.settings.getInt("pauseMode", 0);
+                Vars.pauseMode = (m < 0 || m > 2) ? 0 : m;
             }
         });
 
@@ -795,7 +850,8 @@ public class Silicon extends Mod {
                     TextButton btn = t.button("", Styles.defaultt, Silicon::showWhitelistDialog)
                             .width(240f).height(42f).padTop(4f).left().get();
                     btn.update(() -> btn.setText(Core.bundle.format(
-                            "setting.pauseWhitelist.btn", Vars.pauseWhitelist.size)));
+                            "setting.pauseWhitelist.btn",
+                            (net.client() ? remotePauseWhitelist : Vars.pauseWhitelist).size)));
                 }));
 
                 // —— 快捷按键 ——
@@ -1029,6 +1085,24 @@ public class Silicon extends Mod {
                 Vars.pause.complete = true;
                 if (ui != null) ui.showInfoToast(Core.bundle.get("pause.denied"), 3f);
             }));
+            // 服务端权威暂停白名单镜像同步（服务器 → 远端管理员客户端，不覆写本机持久化配置）
+            netClient.addPacketHandler("pause-sync", s -> Core.app.post(() -> {
+                if (s == null || !net.client()) return;
+                String[] lines = s.split("\n", -1);
+                if (lines.length == 0) return;
+                try {
+                    int m = Integer.parseInt(lines[0].trim());
+                    if (m >= 0 && m <= 2) Vars.pauseMode = m;
+                } catch (NumberFormatException ignored) {}
+                remotePauseWhitelist.clear();
+                for (int i = 1; i < lines.length && remotePauseWhitelist.size < MAX_PAUSE_WHITELIST; i++) {
+                    String entry = lines[i].replace("\r", "").trim();
+                    if (!entry.isEmpty() && !remotePauseWhitelist.contains(entry)) {
+                        remotePauseWhitelist.add(entry);
+                    }
+                }
+                if (activeWhitelistRebuild != null) activeWhitelistRebuild.run();
+            }));
         });
 
         Events.run(EventType.Trigger.update, () -> {
@@ -1124,6 +1198,12 @@ public class Silicon extends Mod {
         BaseDialog dialog = new BaseDialog(Core.bundle.get("hubWhitelist.title"));
         dialog.cont.top();
 
+        final boolean remote = net.client();
+        final arc.struct.Seq<String> entries = remote ? remotePauseWhitelist : Vars.pauseWhitelist;
+        if (remote) {
+            Call.serverPacketReliable("pause-req-sync", "");
+        }
+
         final Runnable[] rebuild = new Runnable[1];
         final arc.func.Cons<String> grantName = raw -> {
             String cleaned = raw == null ? "" : raw.replace("\r", "").replace("\n", "").trim();
@@ -1133,18 +1213,23 @@ public class Silicon extends Mod {
                 if (ui != null) ui.showInfoToast(Core.bundle.get("hubWhitelist.tooLong"), 2f);
                 return;
             }
-            if (Vars.pauseWhitelist.contains(input)) {
+            if (entries.contains(input)) {
                 if (ui != null) ui.showInfoToast(Core.bundle.get("hubWhitelist.exists"), 2f);
                 return;
             }
-            if (Vars.pauseWhitelist.size >= MAX_PAUSE_WHITELIST) {
+            if (entries.size >= MAX_PAUSE_WHITELIST) {
                 if (ui != null) ui.showInfoToast(Core.bundle.format("hubWhitelist.full", MAX_PAUSE_WHITELIST), 2f);
                 return;
             }
-            Vars.pauseWhitelist.add(input);
-            savePauseSettings();
-            if (net.client()) Call.serverPacketReliable("pause-grant", input);
-            rebuild[0].run();
+            if (remote) {
+                // 远端管理员只发服务端请求，由服务端解析 UUID 后经 pause-sync 回推刷新镜像
+                Call.serverPacketReliable("pause-grant", input);
+            } else {
+                entries.add(input);
+                savePauseSettings();
+                broadcastPauseWhitelistToAdmins();
+                rebuild[0].run();
+            }
         };
 
         rebuild[0] = () -> {
@@ -1152,23 +1237,27 @@ public class Silicon extends Mod {
             dialog.cont.top();
 
             float paneW = Math.min(460f, Math.max(300f, Core.graphics.getWidth() * 0.65f));
-            dialog.cont.add(Core.bundle.format("hubWhitelist.count", Vars.pauseWhitelist.size, MAX_PAUSE_WHITELIST))
+            dialog.cont.add(Core.bundle.format("hubWhitelist.count", entries.size, MAX_PAUSE_WHITELIST))
                     .color(Pal.accent).left().width(paneW).padBottom(6f).row();
 
             ScrollPane listPane = dialog.cont.pane(Styles.noBarPane, list -> {
                 list.top().left();
-                if (Vars.pauseWhitelist.isEmpty()) {
+                if (entries.isEmpty()) {
                     list.add(Core.bundle.get("hubWhitelist.empty")).color(Color.lightGray).pad(16f).center().growX();
                 } else {
-                    for (int i = 0; i < Vars.pauseWhitelist.size; i++) {
-                        final String name = Vars.pauseWhitelist.get(i);
+                    for (int i = 0; i < entries.size; i++) {
+                        final String name = entries.get(i);
                         list.table(Styles.black6, row -> {
                             row.margin(4f, 8f, 4f, 6f);
                             row.add(pauseEntryLabel(name)).growX().left();
                             row.button(Core.bundle.get("hubWhitelist.remove"), Styles.flatBordert, () -> {
-                                Vars.pauseWhitelist.remove(name);
-                                savePauseSettings();
-                                if (net.client()) Call.serverPacketReliable("pause-revoke", name);
+                                entries.remove(name);
+                                if (remote) {
+                                    Call.serverPacketReliable("pause-revoke", name);
+                                } else {
+                                    savePauseSettings();
+                                    broadcastPauseWhitelistToAdmins();
+                                }
                                 rebuild[0].run();
                             }).size(64f, 30f).padLeft(8f);
                         }).growX().padBottom(4f).row();
@@ -1210,7 +1299,7 @@ public class Silicon extends Mod {
                     if (pname.isEmpty()) continue;
                     String uid = p.uuid();
                     String key = (uid != null && !uid.isEmpty()) ? uid : pname;
-                    if (!Vars.pauseWhitelist.contains(key)) {
+                    if (!entries.contains(key)) {
                         addable++;
                     }
                 }
@@ -1225,7 +1314,7 @@ public class Silicon extends Mod {
                             if (pname.isEmpty()) continue;
                             final String uid = p.uuid();
                             final String key = (uid != null && !uid.isEmpty()) ? uid : pname;
-                            if (Vars.pauseWhitelist.contains(key)) continue;
+                            if (entries.contains(key)) continue;
                             online.button("+ " + pname, Styles.cleart, () -> grantName.get(key))
                                     .height(32f).padRight(4f).padBottom(2f);
                         }
@@ -1234,6 +1323,10 @@ public class Silicon extends Mod {
             }
         };
 
+        activeWhitelistRebuild = rebuild[0];
+        dialog.hidden(() -> {
+            if (activeWhitelistRebuild == rebuild[0]) activeWhitelistRebuild = null;
+        });
         rebuild[0].run();
         dialog.addCloseButton();
         dialog.show();
@@ -1305,18 +1398,21 @@ public class Silicon extends Mod {
                 if (!isHost) return;
                 Vars.pauseMode = 1;
                 savePauseSettings();
+                broadcastPauseWhitelistToAdmins();
                 sendPauseInfo(p, "[accent]Pause mode: All players");
                 break;
             case "off":
                 if (!isHost) return;
                 Vars.pauseMode = 0;
                 savePauseSettings();
+                broadcastPauseWhitelistToAdmins();
                 sendPauseInfo(p, "[accent]Pause mode: Admins only");
                 break;
             case "custom":
                 if (!isHost) return;
                 Vars.pauseMode = 2;
                 savePauseSettings();
+                broadcastPauseWhitelistToAdmins();
                 sendPauseInfo(p, "[accent]Pause mode: Custom whitelist");
                 break;
             case "grant":
@@ -1327,6 +1423,7 @@ public class Silicon extends Mod {
                         && !Vars.pauseWhitelist.contains(grantTarget)) {
                     Vars.pauseWhitelist.add(grantTarget);
                     savePauseSettings();
+                    broadcastPauseWhitelistToAdmins();
                 }
                 sendPauseInfo(p, "[accent]Granted pause to: " + grantTarget);
                 break;
@@ -1335,6 +1432,7 @@ public class Silicon extends Mod {
                 String revokeTarget = resolvePauseTarget(parts[2]);
                 if (revokeTarget != null && Vars.pauseWhitelist.remove(revokeTarget)) {
                     savePauseSettings();
+                    broadcastPauseWhitelistToAdmins();
                 }
                 sendPauseInfo(p, "[accent]Revoked pause from: " + revokeTarget);
                 break;

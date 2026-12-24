@@ -59,6 +59,7 @@ public class HubTransferStatsTest {
         int transferCount = 0, transferCountNext = 0;
 
         final float[] smoothBuf = new float[SMOOTH]; int smoothIdx = 0;
+        float unpaidDebt = 0f;
         boolean probing = false, powerStarved = false; int starveCooldown = 0;
 
         final Window counts = new Window(600);
@@ -83,18 +84,25 @@ public class HubTransferStatsTest {
         /** 镜像 updateTile 帧尾：门控 → 调度后请求计算 → 同窗统计。 */
         void endFrame() {
             if (!enabled || !hasPower || status < POWER_OK) {
+                if (!powerStarved) {
+                    unpaidDebt += smoothSum();
+                }
                 powerStarved = true; probing = false; starveCooldown = COOLDOWN;
                 java.util.Arrays.fill(smoothBuf, 0f); powerConsumed = 0f;
             } else if (starveCooldown > 0) {
                 powerStarved = true;
                 if (--starveCooldown == 0) {
                     probing = true;
-                    powerConsumed = Math.max(smoothSum() / SMOOTH, PROBE_DRAW);
+                    powerConsumed = Math.max((smoothSum() + unpaidDebt) / SMOOTH, PROBE_DRAW);
                 } else {
                     probing = false;
                     java.util.Arrays.fill(smoothBuf, 0f); powerConsumed = 0f;
                 }
             } else {
+                if (unpaidDebt > 0f) {
+                    smoothBuf[smoothIdx] += unpaidDebt;
+                    unpaidDebt = 0f;
+                }
                 powerStarved = false; probing = false;
                 // 调度先于请求计算：驱动器在 begin/end 之间经 chargeOne 注入本枢计费
                 powerConsumed = smoothSum() / SMOOTH;
@@ -227,10 +235,11 @@ public class HubTransferStatsTest {
         for (int i = 0; i < 59; i++) d.frame();    // 冷却期：无请求、无吞吐增量
         check(near(d.powerConsumed, 0f, 0.0001f), "场景6b 冷却期请求为零");
         check(d.counts.sum == countsBefore, "场景6b 冷却期零搬运");
-        d.frame();                                  // 冷却结束帧：发出探测请求
-        check(near(d.powerConsumed, Hub.PROBE_DRAW, 0.001f) && d.powerStarved, "场景6c 冷却结束发探测请求且不搬运");
-        d.frame();                                  // 探测被足额交付 → 恢复
-        check(!d.powerStarved && !d.probing, "场景6d 探测通过恢复正常工作");
+        d.frame();                                  // 冷却结束帧：发出探测请求（包含未结清平滑欠账）
+        check(near(d.powerConsumed, 100f / Hub.SMOOTH, 0.001f) && d.powerConsumed >= Hub.PROBE_DRAW && d.powerStarved,
+                "场景6c 冷却结束发探测请求（含未结欠账）且不搬运");
+        d.frame();                                  // 探测被足额交付 → 恢复并追缴欠账
+        check(!d.powerStarved && !d.probing && near(d.unpaidDebt, 0f, 0.001f), "场景6d 探测通过恢复正常工作并结转欠账");
 
         // ========== 场景7：无源电网（探测永远不被交付）永不恢复搬运 ==========
         Hub e = new Hub("E");
@@ -299,6 +308,19 @@ public class HubTransferStatsTest {
         for (int k = 301; k <= 595; k++) w.frame();   // 断电约 10 秒
         float rateEnd = w.transferRate;
         check(rateMid > rateEnd && rateEnd < 3f, "场景11c 断电 10 秒后速率平滑降至零附近（" + rateEnd + "）");
+
+        // ========== 场景12：欠压抖动不抹除平滑缓冲欠账，恢复供电后全额追缴 ==========
+        Hub debt = new Hub("DEBT");
+        debt.beginFrame(); debt.chargeOne(debt, 10); debt.endFrame(); // 记账 100，仅扣 1 帧 (100/30)
+        debt.status = 0.5f; debt.frame();                             // 立即欠压，剩余欠账转入 unpaidDebt
+        check(near(debt.unpaidDebt, 100f, 0.01f), "场景12a 欠压后未结平滑欠账转入 unpaidDebt 留存");
+        debt.status = 1f;
+        float paidAfterRecover = 0f;
+        for (int i = 0; i < 120; i++) {
+            debt.frame();
+            if (!debt.powerStarved) paidAfterRecover += debt.powerConsumed;
+        }
+        check(paidAfterRecover >= 99.5f, "场景12b 复电后未结欠账完整追缴（实缴=" + paidAfterRecover + "）");
 
         System.out.println("== 结果: " + pass + "/" + total + " 通过 ==");
         if (pass != total) System.exit(1);

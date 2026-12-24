@@ -27,9 +27,8 @@ import static mindustry.Vars.ui;
 /**
  * 自动检查 GitHub 更新并支持游戏内下载安装。
  * <p>
- * 启动后异步请求 GitHub releases 列表（CDN 加速源优先、直连兜底，避免国内直连
- * {@code api.github.com} 触发 TLS 握手 Connection reset），逐条解析 release 对象
- * （兼容 {@code fork-latest} 滚动发布的标题/正文版本号，并忽略非版本独立分支预发布），
+ * 启动后异步请求 GitHub releases 列表（直连优先、CDN 加速源兜底，兼顾来源可信与国内网络连通性），
+ * 逐条解析 release 对象（兼容 {@code fork-latest} 滚动发布的标题/正文版本号，并忽略非版本独立分支预发布），
  * 对比当前模组版本（mod.hjson version），有更新时主界面显示更新弹窗。
  * 下载后写入游戏 mods 目录（替换旧 Silicon jar），提示玩家重启游戏。
  */
@@ -852,11 +851,15 @@ public class UpdateChecker {
                 arc.files.Fi modDir = Vars.modDirectory;
                 boolean needSwap = pendingWindowsSwap || (modDir != null && modDir.child("Silicon.jar.new").exists());
                 if (needSwap && modDir != null) {
-                    // 等主 JVM 退出释放文件锁后，清理旧 Silicon*.jar（保留 .bak*）并把 Silicon.jar.new 落位为 Silicon.jar，再拉起游戏
-                    String cmd = "ping -n 3 127.0.0.1 >nul"
-                            + " & for %%F in (\"%SILICON_MOD_DIR%\\Silicon*.jar\") do (echo %%~nxF|findstr /I /C:\".bak\" >nul || del /F /Q \"%%~fF\")"
-                            + " & move /Y \"%SILICON_MOD_DIR%\\Silicon.jar.new\" \"%SILICON_MOD_DIR%\\Silicon.jar\" >nul"
-                            + " & start \"\" \"%SILICON_JAVA%\" -jar \"%SILICON_JAR%\"";
+                    // 等主 JVM 退出释放文件锁后（最多重试 10 秒），仅清理 Silicon.jar / Silicon-*.jar（不误删 SiliconAddon 等其他模组，
+                    // 也不动 .bak 备份），把 Silicon.jar.new 落位为 Silicon.jar，再拉起游戏。
+                    // 注意：cmd /c 命令行模式下的 for 变量必须是单 %（双 %% 仅适用于 .bat 文件）。
+                    String cmd = "for /L %I in (1,1,10) do if exist \"%SILICON_MOD_DIR%\\Silicon.jar.new\" ("
+                            + "ping -n 2 127.0.0.1 >nul"
+                            + " & del /F /Q \"%SILICON_MOD_DIR%\\Silicon.jar\" >nul 2>&1"
+                            + " & for %F in (\"%SILICON_MOD_DIR%\\Silicon-*.jar\") do del /F /Q \"%~fF\" >nul 2>&1"
+                            + " & move /Y \"%SILICON_MOD_DIR%\\Silicon.jar.new\" \"%SILICON_MOD_DIR%\\Silicon.jar\" >nul 2>&1"
+                            + ") & start \"\" \"%SILICON_JAVA%\" -jar \"%SILICON_JAR%\"";
                     pb = new ProcessBuilder("cmd", "/c", cmd);
                     pb.environment().put("SILICON_MOD_DIR", modDir.file().getAbsolutePath());
                 } else {

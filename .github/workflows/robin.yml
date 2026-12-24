@@ -38,8 +38,8 @@ jobs:
             exit 0
           fi
           # 去重：使用分页 API 匹配专属隐藏标记（兼容 GH_PAT 以个人账号发评的身份）
-          existing=$(gh api --paginate "repos/$REPO/issues/$NUMBER/comments" \
-            --jq '[.[]|select(.body|contains("<!-- robin-bootstrap -->"))]|length')
+          existing=$(gh api --paginate --slurp "repos/$REPO/issues/$NUMBER/comments" \
+            --jq '[.[][]|select((.body // "")|contains("<!-- robin-bootstrap -->"))]|length')
           if [ "$existing" -eq 0 ]; then
             gh pr comment "$NUMBER" --repo "$REPO" --body $'/review\n\n<!-- robin-bootstrap -->'
             echo "Posted /review via GH_PAT (event=$EVENT)"
