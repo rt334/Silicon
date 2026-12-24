@@ -553,6 +553,7 @@ public class SatelliteLauncher extends Block {
             if (Vars.control != null && Vars.control.input != null) {
                 Vars.control.input.config.hideConfig();
             }
+            if (silicon.util.WorldLaunchPicker.isActive()) return;
             openDialog();
         }
 

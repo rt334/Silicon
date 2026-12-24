@@ -49,6 +49,11 @@ public final class WorldLaunchPicker {
 
     /** 顶部非阻塞操作提示条（固定宽度防文本变化导致抖动） */
     private static Table hudRoot;
+    /** 透明全屏输入拦截层：挂载在 hudRoot 之下，拦截世界区域的左键点击防止 DesktopInput 先触发方块配置/开关 */
+    private static arc.scene.Element inputShield;
+    private static float lastSnapX, lastSnapY;
+    private static int lastSnapTx, lastSnapTy;
+    private static Building lastSnappedBuild;
     private static Label hudTitleLabel;
     private static Label hudCursorLabel;
     private static final TextButton[] hudCorridorBtns = new TextButton[SatelliteManager.CORRIDOR_COUNT];
@@ -60,6 +65,60 @@ public final class WorldLaunchPicker {
     public static void initHud() {
         if (Vars.headless || Vars.ui == null || Vars.ui.hudGroup == null) return;
         if (hudRoot != null) hudRoot.remove();
+        if (inputShield != null) inputShield.remove();
+
+        inputShield = new arc.scene.Element();
+        inputShield.setFillParent(true);
+        inputShield.visible = false;
+        inputShield.touchable = Touchable.enabled;
+        inputShield.addListener(new arc.scene.event.InputListener() {
+            float downX, downY;
+            boolean draggingPan;
+
+            @Override
+            public boolean touchDown(arc.scene.event.InputEvent event, float x, float y, int pointer, KeyCode button) {
+                if (!active) return false;
+                if (button == KeyCode.mouseLeft) {
+                    if (armed) {
+                        confirmTarget(lastSnapX, lastSnapY, lastSnapTx, lastSnapTy, lastSnappedBuild);
+                    }
+                    return true;
+                }
+                if (button == KeyCode.mouseRight || button == KeyCode.mouseMiddle) {
+                    downX = event.stageX;
+                    downY = event.stageY;
+                    draggingPan = button == KeyCode.mouseMiddle;
+                    return true;
+                }
+                return false;
+            }
+
+            @Override
+            public void touchDragged(arc.scene.event.InputEvent event, float x, float y, int pointer) {
+                if (!active) return;
+                float dx = event.stageX - downX;
+                float dy = event.stageY - downY;
+                if (!draggingPan && (dx * dx + dy * dy) > 36f) draggingPan = true;
+                if (draggingPan && Core.camera != null && Vars.renderer != null) {
+                    float scale = Vars.renderer.getScale();
+                    if (scale > 0.001f) {
+                        Core.camera.position.add(-dx / scale, -dy / scale);
+                    }
+                }
+                downX = event.stageX;
+                downY = event.stageY;
+            }
+
+            @Override
+            public void touchUp(arc.scene.event.InputEvent event, float x, float y, int pointer, KeyCode button) {
+                if (!active) return;
+                if (button == KeyCode.mouseRight && !draggingPan && armed) {
+                    cancel(true);
+                }
+                draggingPan = false;
+            }
+        });
+        Vars.ui.hudGroup.addChildAt(0, inputShield);
 
         hudRoot = new Table(Styles.black6);
         hudRoot.margin(5f, 10f, 5f, 10f);
@@ -126,7 +185,29 @@ public final class WorldLaunchPicker {
         if (dialog != null) {
             dialog.hide();
         }
+        if (inputShield != null) inputShield.visible = true;
         clearHeldBlockAndConfig();
+    }
+
+    /** 确认选点并回到控制台 */
+    private static void confirmTarget(float snapX, float snapY, int tx, int ty, Building snappedBuild) {
+        if (activeConsole == null || !activeConsole.isValid() || activeConsole.dead()) {
+            cancel(true);
+            return;
+        }
+        activeConsole.setTargetPoint(snapX, snapY);
+        if (Sounds.click != null) Sounds.click.play(0.65f);
+        if (Vars.ui != null) {
+            if (snappedBuild != null && snappedBuild.block != null) {
+                Vars.ui.showInfoToast(Core.bundle.format(
+                        "block.silicon-satellite-console.ui.plan.targetSetBuild",
+                        snappedBuild.block.localizedName, tx, ty), 2.5f);
+            } else {
+                Vars.ui.showInfoToast(Core.bundle.format(
+                        "block.silicon-satellite-console.ui.plan.targetSet", tx, ty), 2f);
+            }
+        }
+        cancel(true);
     }
 
     /** 退出实景选点；reopenDialog=true 时自动重新打开原控制台窗口 */
@@ -138,6 +219,8 @@ public final class WorldLaunchPicker {
         activeConsole = null;
         returnDialog = null;
         if (hudRoot != null) hudRoot.visible = false;
+        if (inputShield != null) inputShield.visible = false;
+        lastSnappedBuild = null;
 
         if (reopenDialog && cons != null && !cons.dead() && cons.isValid()
                 && Vars.state != null && !Vars.state.isMenu()) {
@@ -163,6 +246,8 @@ public final class WorldLaunchPicker {
         activeConsole = null;
         returnDialog = null;
         if (hudRoot != null) hudRoot.visible = false;
+        if (inputShield != null) inputShield.visible = false;
+        lastSnappedBuild = null;
     }
 
     /** 每帧在 Trigger.drawOver 驱动：处理输入、绘制世界空间精准准星/走廊预览、更新顶部 HUD */
@@ -191,7 +276,9 @@ public final class WorldLaunchPicker {
 
         // 快捷键：Esc 取消；R 切走廊；右键取消
         boolean keyboardBusy = Core.scene != null && Core.scene.hasKeyboard();
-        boolean mouseOnUi = Core.scene != null && Core.scene.hasMouse();
+        boolean mouseOnUi = Core.scene != null && Core.scene.hasMouse()
+                && Core.input != null
+                && Core.scene.hit(Core.input.mouseX(), Core.input.mouseY(), true) != inputShield;
         boolean dialogOpen = Core.scene != null && Core.scene.hasDialog();
 
         if (!keyboardBusy && Core.input != null) {
@@ -244,21 +331,15 @@ public final class WorldLaunchPicker {
             snapY = Mathf.clamp(ty * 8f, 0f, worldH);
         }
 
-        // 左键确认落点
-        if (armed && !mouseOnUi && !dialogOpen && Core.input != null && Core.input.keyTap(KeyCode.mouseLeft)) {
-            activeConsole.setTargetPoint(snapX, snapY);
-            if (Sounds.click != null) Sounds.click.play(0.65f);
-            if (Vars.ui != null) {
-                if (snappedBuild != null && snappedBuild.block != null) {
-                    Vars.ui.showInfoToast(Core.bundle.format(
-                            "block.silicon-satellite-console.ui.plan.targetSetBuild",
-                            snappedBuild.block.localizedName, tx, ty), 2.5f);
-                } else {
-                    Vars.ui.showInfoToast(Core.bundle.format(
-                            "block.silicon-satellite-console.ui.plan.targetSet", tx, ty), 2f);
-                }
-            }
-            cancel(true);
+        lastSnapX = snapX;
+        lastSnapY = snapY;
+        lastSnapTx = tx;
+        lastSnapTy = ty;
+        lastSnappedBuild = snappedBuild;
+
+        // 左键确认落点（兜底：若 inputShield 未挂载则在此处理）
+        if (inputShield == null && armed && !mouseOnUi && !dialogOpen && Core.input != null && Core.input.keyTap(KeyCode.mouseLeft)) {
+            confirmTarget(snapX, snapY, tx, ty, snappedBuild);
             return;
         }
 
