@@ -124,6 +124,14 @@ public class BlockSearch{
         }
     }
 
+    /** Walk parent chain to verify an element is actually visible (not hidden by an ancestor such as PlacementFragment). */
+    static boolean isEffectivelyVisible(Element e){
+        for(Element cur = e; cur != null; cur = cur.parent){
+            if(!cur.visible) return false;
+        }
+        return true;
+    }
+
     static void update(){
         PlacementFragment frag = fragment();
         if(frag == null) return;
@@ -150,11 +158,16 @@ public class BlockSearch{
                 && !Core.scene.hasKeyboard()
                 && !Core.scene.hasDialog()
                 && !(ui != null && ui.chatfrag != null && ui.chatfrag.shown())
+                && ui != null && ui.hudfrag != null && ui.hudfrag.shown
+                && control != null && control.input != null && !control.input.commandMode
                 && field != null
                 && field.getScene() != null
-                && searchRow.visible){
+                && isEffectivelyVisible(searchRow)){
             Core.app.post(() -> {
-                if(field != null && field.getScene() != null && Core.scene != null){
+                if(field != null && field.getScene() != null && Core.scene != null
+                        && ui != null && ui.hudfrag != null && ui.hudfrag.shown
+                        && control != null && control.input != null && !control.input.commandMode
+                        && isEffectivelyVisible(searchRow)){
                     closeHistory();
                     Core.scene.setKeyboardFocus(field);
                     field.selectAll();
