@@ -302,7 +302,10 @@ public class LoicWeapon extends Weapon {
     public static boolean hasLoicUplink(Unit unit) {
         if (unit == null) return false;
         SatelliteManager.SatelliteRecord rec = SatelliteManager.recordOf(unit.id);
-        if (rec == null || rec.code == null || rec.code.isEmpty()) return true;
+        if (rec == null || rec.code == null || rec.code.isEmpty()) {
+            // 仅沙盒自测模式放行无绑定编码的 LOIC，正式对战禁止借解绑绕过上行失联
+            return SatelliteManager.testSatelliteAvailable();
+        }
         return silicon.world.blocks.signal.SignalChannel.hasUplink(unit.team, rec.code);
     }
 

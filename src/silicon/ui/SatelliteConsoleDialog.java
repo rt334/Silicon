@@ -1964,10 +1964,12 @@ public class SatelliteConsoleDialog extends BaseDialog {
             }
         }).width(360f).height(160f).row();
 
-        picker.buttons.button(Core.bundle.get("block.silicon-satellite-console.ui.rebind.unbind"), Styles.defaultt, () -> {
-            console.rebindSatellite(r.unitId, "");
-            picker.hide();
-        }).size(130f, 40f).pad(4f);
+        if (r.type != SatelliteLauncher.TYPE_ION) {
+            picker.buttons.button(Core.bundle.get("block.silicon-satellite-console.ui.rebind.unbind"), Styles.defaultt, () -> {
+                console.rebindSatellite(r.unitId, "");
+                picker.hide();
+            }).size(130f, 40f).pad(4f);
+        }
         picker.buttons.button(Core.bundle.get("block.silicon-satellite-console.close"), Styles.defaultt, picker::hide)
                 .size(110f, 40f).pad(4f);
         picker.show();

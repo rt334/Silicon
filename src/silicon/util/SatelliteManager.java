@@ -1325,6 +1325,8 @@ public class SatelliteManager {
         SatelliteRecord target = list.find(r -> r.unitId == unitId);
         if (target == null) return false;
         if (newCode == null || newCode.isEmpty()) {
+            // 禁止解绑 LOIC（否则会绕过地面信号源上行反制机制）
+            if (target.type == SatelliteLauncher.TYPE_ION) return false;
             target.code = null;
             target.channel = -1;
         } else {
