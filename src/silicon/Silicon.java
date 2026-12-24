@@ -215,6 +215,11 @@ public class Silicon extends Mod {
         // 不触发 ClientLoadEvent）也必须能处理发射请求。主机权威执行，失败原因定向回发，成功走全图播报+状态广播
         netServer.addPacketHandler("sat-launch", (p, data) -> {
             if (p == null || data == null || world == null) return;
+            // 按玩家限流最先执行（先于任何 tile 查找）：否则改造客户端可高频扫描坐标、刷日志
+            if (!allowServerPacket(p, "sat-launch", 10f)) {
+                Call.clientPacketReliable(p.con, "sat-result", "busy");
+                return;
+            }
             try {
                 String[] parts = data.split("\\|", -1);
                 // 以下三条是**畸形/无效包**的快路径：只回包、不记日志。
@@ -244,18 +249,20 @@ public class Silicon extends Mod {
                 // 这里按控制台限流（合法双击本来也会因 produced 已清空而失败，限流只挡重放）。
                 // 限流必须与"真实失败"用不同回包：都回 "fail" 会让合法双击的第二次弹「发射失败」，
                 // 把"点太快"误导成"配置有问题"。
-                long launchNow = Time.millis();
-                if (launchNow >= cb.lastLaunchRequest && launchNow - cb.lastLaunchRequest < LAUNCH_REQUEST_COOLDOWN_MS) {
-                    Call.clientPacketReliable(p.con, "sat-result", "busy");
-                    return;
-                }
-                cb.lastLaunchRequest = launchNow;
+                // 队伍校验必须先于控制台冷却的读写：越权请求既不能刷新敌方控制台的冷却（DoS），
+                // 也不能靠 busy/fail 回包差异探测迷雾中敌方控制台的坐标。
                 if (cb.team != p.team()) {
                     // 只能操作本队控制台;越权请求回笼统 fail(细节只进日志,不向可疑客户端透露原因)
                     SiliconLog.info("sat-launch: team mismatch from " + p.name);
                     Call.clientPacketReliable(p.con, "sat-result", "fail");
                     return;
                 }
+                long launchNow = Time.millis();
+                if (launchNow >= cb.lastLaunchRequest && launchNow - cb.lastLaunchRequest < LAUNCH_REQUEST_COOLDOWN_MS) {
+                    Call.clientPacketReliable(p.con, "sat-result", "busy");
+                    return;
+                }
+                cb.lastLaunchRequest = launchNow;
                 if (!cb.enabled) {
                     Call.clientPacketReliable(p.con, "sat-result", "disabled");
                     return;
