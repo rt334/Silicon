@@ -1281,7 +1281,7 @@ public class SatelliteConsole extends Block {
         public void read(Reads read, byte revision) {
             super.read(read, revision);
             String s = read.str();
-            selectedSignal = s.isEmpty() ? null : s;
+            selectedSignal = (s == null || s.isEmpty() || !silicon.world.meta.Signal.isValidCode(s)) ? null : s;
             if (revision >= 1) {
                 selectedOrbit = Math.max(ORBIT_LEO, Math.min(ORBIT_SSO, read.i()));
             }
@@ -1348,18 +1348,36 @@ public class SatelliteConsole extends Block {
                 scheduleActive = (planFlags & 2) != 0;
                 planCorridor = SatelliteManager.clampCorridor(read.b());
                 planTimingMode = Mathf.clamp(read.b(), TIMING_IMMEDIATE, TIMING_TOT);
-                planDelaySec = Mathf.clamp(Float.intBitsToFloat(read.i()), MIN_DELAY_SEC, MAX_DELAY_SEC);
+                float rawDelay = Float.intBitsToFloat(read.i());
+                planDelaySec = Float.isFinite(rawDelay) ? Mathf.clamp(rawDelay, MIN_DELAY_SEC, MAX_DELAY_SEC) : 30f;
                 if (planHasTarget) {
-                    planTargetX = Float.intBitsToFloat(read.i());
-                    planTargetY = Float.intBitsToFloat(read.i());
+                    float rtx = Float.intBitsToFloat(read.i());
+                    float rty = Float.intBitsToFloat(read.i());
+                    if (Float.isFinite(rtx) && Float.isFinite(rty)) {
+                        planTargetX = rtx;
+                        planTargetY = rty;
+                    } else {
+                        planHasTarget = false;
+                        planTargetX = 0f;
+                        planTargetY = 0f;
+                    }
                 } else {
                     planTargetX = 0f;
                     planTargetY = 0f;
                 }
                 if (scheduleActive) {
-                    scheduleRemainingTicks = Math.max(0f, Float.intBitsToFloat(read.i()));
-                    scheduleLeadSec = Math.max(0f, Float.intBitsToFloat(read.i()));
+                    float rem = Float.intBitsToFloat(read.i());
+                    float lead = Float.intBitsToFloat(read.i());
                     scheduleOrbit = Mathf.clamp(read.b(), ORBIT_LEO, ORBIT_SSO);
+                    if (Float.isFinite(rem) && Float.isFinite(lead)) {
+                        scheduleRemainingTicks = Mathf.clamp(rem, 0f, MAX_DELAY_SEC * 60f);
+                        scheduleLeadSec = Mathf.clamp(lead, 0f, MAX_DELAY_SEC);
+                    } else {
+                        scheduleActive = false;
+                        scheduleRemainingTicks = 0f;
+                        scheduleLeadSec = 0f;
+                        scheduleOrbit = selectedOrbit;
+                    }
                 } else {
                     scheduleRemainingTicks = 0f;
                     scheduleLeadSec = 0f;
