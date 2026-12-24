@@ -477,12 +477,6 @@ public class SatelliteConsole extends Block {
             boolean hasPow = power != null && power.status > 0.001f;
             boolean ready = boundHub != null && boundHub.isValid() && boundHub.produced;
             boolean producing = boundHub != null && boundHub.isValid() && !boundHub.produced && boundHub.progress > 0f;
-            if (uplinkPulse >= 0f) {
-                uplinkPulse += Time.delta;
-                if (uplinkPulse >= SatelliteLaunchVfx.UPLINK_PULSE_TICKS) {
-                    uplinkPulse = -1f;
-                }
-            }
             SatelliteLaunchVfx.drawConsoleOverlay(x, y, hasPow, enabled, ready, producing, uplinkPulse,
                     scheduleActive, isPreheating());
         }
@@ -492,6 +486,12 @@ public class SatelliteConsole extends Block {
          */
         @Override
         public void updateTile() {
+            if (uplinkPulse >= 0f) {
+                uplinkPulse += Time.delta;
+                if (uplinkPulse >= SatelliteLaunchVfx.UPLINK_PULSE_TICKS) {
+                    uplinkPulse = -1f;
+                }
+            }
             if (Vars.net != null && Vars.net.active() && !SatelliteManager.isAuthority()) {
                 // 客机平滑递减展示倒计时，真正点火由主机权威执行并通过 sat-schedule-sync 对齐
                 if (scheduleActive) {

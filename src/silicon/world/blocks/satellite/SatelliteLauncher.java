@@ -343,6 +343,12 @@ public class SatelliteLauncher extends Block {
 
         @Override
         public void updateTile() {
+            if (launchAnim >= 0f) {
+                launchAnim += Time.delta;
+                if (launchAnim >= SatelliteLaunchVfx.DURATION_TICKS) {
+                    launchAnim = -1f;
+                }
+            }
             // 材料行随种类实时更新（切换种类即时重建）
             if (selectedType != lastShownType) {
                 lastShownType = selectedType;
@@ -545,12 +551,7 @@ public class SatelliteLauncher extends Block {
             }
 
             if (launchAnim >= 0f) {
-                launchAnim += Time.delta;
-                if (launchAnim >= SatelliteLaunchVfx.DURATION_TICKS) {
-                    launchAnim = -1f;
-                } else {
-                    SatelliteLaunchVfx.drawLaunchSequence(x, y, launchAnim, launchType, launchOrbit);
-                }
+                SatelliteLaunchVfx.drawLaunchSequence(x, y, launchAnim, launchType, launchOrbit);
             }
         }
 
