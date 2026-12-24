@@ -82,6 +82,7 @@ public class ItemTransferHub extends Block {
      * 元素 = {x1, y1, x2, y2, colorFlag}（colorFlag &gt; 0 为中枢间粉色）。
      */
     static final Seq<float[]> pendingCopyLinks = new Seq<>();
+    private static ItemTransferHub defaultBlock;
 
     static {
         // ── 电力节点同款机制（反编译依据）─────────────────────
@@ -129,6 +130,7 @@ public class ItemTransferHub extends Block {
         Events.on(EventType.ResetEvent.class, e -> {
             topoReqCooldowns.clear();
             allHubs.clear();
+            pendingCopyLinks.clear();
         });
         Events.on(EventType.WorldLoadEvent.class, e -> {
             topoReqCooldowns.clear();
@@ -153,10 +155,15 @@ public class ItemTransferHub extends Block {
         //   必然位于一帧中一切世界几何之上（画布最后一笔），且投影仍为世界坐标。
         // 同一挂点顺带绘制放置侧预览：放置可连建筑时提前显示将被哪个中枢自动接入。
         Events.run(EventType.Trigger.postDraw, () -> {
-            if (mindustry.Vars.state.isMenu() || allHubs.isEmpty()) return;
-            boolean placingConnectable = isPlacingConnectable();
-            boolean drawLinks = !Mathf.zero(Renderer.laserOpacity);
-            if (!placingConnectable && !drawLinks && pendingCopyLinks.isEmpty()) return;
+            if (mindustry.Vars.state.isMenu()) {
+                pendingCopyLinks.clear();
+                return;
+            }
+            boolean hasHubs = !allHubs.isEmpty();
+            boolean placingConnectable = hasHubs && isPlacingConnectable();
+            boolean drawLinks = hasHubs && !Mathf.zero(Renderer.laserOpacity);
+            boolean hasCopyLinks = !pendingCopyLinks.isEmpty();
+            if (!placingConnectable && !drawLinks && !hasCopyLinks) return;
 
             float prevZ = Draw.z();
             Lines.stroke(2f);
@@ -169,10 +176,10 @@ public class ItemTransferHub extends Block {
                     hub.drawLinksGlobal();
                 }
             }
-            // ② 复制/原理图预览线段（本帧输入钩子解析所得）：最高层
-            ItemTransferHub hubBlock = (ItemTransferHub) allHubs.first().block;
+            // ② 复制/原理图预览线段（本帧输入钩子解析所得）：最高层；即使地图上尚无已建中枢也要绘制并清空，防止内存泄漏
+            ItemTransferHub hubBlock = hasHubs ? (ItemTransferHub) allHubs.first().block : defaultBlock;
             Draw.z(Layer.overlayUI);
-            if (!pendingCopyLinks.isEmpty()) {
+            if (hasCopyLinks && hubBlock != null) {
                 Lines.stroke(2f);
                 for (int i = 0; i < pendingCopyLinks.size; i++) {
                     float[] s = pendingCopyLinks.get(i);
@@ -370,6 +377,7 @@ public class ItemTransferHub extends Block {
 
     public ItemTransferHub(String name) {
         super(name);
+        defaultBlock = this;
         hasItems = false;
         hasPower = true;
         consumesPower = true;
