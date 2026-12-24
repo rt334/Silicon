@@ -1457,12 +1457,16 @@ public class SatelliteManager {
         if (cTile != null && cTile.build instanceof SatelliteConsole.SatelliteConsoleBuild cb && cb.team == team) {
             cb.triggerUplinkPulse();
         }
+        boolean fogEnabled = Vars.state != null && Vars.state.rules.fog && Vars.fogControl != null;
         if (Vars.net.server()) {
-            String fxPublic = launcher.tileX() + "," + launcher.tileY() + "|" + type + "|" + orbit;
-            String fxTeam = fxPublic + "|" + consoleTx + "," + consoleTy;
+            String fxTeam = launcher.tileX() + "," + launcher.tileY() + "|" + type + "|" + orbit + "|" + consoleTx + "," + consoleTy;
             for (Player p : Groups.player) {
-                if (p.con != null) {
-                    Call.clientPacketReliable(p.con, "sat-launch-fx", p.team() == team ? fxTeam : fxPublic);
+                if (p == null || p.con == null) continue;
+                if (p.team() == team) {
+                    Call.clientPacketReliable(p.con, "sat-launch-fx", fxTeam);
+                } else if (!fogEnabled || Vars.fogControl.isVisibleTile(p.team(), launcher.tileX(), launcher.tileY())) {
+                    // 仅对迷雾可见的敌方观察者播放无敏感载荷/轨道的发射特效（绝不向迷雾外泄漏发射井坐标）
+                    Call.clientPacketReliable(p.con, "sat-launch-fx", launcher.tileX() + "," + launcher.tileY() + "|-1|-1");
                 }
             }
         }
@@ -1502,9 +1506,26 @@ public class SatelliteManager {
         rec.unitId = unit.id;
         satRecords.get(team, Seq::new).add(rec);
 
-        Call.effect(Fx.launchAccelerator, launcher.x, launcher.y, 0f, null);
-        Call.effect(Fx.bigShockwave, launcher.x, launcher.y, 0f, null);
-        Call.effect(launchFx, launcher.x, launcher.y, 0f, null);
+        if (Vars.net != null && Vars.net.server() && Groups.player != null) {
+            for (Player p : Groups.player) {
+                if (p == null || p.con == null) continue;
+                if (p.team() == team || !fogEnabled || Vars.fogControl.isVisibleTile(p.team(), launcher.tileX(), launcher.tileY())) {
+                    Call.effect(p.con, Fx.launchAccelerator, launcher.x, launcher.y, 0f, Color.white);
+                    Call.effect(p.con, Fx.bigShockwave, launcher.x, launcher.y, 0f, Color.white);
+                    Call.effect(p.con, launchFx, launcher.x, launcher.y, 0f, Color.white);
+                }
+            }
+            if (!Vars.headless && (Vars.player == null || Vars.player.team() == team
+                    || !fogEnabled || Vars.fogControl.isVisibleTile(Vars.player.team(), launcher.tileX(), launcher.tileY()))) {
+                Fx.launchAccelerator.at(launcher.x, launcher.y);
+                Fx.bigShockwave.at(launcher.x, launcher.y);
+                launchFx.at(launcher.x, launcher.y);
+            }
+        } else if (!Vars.headless) {
+            Fx.launchAccelerator.at(launcher.x, launcher.y);
+            Fx.bigShockwave.at(launcher.x, launcher.y);
+            launchFx.at(launcher.x, launcher.y);
+        }
         SiliconSounds.playOrFallback("satellite-launch", Sounds.coreLaunch, launcher.x, launcher.y, 1f, 1f);
         String teamName = Core.bundle.get("team." + team.name + ".name", team.name);
         String typeKey;

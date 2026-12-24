@@ -849,10 +849,14 @@ public class Silicon extends Mod {
                     int orbit = Integer.parseInt(parts[2].trim());
                     mindustry.world.Tile lt = world.tile(ltx, lty);
                     float soundX = ltx * 8f, soundY = lty * 8f;
-                    if (lt != null && lt.build instanceof silicon.world.blocks.satellite.SatelliteLauncher.SatelliteLauncherBuild lb) {
+                    if (lt != null && lt.build instanceof silicon.world.blocks.satellite.SatelliteLauncher.SatelliteLauncherBuild lb
+                            && type >= 0 && orbit >= 0) {
                         lb.triggerLaunchAnim(type, orbit);
                         soundX = lb.x;
                         soundY = lb.y;
+                    } else if (lt != null) {
+                        soundX = lt.worldx();
+                        soundY = lt.worldy();
                     }
                     silicon.util.SiliconSounds.playOrFallback("satellite-launch", mindustry.gen.Sounds.coreLaunch,
                             soundX, soundY, 1f, 1f);
