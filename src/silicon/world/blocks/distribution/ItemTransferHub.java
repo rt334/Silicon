@@ -126,7 +126,10 @@ public class ItemTransferHub extends Block {
         // 世界重载：从 Groups.build 重建注册表 + 清空未渲染的预览线段。
         // 不能直接 clear()——WorldLoadEvent 在建筑构造（constructor→allHubs.add）之后触发，
         // 直接 clear 会把刚加载的中枢全部清掉导致连线永不渲染。
-        Events.on(EventType.ResetEvent.class, e -> topoReqCooldowns.clear());
+        Events.on(EventType.ResetEvent.class, e -> {
+            topoReqCooldowns.clear();
+            allHubs.clear();
+        });
         Events.on(EventType.WorldLoadEvent.class, e -> {
             topoReqCooldowns.clear();
             allHubs.clear();
@@ -899,11 +902,23 @@ public class ItemTransferHub extends Block {
         public ItemTransferHubBuild() {
             super();
             data = new ItemTransferHubNetwork.HubData(new Seq<>());
-            allHubs.add(this);
+        }
+
+        @Override
+        public void add() {
+            super.add();
+            if (!allHubs.contains(this)) allHubs.add(this);
+        }
+
+        @Override
+        public void pickedUp() {
+            detachAllLinks();
+            super.pickedUp();
         }
 
         @Override
         public void remove() {
+            detachAllLinks();
             super.remove();
             allHubs.remove(this);
         }
@@ -1957,7 +1972,7 @@ public class ItemTransferHub extends Block {
          * 「电力不足时完全停止工作」，路径选择不得经过不满足条件的中枢。
          */
         boolean relayable(ItemTransferHubBuild h) {
-            return h.team == team && h.enabled && h.power != null && h.power.status >= POWER_OK && !h.powerStarved;
+            return h.isValid() && h.team == team && h.enabled && h.power != null && h.power.status >= POWER_OK && !h.powerStarved;
         }
 
         /** 单跳计费/计数：本枢写入计费平滑缓冲，远端枢写入延迟队列（下一帧并入）。 */
