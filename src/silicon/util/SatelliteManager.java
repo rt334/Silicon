@@ -1059,12 +1059,13 @@ public class SatelliteManager {
         return list == null || list.isEmpty() ? -1 : list.get(0).lockedType;
     }
 
-    /** 某队伍正在制造的卫星种类（按生产锁定类型；-1=无）——客机读镜像，权威端扫描中枢生产状态 */
+    /** 某队伍正在制造的卫星种类（按生产锁定类型；-1=无）——客机读镜像，权威端读按队缓存 */
     public static int producingType(Team team) {
         if (!isAuthority()) return producingTypeMirror.get(team, -1);
-        for (Building b : Groups.build) {
-            if (b instanceof SatelliteLauncher.SatelliteLauncherBuild lb
-                    && lb.team == team && !lb.produced && lb.progress > 0f) {
+        Seq<SatelliteLauncher.SatelliteLauncherBuild> hubs = SatelliteLauncher.allLaunchers(team);
+        for (int i = 0; i < hubs.size; i++) {
+            SatelliteLauncher.SatelliteLauncherBuild lb = hubs.get(i);
+            if (!lb.produced && lb.progress > 0f) {
                 return lb.lockedType;
             }
         }
