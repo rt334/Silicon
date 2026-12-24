@@ -67,9 +67,9 @@ public class ItemTransferHub extends Block {
 
     /** 全部存活的中枢实例：用于「建筑建成自动接入范围内中枢」的事件分发。 */
     public static final Seq<ItemTransferHubBuild> allHubs = new Seq<>();
-    /** 服务端拓扑对账请求限流（按玩家 uuid，防刷包放大）。 */
-    private static final arc.struct.ObjectFloatMap<String> topoReqCooldowns = new arc.struct.ObjectFloatMap<>();
-    private static final float TOPO_REQ_COOLDOWN_TICKS = 30f;
+    /** 服务端拓扑对账请求限流（按玩家 uuid + 中枢坐标，挂钟毫秒，防刷包放大同时避免 1 号中枢饿死其余中枢）。 */
+    private static final arc.struct.ObjectMap<String, Long> topoReqCooldowns = new arc.struct.ObjectMap<>();
+    private static final long TOPO_REQ_COOLDOWN_MS = 500L;
     private static final int MAX_DRAG_LINKS = 256;
     private static final int MAX_PENDING_LINKS = 128;
     /** drawPlace 单帧复用缓冲，避免放置预览每帧分配 3 个集合。 */
@@ -216,17 +216,18 @@ public class ItemTransferHub extends Block {
 
     private static void onTopoRequest(mindustry.gen.Player player, byte[] data) {
         if (player == null || data == null || data.length < 8 || world == null) return;
-        if (topoReqCooldowns.size > 256) topoReqCooldowns.clear();
-        String key = player.uuid();
-        if (key == null || key.isEmpty()) key = String.valueOf(player.id);
-        float now = Time.time;
-        float last = topoReqCooldowns.get(key, Float.NEGATIVE_INFINITY);
-        if (now >= last && now - last < TOPO_REQ_COOLDOWN_TICKS) return;
-        topoReqCooldowns.put(key, now);
-
         try (java.io.DataInputStream in = new java.io.DataInputStream(new java.io.ByteArrayInputStream(data))) {
             int tx = in.readInt();
             int ty = in.readInt();
+            if (topoReqCooldowns.size > 1024) topoReqCooldowns.clear();
+            String pkey = player.uuid();
+            if (pkey == null || pkey.isEmpty()) pkey = String.valueOf(player.id);
+            String key = pkey + "|" + tx + "," + ty;
+            long now = Time.millis();
+            Long last = topoReqCooldowns.get(key);
+            if (last != null && now >= last && now - last < TOPO_REQ_COOLDOWN_MS) return;
+            topoReqCooldowns.put(key, now);
+
             Building b = world.build(tx, ty);
             if (!(b instanceof ItemTransferHubBuild hub) || !hub.isValid()) return;
             // 仅服务于同队玩家（防跨队窃取他队拓扑）
@@ -989,12 +990,18 @@ public class ItemTransferHub extends Block {
             updateTopology();
         }
 
+        private void scheduleInitialTopoCheck() {
+            int slot = Math.abs(pos());
+            topoCheckIn = HUB_TOPO_PREPARE_TICKS + (slot % 16) * 35;
+            topoRepairPeriod = slot % HUB_TOPO_REPAIR_TICKS;
+        }
+
         @Override
         public void created() {
             super.created();
             updateTopology();
-            // 世界流/重连加载：原一次性 config 广播存在与本端构造的竞态，排一次校正比对
-            if (mindustry.Vars.net.client()) topoCheckIn = HUB_TOPO_PREPARE_TICKS;
+            // 世界流/重连加载：按坐标错峰排一次校正比对，避免多个中枢齐步撞上限流
+            if (mindustry.Vars.net.client()) scheduleInitialTopoCheck();
         }
 
         @Override
@@ -1002,8 +1009,8 @@ public class ItemTransferHub extends Block {
             // 自动补连移至 placeEnded（configured 之后执行）：先应用复制的原始
             // 连接模式，再用剩余容量像电力节点一样补连周围建筑
             super.placed();
-            // 放置路径同款竞态：建完广播可能先于本端落盘，延迟比对一次
-            if (mindustry.Vars.net.client()) topoCheckIn = HUB_TOPO_PREPARE_TICKS;
+            // 放置路径同款竞态：建完广播可能先于本端落盘，错峰延迟比对一次
+            if (mindustry.Vars.net.client()) scheduleInitialTopoCheck();
         }
 
         /** 发送本端拓扑快照请求：服务器比对不一致才广播全量权威拓扑，一致则静默。 */
