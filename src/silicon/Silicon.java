@@ -930,6 +930,28 @@ public class Silicon extends Mod {
                 } catch (NumberFormatException ignoredBadBeam) {
                 }
             }));
+            // ASAT 拦截炮开火特效同步（服务器 → 远端客机）：格式 "tx,ty|ux,uy|killed"
+            netClient.addPacketHandler("sat-asat-shot", s -> Core.app.post(() -> {
+                if (s == null || world == null) return;
+                try {
+                    String[] parts = s.split("\\|", -1);
+                    if (parts.length != 3) return;
+                    String[] txy = parts[0].split(",", -1);
+                    String[] uxy = parts[1].split(",", -1);
+                    if (txy.length != 2 || uxy.length != 2) return;
+                    int tx = Integer.parseInt(txy[0].trim());
+                    int ty = Integer.parseInt(txy[1].trim());
+                    float ux = Float.parseFloat(uxy[0].trim());
+                    float uy = Float.parseFloat(uxy[1].trim());
+                    boolean killed = "1".equals(parts[2].trim());
+                    if (!Float.isFinite(ux) || !Float.isFinite(uy)) return;
+                    mindustry.world.Tile tile = world.tile(tx, ty);
+                    if (tile != null && tile.build instanceof silicon.world.blocks.defense.AsatInterceptor.AsatInterceptorBuild ab) {
+                        ab.triggerShotVisuals(ux, uy, killed);
+                    }
+                } catch (NumberFormatException ignoredBadShot) {
+                }
+            }));
             // 高价值卫星被动 ECM 诱饵爆闪特效与客机拦截塔失锁镜像（服务器 → 全员客机）：格式 "x|y[|unitId]"
             netClient.addPacketHandler("sat-ecm-fx", s -> Core.app.post(() -> {
                 if (s == null) return;

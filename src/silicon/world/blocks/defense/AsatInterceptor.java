@@ -902,7 +902,7 @@ public class AsatInterceptor extends Turret {
         }
 
         /** 触发原版炮塔级后坐力、热辐射、音效、震动、炮口爆燃与超高速反卫星电磁弹特效 */
-        private void triggerShotVisuals(float tx, float ty, boolean killed) {
+        public void triggerShotVisuals(float tx, float ty, boolean killed) {
             float mx = muzzleX();
             float my = muzzleY();
             float shotAng = Angles.angle(mx, my, tx, ty);
@@ -954,13 +954,12 @@ public class AsatInterceptor extends Turret {
             float wx = u.x, wy = u.y;
 
             if (!SatelliteManager.isAuthority()) {
-                // 客机本地同步扣除内部蓄能缓冲的镜像（不碰电网电池），并播放完整开火与弹道视觉
+                // 客机本地同步扣除内部蓄能缓冲的镜像（不碰电网电池）；开火/击落视觉统一由权威端 sat-asat-shot 包驱动
                 if (power != null && power.graph != null) {
                     float stored = power.graph.getBatteryStored();
                     float need = powerPerShot - Math.min(stored, powerPerShot);
                     if (need > 0f) charge = Math.max(0f, charge - need);
                 }
-                triggerShotVisuals(wx, wy, false);
                 return;
             }
             if (power != null && power.graph != null) {
@@ -979,6 +978,14 @@ public class AsatInterceptor extends Turret {
                 silicon.util.SatelliteAlerts.onSatelliteDamaged(u, damagePerShot, Time.time);
             }
             triggerShotVisuals(wx, wy, killed);
+            if (Vars.net != null && Vars.net.server() && Groups.player != null) {
+                String payload = tileX() + "," + tileY() + "|" + Math.round(wx) + "," + Math.round(wy) + "|" + (killed ? "1" : "0");
+                for (mindustry.gen.Player p : Groups.player) {
+                    if (p != null && p.con != null && p != Vars.player) {
+                        mindustry.gen.Call.clientPacketReliable(p.con, "sat-asat-shot", payload);
+                    }
+                }
+            }
         }
 
         /**
