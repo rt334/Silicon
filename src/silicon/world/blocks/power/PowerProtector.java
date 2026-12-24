@@ -191,6 +191,8 @@ public class PowerProtector extends PowerGenerator {
         private float lastTickRPower = 0f;
         private boolean error = false;
         private Building node = null;
+        /** 当前 node 是否为恢复期临时自动连线（仅临时连接在恢复完成时才自动断开，避免误断玩家自带节点） */
+        private boolean tempLinked = false;
 
         /**
          * Updates the tile every frame
@@ -309,16 +311,21 @@ public class PowerProtector extends PowerGenerator {
                 updateTick();
             }
 
-            // 进入恢复时建立电网连接（仅首次或断开后节流重试，避免无可用节点时每帧全队扫描排序），之后保持不中断
+            // 进入恢复时仅在自身电网无正余电时才建立临时连接（避免误并入其他保护器电网或误断玩家原有节点）
             if (node != null && (!node.isValid() || node.team != team)) {
                 node = null;
+                tempLinked = false;
             }
-            if (node == null || !power.graph.all.contains(node)) {
+            boolean ownHasPower = (powerCapacity.get(self()) > Mathf.FLOAT_ROUNDING_ERROR
+                    && powerStored.get(self()) > Mathf.FLOAT_ROUNDING_ERROR)
+                    || powerChanged.get(self()) > Mathf.FLOAT_ROUNDING_ERROR;
+            if (!ownHasPower && (node == null || !power.graph.all.contains(node))) {
                 if (linkRetryTimer <= 0f) {
                     linkRetryTimer = 30f;
                     // 尝试连接电网（如果尚未连接）
                     getLink(team, other -> {
                         node = other;
+                        tempLinked = true;
                         other.power.links.addUnique(pos());
                         if (team == other.team) {
                             power.links.addUnique(other.pos());
@@ -341,13 +348,14 @@ public class PowerProtector extends PowerGenerator {
                 tickRPower = 0f;
                 lastTickRPower = 0f;
                 linkRetryTimer = 0f;
-                // 恢复完成：断开临时电网连接（仅断开仍存活且属于本队的节点）
-                if (node != null) {
+                // 恢复完成：仅由权威端断开本轮临时创建的连接（避免多人客机与服务端反复 toggle）
+                if (tempLinked && node != null && !mindustry.Vars.net.client()) {
                     if (node.isValid() && node.team == team && node.power != null && node.power.links.contains(pos())) {
                         node.configureAny(pos());
                     }
-                    node = null;
                 }
+                node = null;
+                tempLinked = false;
             }
         }
 
@@ -488,7 +496,20 @@ public class PowerProtector extends PowerGenerator {
                 // and cannot be cast to PowerNode.
                 for (int i = 0; i < buildings.size; i++) {
                     Building b = buildings.items[i];
-                    if (b instanceof PowerNode.PowerNodeBuild p && p.power != null && p.power.links.size < ((PowerNode) p.block).maxNodes) {
+                    if (b instanceof PowerNode.PowerNodeBuild p && p.power != null && p.power.graph != null
+                            && p.power.links.size < ((PowerNode) p.block).maxNodes) {
+                        if (p.power.graph == power.graph || p.power.links.contains(pos())) continue;
+                        // 跳过已含其他 PowerProtector 或 PowerVoid 的电网，防止并网触发永久 error 死锁
+                        boolean forbidden = false;
+                        Seq<Building> all = p.power.graph.all;
+                        for (int j = 0; j < all.size; j++) {
+                            Building gb = all.items[j];
+                            if ((gb instanceof PowerProtectorBuild && gb != self()) || gb.block instanceof PowerVoid) {
+                                forbidden = true;
+                                break;
+                            }
+                        }
+                        if (forbidden) continue;
                         tempBuilds.add(p);
                     }
                 }
