@@ -925,6 +925,13 @@ public class SatelliteManager {
         return raw * SignalChannel.sinrQuality(raw, SignalChannel.NOISE_FLOOR + jam);
     }
 
+    /** 单条记录在 (wx,wy) 处的有效强度（复用调用方已算出的同信道干扰值，避免重复全图扫干扰器） */
+    public static float satelliteEffAt(SatelliteRecord r, float wx, float wy, float jam) {
+        float raw = satelliteRawAt(r, wx, wy);
+        if (raw <= 0f) return 0f;
+        return raw * SignalChannel.sinrQuality(raw, SignalChannel.NOISE_FLOOR + Math.max(0f, jam));
+    }
+
     /** 单条记录在 (wx,wy) 处的原始强度（未折算干扰）：覆盖圆内为该轨道定值 × 存在度，圆外 0 */
     public static float satelliteRawAt(SatelliteRecord r, float wx, float wy) {
         Unit u = Groups.unit.getByID(r.unitId);
@@ -1005,12 +1012,20 @@ public class SatelliteManager {
      * 频谱面板"无编码视图"（检测器）逐信道取最强编码时用它。
      */
     public static float bestSatelliteAt(Team team, float wx, float wy, String[] codeOut, int channelFilter) {
+        return bestSatelliteAt(team, wx, wy, codeOut, channelFilter, null);
+    }
+
+    /** 同上，支持传入已预计算的按信道干扰数组 {@code jamByChannel[1..CHANNEL_MAX]}（覆盖热路径免重复扫干扰器） */
+    public static float bestSatelliteAt(Team team, float wx, float wy, String[] codeOut,
+                                        int channelFilter, float[] jamByChannel) {
         satGroupCodes.clear();
         satGroupCount = 0;
         for (SatelliteRecord r : satellites(team)) {
             if (channelFilter >= 1 && r.channel != channelFilter) continue;
             if (r.code != null && !silicon.world.blocks.signal.SignalChannel.hasUplink(team, r.code)) continue;
-            float e = satelliteEffAt(r, wx, wy);
+            float e = (jamByChannel != null && r.channel >= 1 && r.channel < jamByChannel.length)
+                    ? satelliteEffAt(r, wx, wy, jamByChannel[r.channel])
+                    : satelliteEffAt(r, wx, wy);
             if (e <= 0f) continue;
             int idx = -1;
             for (int i = 0; i < satGroupCount; i++) {

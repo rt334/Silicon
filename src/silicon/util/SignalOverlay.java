@@ -633,27 +633,40 @@ public class SignalOverlay {
     static void drawRangeComposite(Team team, float alpha, String viewCode) {
         if (!computeCoverBounds(team, viewCode, filterChannel)) return;
         Rect view = Core.camera.bounds(Tmp.r1);
-        int x0 = Math.max((int) Math.floor(view.x / 8f) - 1, (int) Math.floor(coverBounds.x / 8f));
-        int x1 = Math.min((int) Math.ceil((view.x + view.width) / 8f) + 1, (int) Math.ceil((coverBounds.x + coverBounds.width) / 8f));
-        int y0 = Math.max((int) Math.floor(view.y / 8f) - 1, (int) Math.floor(coverBounds.y / 8f));
-        int y1 = Math.min((int) Math.ceil((view.y + view.height) / 8f) + 1, (int) Math.ceil((coverBounds.y + coverBounds.height) / 8f));
+        int covX0 = (int) Math.floor(coverBounds.x / 8f);
+        int covY0 = (int) Math.floor(coverBounds.y / 8f);
+        int covX1 = (int) Math.ceil((coverBounds.x + coverBounds.width) / 8f);
+        int covY1 = (int) Math.ceil((coverBounds.y + coverBounds.height) / 8f);
         if (Vars.world != null) {
-            x0 = Math.max(0, x0);
-            y0 = Math.max(0, y0);
-            x1 = Math.min(Vars.world.width() - 1, x1);
-            y1 = Math.min(Vars.world.height() - 1, y1);
+            covX0 = Math.max(0, covX0);
+            covY0 = Math.max(0, covY0);
+            covX1 = Math.min(Vars.world.width() - 1, covX1);
+            covY1 = Math.min(Vars.world.height() - 1, covY1);
         }
+        int x0 = Math.max((int) Math.floor(view.x / 8f) - 1, covX0);
+        int x1 = Math.min((int) Math.ceil((view.x + view.width) / 8f) + 1, covX1);
+        int y0 = Math.max((int) Math.floor(view.y / 8f) - 1, covY0);
+        int y1 = Math.min((int) Math.ceil((view.y + view.height) / 8f) + 1, covY1);
         if (x0 > x1 || y0 > y1) return;
 
-        int tileW = x1 - x0 + 1;
-        int tileH = y1 - y0 + 1;
+        // 重建时增加外边距缓冲，小幅平移视口可直接复用既有 GPU 纹理而不逐帧上传
+        final int pad = 16;
+        int rx0 = Math.max(x0 - pad, covX0);
+        int ry0 = Math.max(y0 - pad, covY0);
+        int rx1 = Math.min(x1 + pad, covX1);
+        int ry1 = Math.min(y1 + pad, covY1);
+        int tileW = rx1 - rx0 + 1;
+        int tileH = ry1 - ry0 + 1;
         int step = Math.max(1, (Math.max(tileW, tileH) + MAX_HEATMAP_DIM - 1) / MAX_HEATMAP_DIM);
         int pw = (tileW + step - 1) / step;
         int ph = (tileH + step - 1) / step;
 
+        int cacheGx1 = cacheGx0 + Math.max(0, cachePw - 1) * cacheStep;
+        int cacheGy1 = cacheGy0 + Math.max(0, cachePh - 1) * cacheStep;
         int topoRev = SignalChannel.topologyRevision();
         boolean sameView = heatmapValid
-                && cacheGx0 == x0 && cacheGy0 == y0 && cachePw == pw && cachePh == ph && cacheStep == step
+                && x0 >= cacheGx0 && y0 >= cacheGy0 && x1 <= cacheGx1 && y1 <= cacheGy1
+                && cacheStep == step
                 && cacheTeam == team
                 && (viewCode == null ? cacheViewCode == null : viewCode.equals(cacheViewCode))
                 && cacheFilterCh == filterChannel
@@ -664,7 +677,7 @@ public class SignalOverlay {
         boolean expired = Time.time - cacheBuiltTime >= refreshTicks || Time.time < cacheBuiltTime;
 
         if (!sameView || expired) {
-            rebuildRangeHeatmap(team, viewCode, x0, y0, pw, ph, step, topoRev);
+            rebuildRangeHeatmap(team, viewCode, rx0, ry0, pw, ph, step, topoRev);
         }
 
         if (rangeRegion != null && cachePw > 0 && cachePh > 0) {

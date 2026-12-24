@@ -737,7 +737,7 @@ public class SignalChannel {
                 if (!hasUplink(team, r.code)) continue;
                 int rc = r.channel;
                 if (rc < 1 || rc > SignalJammer.CHANNEL_MAX) continue;
-                float e = silicon.util.SatelliteManager.satelliteEffAt(r, wx, wy);
+                float e = silicon.util.SatelliteManager.satelliteEffAt(r, wx, wy, jamA[rc]);
                 if (e > 0f) {
                     usableSatSq[rc] += e * e;
                 } else if (jamA[rc] > 0f && silicon.util.SatelliteManager.satelliteRawAt(r, wx, wy) > NOISE_FLOOR) {
@@ -751,7 +751,7 @@ public class SignalChannel {
                 if (rc < 1 || rc > SignalJammer.CHANNEL_MAX) continue;
                 if (r.code == null || codeOut[rc] == null || !codeOut[rc].equals(r.code)) continue;
                 if (!hasUplink(team, r.code)) continue; // 上行门控（含 18s 应急维持窗口）
-                float e = silicon.util.SatelliteManager.satelliteEffAt(r, wx, wy);
+                float e = silicon.util.SatelliteManager.satelliteEffAt(r, wx, wy, jamA[rc]);
                 if (e > 0f) {
                     usableSatSq[rc] += e * e;
                 } else if (jamA[rc] > 0f && silicon.util.SatelliteManager.satelliteRawAt(r, wx, wy) > NOISE_FLOOR) {
@@ -766,7 +766,7 @@ public class SignalChannel {
                 s = silicon.util.SatelliteManager.stackEff(usableSatSq[ch]);
             } else {
                 usableSatCode[0] = null;
-                s = silicon.util.SatelliteManager.bestSatelliteAt(team, wx, wy, usableSatCode, ch);
+                s = silicon.util.SatelliteManager.bestSatelliteAt(team, wx, wy, usableSatCode, ch, jamA);
                 if (s > 0f) {
                     codeOut[ch] = usableSatCode[0]; // 只有卫星：归属该信道最强卫星编码（未绑定 = null）
                 } else if (!lastUsableJammedCh[ch] && jamA[ch] > 0f && effOut[ch] <= 0f) {
