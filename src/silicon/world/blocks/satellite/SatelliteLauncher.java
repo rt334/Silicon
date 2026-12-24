@@ -586,6 +586,7 @@ public class SatelliteLauncher extends Block {
         @Override
         public void display(Table table) {
             super.display(table);
+            if (Vars.player != null && Vars.player.team() != team) return;
             table.row();
             // info 表撑满面板宽度，使各 bar 长度与原版（生命值等）bar 一致，而非随物品行宽度变化
             table.table(info -> {
