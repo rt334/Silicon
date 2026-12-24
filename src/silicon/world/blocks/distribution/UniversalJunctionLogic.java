@@ -1,6 +1,9 @@
 package silicon.world.blocks.distribution;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
 
 /**
  * 万向交叉器 V5「内部传送带」纯逻辑、路由调度、历史迁移与曲线几何引擎。
@@ -54,6 +57,21 @@ public final class UniversalJunctionLogic {
     /** 3×3 微距舞台命中结果常量 */
     public static final int HIT_NONE = -2;
     public static final int HIT_CENTER = -1;
+
+    /** 自定义模板持久化限制 */
+    public static final int MAX_CUSTOM_TEMPLATES = 12;
+    public static final int MAX_TEMPLATE_NAME_LEN = 24;
+
+    /** 持久化自定义模板条目（不可变值对象） */
+    public static final class CustomTemplate {
+        public final String name;
+        public final String config;
+
+        public CustomTemplate(String name, String config) {
+            this.name = name;
+            this.config = config;
+        }
+    }
 
     private UniversalJunctionLogic() {
     }
@@ -211,6 +229,19 @@ public final class UniversalJunctionLogic {
         for (int in = 0; in < 4; in++) {
             for (int o = 0; o < 4; o++) {
                 if (clampLane(lanes[in][o]) != LANE_OFF) count++;
+            }
+        }
+        return count;
+    }
+
+    /** 统计全矩阵中指定通道类型的总数（用于自定义模板摘要展示） */
+    public static int countAllLanesOfType(int[][] lanes, int laneType) {
+        if (lanes == null || lanes.length < 4) return 0;
+        int target = clampLane(laneType);
+        int count = 0;
+        for (int in = 0; in < 4; in++) {
+            for (int o = 0; o < 4; o++) {
+                if (clampLane(lanes[in][o]) == target) count++;
             }
         }
         return count;
@@ -466,6 +497,74 @@ public final class UniversalJunctionLogic {
         }
         migrateWeightsToLanes(oldW, outLanes);
         return true;
+    }
+
+    // ---------- 自定义模板清洗与序列化（零外部依赖，跨存档持久保存） ----------
+
+    /** 清洗模板名称：去除换行/制表符与首尾空白，并钳制长度上限 */
+    public static String sanitizeTemplateName(String raw) {
+        if (raw == null) return "";
+        String cleaned = raw.replace('\t', ' ').replace('\r', ' ').replace('\n', ' ').trim();
+        if (cleaned.length() > MAX_TEMPLATE_NAME_LEN) {
+            cleaned = cleaned.substring(0, MAX_TEMPLATE_NAME_LEN).trim();
+        }
+        return cleaned;
+    }
+
+    /** 校验并归一化配置字符串为标准紧凑格式 {@code "L:..."}；非法时返回 {@code null} */
+    public static String normalizeConfig(String raw) {
+        int[][] tmp = new int[4][4];
+        if (!decodeConfig(raw, tmp)) return null;
+        return encodeConfig(tmp);
+    }
+
+    /**
+     * 解析持久化自定义模板字符串（每行 {@code name\tL:16位}）。
+     * 自动过滤空行、损坏行、非法配置与重复名称（忽略大小写），上限 {@link #MAX_CUSTOM_TEMPLATES}。
+     */
+    public static List<CustomTemplate> parseTemplates(String serialized) {
+        List<CustomTemplate> result = new ArrayList<>();
+        if (serialized == null || serialized.isEmpty()) return result;
+        String[] lines = serialized.split("\n");
+        for (String line : lines) {
+            if (result.size() >= MAX_CUSTOM_TEMPLATES) break;
+            if (line == null || line.isEmpty()) continue;
+            int tab = line.indexOf('\t');
+            if (tab <= 0 || tab >= line.length() - 1) continue;
+            String name = sanitizeTemplateName(line.substring(0, tab));
+            String cfg = normalizeConfig(line.substring(tab + 1));
+            if (name.isEmpty() || cfg == null) continue;
+            boolean dup = false;
+            String key = name.toLowerCase(Locale.ROOT);
+            for (CustomTemplate existing : result) {
+                if (existing.name.toLowerCase(Locale.ROOT).equals(key)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                result.add(new CustomTemplate(name, cfg));
+            }
+        }
+        return result;
+    }
+
+    /** 将自定义模板列表序列化为紧凑的多行存储串 */
+    public static String serializeTemplates(List<CustomTemplate> templates) {
+        if (templates == null || templates.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        int written = 0;
+        for (CustomTemplate tpl : templates) {
+            if (written >= MAX_CUSTOM_TEMPLATES) break;
+            if (tpl == null) continue;
+            String name = sanitizeTemplateName(tpl.name);
+            String cfg = normalizeConfig(tpl.config);
+            if (name.isEmpty() || cfg == null) continue;
+            if (written > 0) sb.append('\n');
+            sb.append(name).append('\t').append(cfg);
+            written++;
+        }
+        return sb.toString();
     }
 
     // ---------- 零分配 16 槽实时流向环形缓存（纯逻辑模型） ----------

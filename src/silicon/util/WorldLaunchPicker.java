@@ -216,9 +216,12 @@ public final class WorldLaunchPicker {
         float clampedMX = Mathf.clamp(m.x, 0f, worldW);
         float clampedMY = Mathf.clamp(m.y, 0f, worldH);
 
-        boolean rawTileMode = Core.input != null && Core.input.shift();
+        boolean defaultSnapBuilding = Core.settings == null || Core.settings.getBool("satellite.pickSnapBuilding", true);
+        boolean shiftHeld = Core.input != null && Core.input.shift();
+        boolean snapBuilding = defaultSnapBuilding != shiftHeld;
+        boolean rawTileMode = !snapBuilding;
         Building snappedBuild = null;
-        if (!rawTileMode) {
+        if (snapBuilding) {
             Building b = Vars.world.buildWorld(clampedMX, clampedMY);
             if (b != null && b.isValid() && canSnapBuilding(b)) {
                 snappedBuild = b;

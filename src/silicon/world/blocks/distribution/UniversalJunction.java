@@ -459,11 +459,17 @@ public class UniversalJunction extends Block {
 
         // ---------- 配置界面 ----------
 
-        /** 默认弹出 V5 轻量预览入口卡（可一键进入微距透视工作台）；关闭设置时回退经典文本表 */
+        /** 默认弹出 V5 轻量预览入口卡（开启直达工作台设置时点击方块直接进微距工作台）；关闭新界面时回退经典文本表 */
         @Override
         public void buildConfiguration(Table table) {
             if (Core.settings.getBool("universal-junction.newUI", true)) {
-                UniversalJunctionDialog.buildMiniCard(this, table);
+                if (Core.settings.getBool("universal-junction.directWorkbench", false)) {
+                    table.clearChildren();
+                    table.top();
+                    UniversalJunctionDialog.openWorkbench(this);
+                } else {
+                    UniversalJunctionDialog.buildMiniCard(this, table);
+                }
             } else {
                 buildConfigurationLegacy(table);
             }

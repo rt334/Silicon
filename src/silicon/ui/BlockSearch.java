@@ -577,7 +577,11 @@ public class BlockSearch{
         if(historyList != null && historyList.visible) rebuildHistoryList();
     }
 
-    static void clearAllHistory(){
+    public static int historyCount(){
+        return history().size;
+    }
+
+    public static void clearAllHistory(){
         Seq<String> h = history();
         if(h.isEmpty()) return;
         h.clear();

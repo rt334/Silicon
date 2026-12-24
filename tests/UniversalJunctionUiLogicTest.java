@@ -1,6 +1,8 @@
 import silicon.world.blocks.distribution.UniversalJunctionLogic;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 /**
  * 万向交叉器 V5 纯逻辑与几何单元测试（无头独立可运行，零 Arc/Mindustry 运行时依赖）。
@@ -323,6 +325,42 @@ public class UniversalJunctionUiLogicTest {
         dirFlow.clear();
         check("clear() 后立即清空全部活跃进出状态",
                 !dirFlow.hasActiveInbound(0, 305f) && !dirFlow.hasActiveOutbound(2, 305f), "");
+
+        // 14. 自定义模板清洗、归一化、序列化与上限防护
+        check("模板名清洗去除制表符/换行并截断超长名称",
+                "主线分流".equals(UniversalJunctionLogic.sanitizeTemplateName(" \t主线分流\r\n "))
+                        && UniversalJunctionLogic.sanitizeTemplateName("123456789012345678901234567890").length() == UniversalJunctionLogic.MAX_TEMPLATE_NAME_LEN, "");
+
+        String straightCfg = UniversalJunctionLogic.encodeConfig(lanes);
+        List<UniversalJunctionLogic.CustomTemplate> tplList = new ArrayList<>();
+        tplList.add(new UniversalJunctionLogic.CustomTemplate("侧向溢流", straightCfg));
+        tplList.add(new UniversalJunctionLogic.CustomTemplate("旧版迁入", legacy20));
+        tplList.add(new UniversalJunctionLogic.CustomTemplate("坏数据", "invalid-cfg"));
+        String serialized = UniversalJunctionLogic.serializeTemplates(tplList);
+        List<UniversalJunctionLogic.CustomTemplate> parsedTpls = UniversalJunctionLogic.parseTemplates(
+                serialized + "\n侧向溢流\t" + encoded + "\n空行\n\t" + encoded
+        );
+        check("模板序列化往返解析：自动归一旧格式、丢弃损坏行并忽略重名",
+                parsedTpls.size() == 2
+                        && "侧向溢流".equals(parsedTpls.get(0).name)
+                        && straightCfg.equals(parsedTpls.get(0).config)
+                        && "旧版迁入".equals(parsedTpls.get(1).name)
+                        && encoded.equals(parsedTpls.get(1).config),
+                "size=" + parsedTpls.size());
+
+        List<UniversalJunctionLogic.CustomTemplate> overflowList = new ArrayList<>();
+        for (int i = 0; i < UniversalJunctionLogic.MAX_CUSTOM_TEMPLATES + 5; i++) {
+            overflowList.add(new UniversalJunctionLogic.CustomTemplate("T" + i, straightCfg));
+        }
+        List<UniversalJunctionLogic.CustomTemplate> capped = UniversalJunctionLogic.parseTemplates(
+                UniversalJunctionLogic.serializeTemplates(overflowList)
+        );
+        check("模板数量严格钳制在 MAX_CUSTOM_TEMPLATES 以内",
+                capped.size() == UniversalJunctionLogic.MAX_CUSTOM_TEMPLATES, "size=" + capped.size());
+
+        check("countAllLanesOfType 精确统计全矩阵主送/溢流条数",
+                UniversalJunctionLogic.countAllLanesOfType(migrated, UniversalJunctionLogic.LANE_MAIN) == 7
+                        && UniversalJunctionLogic.countAllLanesOfType(migrated, UniversalJunctionLogic.LANE_OVERFLOW) == 2, "");
 
         System.out.println("\n=== UniversalJunctionUiLogicTest (V5): " + pass + " / " + total + " passed ===");
         if (pass != total) {

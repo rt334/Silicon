@@ -7,13 +7,20 @@ import arc.graphics.Color;
 import arc.graphics.g2d.TextureRegion;
 import arc.input.KeyBind;
 import arc.input.KeyCode;
+import arc.scene.event.InputEvent;
+import arc.scene.event.InputListener;
+import arc.scene.style.Drawable;
 import arc.scene.style.TextureRegionDrawable;
+import arc.scene.ui.ScrollPane;
+import arc.scene.ui.TextButton;
 import arc.scene.ui.TextField;
 import arc.struct.ObjectFloatMap;
 import arc.util.Time;
 import mindustry.core.GameState;
 import mindustry.game.EventType;
 import mindustry.gen.Call;
+import mindustry.gen.Groups;
+import mindustry.gen.Icon;
 import mindustry.gen.Player;
 import mindustry.gen.Tex;
 import mindustry.graphics.Pal;
@@ -673,16 +680,69 @@ public class Silicon extends Mod {
         });
 
         Events.on(EventType.ClientLoadEvent.class, e -> {
-            ui.settings.addCategory("@settings.silicon.meta.category.name",
-                    new TextureRegionDrawable(new TextureRegion(Silicon.MOD.iconTexture)), st -> {
+            Drawable catIcon = (Silicon.MOD != null && Silicon.MOD.iconTexture != null)
+                    ? new TextureRegionDrawable(new TextureRegion(Silicon.MOD.iconTexture))
+                    : Icon.settings;
+            ui.settings.addCategory("@settings.silicon.meta.category.name", catIcon, st -> {
+                // rebuild（含点击「恢复默认设置」）时同步将持久化值写回运行期状态
+                st.pref(new CustomSetting(t -> syncSettingsToRuntime()));
 
                 // —— 方块搜索 ——
-                addSection(st, "setting.silicon.group.blocksearch");
+                addSection(st, "setting.silicon.group.blocksearch", false);
                 st.checkPref("blocksearch.showHistory", true);
                 st.checkPref("blocksearch.clearOnSelect", true);
+                st.pref(new CustomSetting(t -> {
+                    TextButton btn = t.button("", Styles.defaultt, () -> {
+                        BlockSearch.clearAllHistory();
+                        if (ui != null) {
+                            ui.showInfoToast(Core.bundle.get("setting.blocksearch.clearHistory.done"), 2f);
+                        }
+                    }).width(240f).height(42f).padTop(4f).left().get();
+                    btn.update(() -> {
+                        int n = BlockSearch.historyCount();
+                        btn.setText(Core.bundle.format("setting.blocksearch.clearHistory.btn", n));
+                        btn.setDisabled(n <= 0);
+                    });
+                }));
+
+                // —— 卫星与轨道 ——
+                addSection(st, "setting.silicon.group.satellite", true);
+                st.checkPref("satellite.pickSnapBuilding", true);
+                st.checkPref("satellite.hoverTrajectory", true);
+                st.pref(new CustomSetting(t -> {
+                    TextButton btn = t.button("", Styles.defaultt, () -> {
+                        silicon.util.SatelliteTrajectory.clearPins();
+                        if (ui != null) {
+                            ui.showInfoToast(Core.bundle.get("setting.satellite.clearPins.done"), 2f);
+                        }
+                    }).width(240f).height(42f).padTop(4f).left().get();
+                    btn.update(() -> {
+                        int pins = silicon.util.SatelliteTrajectory.pinnedCount();
+                        btn.setText(Core.bundle.format("setting.satellite.clearPins.btn", pins));
+                        btn.setDisabled(pins <= 0);
+                    });
+                }));
+
+                // —— 信号显示 ——
+                addSection(st, "setting.silicon.group.signal", true);
+                st.checkPref("signal.hkey.toggle", true);
+                // 数字模式 / 范围模式透明度（0~100%）
+                st.sliderPref("signal.digitAlpha", 80, 0, 100, 5,
+                        i -> Core.bundle.format("setting.signal.digitAlpha.value", i));
+                st.sliderPref("signal.rangeAlpha", 45, 0, 100, 5,
+                        i -> Core.bundle.format("setting.signal.rangeAlpha.value", i));
+
+                // —— 物流中枢 ——
+                addSection(st, "setting.silicon.group.hub", true);
+                st.sliderPref("hubLinkOpacity", 100, 0, 100, 5, i -> i + "%");
+
+                // —— 界面设置 ——
+                addSection(st, "setting.silicon.group.ui", true);
+                st.checkPref("universal-junction.newUI", true);
+                st.checkPref("universal-junction.directWorkbench", false);
 
                 // —— 消息面板 ——
-                addSection(st, "setting.silicon.group.messagepanel");
+                addSection(st, "setting.silicon.group.messagepanel", true);
                 // 宽度（屏幕宽百分比，20%~50%）与最高位置（屏幕高百分比，20%~80%）
                 st.sliderPref(MessagePanel.SET_WIDTH, (int) MessagePanel.DEFAULT_WIDTH_PERCENT,
                         (int) MessagePanel.MIN_WIDTH_PERCENT, (int) MessagePanel.MAX_WIDTH_PERCENT, 5,
@@ -695,7 +755,7 @@ public class Silicon extends Mod {
                         i -> i + "", i -> MessagePanel.applySettings());
 
                 // —— 多人暂停 ——
-                addSection(st, "setting.silicon.group.pause");
+                addSection(st, "setting.silicon.group.pause", true);
                 st.sliderPref("pauseMode", 0, 0, 2, 1,
                         i -> Core.bundle.get("setting.pauseMode.value." + i, String.valueOf(i)),
                         i -> {
@@ -703,35 +763,43 @@ public class Silicon extends Mod {
                             if (net.client()) Call.serverPacketReliable("pause-setmode", String.valueOf(i));
                         });
                 st.checkPref("pauseRequest", true);
-                st.pref(new CustomSetting(t -> t.button(Core.bundle.get("setting.pauseWhitelist.name"), Styles.defaultt, Silicon::showWhitelistDialog).width(200f).padTop(6f)));
+                st.pref(new CustomSetting(t -> {
+                    TextButton btn = t.button("", Styles.defaultt, Silicon::showWhitelistDialog)
+                            .width(240f).height(42f).padTop(4f).left().get();
+                    btn.update(() -> btn.setText(Core.bundle.format(
+                            "setting.pauseWhitelist.btn", Vars.pauseWhitelist.size)));
+                }));
 
-                // —— 信号显示 ——
-                addSection(st, "setting.silicon.group.signal");
-                st.checkPref("signal.hkey.toggle", true);
-                // 数字模式 / 范围模式透明度（0~100%）
-                st.sliderPref("signal.digitAlpha", 80, 0, 100, 5,
-                        i -> Core.bundle.format("setting.signal.digitAlpha.value", i));
-                st.sliderPref("signal.rangeAlpha", 45, 0, 100, 5,
-                        i -> Core.bundle.format("setting.signal.rangeAlpha.value", i));
+                // —— 快捷按键 ——
+                addSection(st, "setting.silicon.group.keybinds", true);
+                st.pref(new CustomSetting(t -> {
+                    t.add(Core.bundle.get("setting.silicon.keybinds.summary"))
+                            .color(Color.lightGray).wrap().growX().left().padBottom(4f);
+                    t.row();
+                    t.button(Core.bundle.get("setting.silicon.keybinds.open"), Styles.defaultt, () -> {
+                        if (ui != null && ui.controls != null) ui.controls.show();
+                    }).width(240f).height(42f).padTop(2f).left();
+                }));
 
-                // —— 物流中枢 ——
-                addSection(st, "setting.silicon.group.hub");
-                st.checkPref("hubDebugLog", false, v -> silicon.world.blocks.distribution.ItemTransferHub.debugFlows = v);
-                // LOIC 开火链路诊断：默认关闭；打开后每颗卫星每 60 tick 输出一行状态（武器更新/索敌/校验/开火四个阶段）
-                st.checkPref("loicDebugLog", false, v -> silicon.util.LoicWeapon.debug = v);
-                st.sliderPref("hubLinkOpacity", 100, 0, 100, 5, i -> i + "%");
-
-                // —— 界面 ——
-                addSection(st, "setting.silicon.group.ui");
-                st.checkPref("universal-junction.newUI", true);
-
-                // —— 更新 ——
-                addSection(st, "setting.silicon.group.update");
+                // —— 更新与关于 ——
+                addSection(st, "setting.silicon.group.update", true);
+                st.pref(new CustomSetting(t -> {
+                    String ver = (MOD != null && MOD.meta != null && MOD.meta.version != null)
+                            ? MOD.meta.version : "unknown";
+                    t.add(Core.bundle.format("setting.updatecheck.version", ver))
+                            .color(Color.lightGray).left().padBottom(2f);
+                }));
                 st.checkPref("updatecheck.autoCheck", true);
-                st.pref(new CustomSetting(t -> t.button(Core.bundle.get("setting.checkUpdate.name"), Styles.defaultt, () -> UpdateChecker.check(true)).width(200f).padTop(6f)));
+                st.pref(new CustomSetting(t -> t.button(Core.bundle.get("setting.checkUpdate.name"),
+                        Styles.defaultt, () -> UpdateChecker.check(true)).width(240f).height(42f).padTop(4f).left()));
+
+                // —— 开发者调试 ——
+                addSection(st, "setting.silicon.group.debug", true);
+                st.checkPref("hubDebugLog", false, v -> silicon.world.blocks.distribution.ItemTransferHub.debugFlows = v);
+                st.checkPref("loicDebugLog", false, v -> silicon.util.LoicWeapon.debug = v);
 
                 // 灰色细线：与「恢复默认设置」分隔（注册为设置项，rebuild 时保留）
-                st.pref(new CustomSetting(t -> t.image(Tex.whiteui).growX().height(2f).color(Pal.gray).padTop(8f).padBottom(8f)));
+                st.pref(new CustomSetting(t -> t.image(Tex.whiteui).growX().height(2f).color(Pal.gray).padTop(10f).padBottom(8f)));
 
                 SiliconLog.info("Loading settings.");
             });
@@ -745,10 +813,8 @@ public class Silicon extends Mod {
         });
 
         Events.on(EventType.ClientLoadEvent.class, e -> {
-            // 启动时从持久化设置恢复调试开关（checkPref 的变更回调只在用户手动切换时触发，
-            // 不初始化的话每次启动都要重新关闭再打开才生效）
-            silicon.world.blocks.distribution.ItemTransferHub.debugFlows = Core.settings.getBool("hubDebugLog", false);
-            silicon.util.LoicWeapon.debug = Core.settings.getBool("loicDebugLog", false);
+            // 启动时从持久化设置恢复运行期开关状态
+            syncSettingsToRuntime();
 
             // 卫星状态广播（服务器 → 客机）：应用主机权威状态（在轨数/归属信号/待发射数镜像）。
             // 包处理器在网络线程回调——一切状态/UI 操作必须 post 回主线程
@@ -949,50 +1015,120 @@ public class Silicon extends Mod {
         dialog.cont.top();
 
         final Runnable[] rebuild = new Runnable[1];
+        final arc.func.Cons<String> grantName = raw -> {
+            String input = raw == null ? "" : raw.replace("\r", "").replace("\n", "").trim();
+            if (input.isEmpty()) return;
+            if (input.length() > MAX_PAUSE_NAME_LEN) {
+                if (ui != null) ui.showInfoToast(Core.bundle.get("hubWhitelist.tooLong"), 2f);
+                return;
+            }
+            if (Vars.pauseWhitelist.contains(input)) {
+                if (ui != null) ui.showInfoToast(Core.bundle.get("hubWhitelist.exists"), 2f);
+                return;
+            }
+            if (Vars.pauseWhitelist.size >= MAX_PAUSE_WHITELIST) {
+                if (ui != null) ui.showInfoToast(Core.bundle.format("hubWhitelist.full", MAX_PAUSE_WHITELIST), 2f);
+                return;
+            }
+            Vars.pauseWhitelist.add(input);
+            savePauseSettings();
+            if (net.client()) Call.serverPacketReliable("pause-grant", input);
+            rebuild[0].run();
+        };
+
         rebuild[0] = () -> {
             dialog.cont.clearChildren();
             dialog.cont.top();
 
-            if (Vars.pauseWhitelist.isEmpty()) {
-                dialog.cont.add(Core.bundle.get("hubWhitelist.empty")).color(Color.lightGray).pad(16f);
-            } else {
-                for (int i = 0; i < Vars.pauseWhitelist.size; i++) {
-                    String name = Vars.pauseWhitelist.get(i);
-                    dialog.cont.row();
-                    dialog.cont.table(t -> {
-                        t.add(name).growX().left();
-                        t.button(Core.bundle.get("hubWhitelist.remove"), Styles.flatBordert, () -> {
-                            Vars.pauseWhitelist.remove(name);
-                            savePauseSettings();
-                            if (net.client()) Call.serverPacketReliable("pause-revoke", name);
-                            rebuild[0].run();
-                        }).padLeft(8f);
-                    }).fillX().pad(4f).padLeft(8f).padRight(8f);
+            float paneW = Math.min(460f, Math.max(300f, Core.graphics.getWidth() * 0.65f));
+            dialog.cont.add(Core.bundle.format("hubWhitelist.count", Vars.pauseWhitelist.size, MAX_PAUSE_WHITELIST))
+                    .color(Pal.accent).left().width(paneW).padBottom(6f).row();
+
+            ScrollPane listPane = dialog.cont.pane(Styles.noBarPane, list -> {
+                list.top().left();
+                if (Vars.pauseWhitelist.isEmpty()) {
+                    list.add(Core.bundle.get("hubWhitelist.empty")).color(Color.lightGray).pad(16f).center().growX();
+                } else {
+                    for (int i = 0; i < Vars.pauseWhitelist.size; i++) {
+                        final String name = Vars.pauseWhitelist.get(i);
+                        list.table(Styles.black6, row -> {
+                            row.margin(4f, 8f, 4f, 6f);
+                            row.add(name).growX().left();
+                            row.button(Core.bundle.get("hubWhitelist.remove"), Styles.flatBordert, () -> {
+                                Vars.pauseWhitelist.remove(name);
+                                savePauseSettings();
+                                if (net.client()) Call.serverPacketReliable("pause-revoke", name);
+                                rebuild[0].run();
+                            }).size(64f, 30f).padLeft(8f);
+                        }).growX().padBottom(4f).row();
+                    }
+                }
+            }).width(paneW).maxHeight(260f).padBottom(8f).get();
+            listPane.setScrollingDisabled(true, false);
+            dialog.cont.row();
+
+            // 手动输入添加（支持回车提交）
+            dialog.cont.table(t -> {
+                TextField field = t.field("", text -> {}).growX().height(38f).padRight(6f).get();
+                field.setMessageText(Core.bundle.get("hubWhitelist.placeholder"));
+                field.setMaxLength(MAX_PAUSE_NAME_LEN);
+                Runnable submit = () -> {
+                    String text = field.getText();
+                    field.clearText();
+                    grantName.get(text);
+                };
+                field.addListener(new InputListener() {
+                    @Override
+                    public boolean keyDown(InputEvent event, KeyCode keycode) {
+                        if (keycode == KeyCode.enter) {
+                            submit.run();
+                            return true;
+                        }
+                        return false;
+                    }
+                });
+                t.button(Core.bundle.get("hubWhitelist.add"), Styles.flatBordert, submit).size(72f, 38f);
+            }).width(paneW).padBottom(8f).row();
+
+            // 在线玩家一键快捷添加（多人局中免手动敲颜色代码或长名字）
+            if (state != null && state.isGame() && Groups.player != null && Groups.player.size() > 0) {
+                int addable = 0;
+                for (Player p : Groups.player) {
+                    if (p != null && p.name != null && !p.name.trim().isEmpty()
+                            && !Vars.pauseWhitelist.contains(p.name.trim())) {
+                        addable++;
+                    }
+                }
+                if (addable > 0) {
+                    dialog.cont.add(Core.bundle.get("hubWhitelist.online"))
+                            .color(Color.lightGray).left().width(paneW).padBottom(4f).row();
+                    dialog.cont.pane(Styles.noBarPane, online -> {
+                        online.left();
+                        for (Player p : Groups.player) {
+                            if (p == null || p.name == null) continue;
+                            final String pname = p.name.trim();
+                            if (pname.isEmpty() || Vars.pauseWhitelist.contains(pname)) continue;
+                            online.button("+ " + pname, Styles.cleart, () -> grantName.get(pname))
+                                    .height(32f).padRight(4f).padBottom(2f);
+                        }
+                    }).width(paneW).height(42f).padBottom(4f);
                 }
             }
-
-            dialog.cont.row();
-            dialog.cont.table(t -> {
-                TextField field = t.field("", text -> {}).growX().pad(8f).get();
-                field.setMessageText(Core.bundle.get("hubWhitelist.placeholder"));
-                t.button(Core.bundle.get("hubWhitelist.add"), Styles.flatBordert, () -> {
-                    String input = field.getText().replace("\r", "").replace("\n", "").trim();
-                    if (!input.isEmpty() && input.length() <= MAX_PAUSE_NAME_LEN
-                            && Vars.pauseWhitelist.size < MAX_PAUSE_WHITELIST
-                            && !Vars.pauseWhitelist.contains(input)) {
-                        Vars.pauseWhitelist.add(input);
-                        savePauseSettings();
-                        if (net.client()) Call.serverPacketReliable("pause-grant", input);
-                        field.clearText();
-                        rebuild[0].run();
-                    }
-                }).padLeft(8f);
-            }).fillX().pad(8f);
         };
 
         rebuild[0].run();
-        dialog.closeOnBack();
+        dialog.addCloseButton();
         dialog.show();
+    }
+
+    /** 将持久化设置同步到运行期状态（启动与「恢复默认设置」触发 SettingsTable.rebuild 时调用）。 */
+    private static void syncSettingsToRuntime() {
+        if (Core.settings == null) return;
+        int m = Core.settings.getInt("pauseMode", 0);
+        Vars.pauseMode = (m < 0 || m > 2) ? 0 : m;
+        silicon.world.blocks.distribution.ItemTransferHub.debugFlows = Core.settings.getBool("hubDebugLog", false);
+        silicon.util.LoicWeapon.debug = Core.settings.getBool("loicDebugLog", false);
+        MessagePanel.applySettings();
     }
 
     /** 从持久化设置恢复多人暂停模式与白名单。 */
@@ -1082,14 +1218,16 @@ public class Silicon extends Mod {
     }
 
     /**
-     * 在设置表中插入一个「分类标题」：上方灰色分隔横线 + 强调色分类名（左对齐）。
+     * 在设置表中插入一个「分类标题」：可选上方分隔横线 + 强调色分类名（左对齐）。
      * 注册为设置项，rebuild（恢复默认/切换分类）时自动保留。
      */
-    private static void addSection(SettingsMenuDialog.SettingsTable st, String labelKey) {
+    private static void addSection(SettingsMenuDialog.SettingsTable st, String labelKey, boolean topDivider) {
         st.pref(new CustomSetting(t -> {
-            t.image(Tex.whiteui).growX().height(2f).color(Pal.gray).padTop(8f).padBottom(2f);
-            t.row();
-            t.add(Core.bundle.get(labelKey)).color(Pal.accent).fontScale(1.1f).padTop(2f).padBottom(4f).left();
+            if (topDivider) {
+                t.image(Tex.whiteui).growX().height(2f).color(Pal.gray).padTop(10f).padBottom(4f);
+                t.row();
+            }
+            t.add(Core.bundle.get(labelKey)).color(Pal.accent).fontScale(1.08f).padTop(topDivider ? 2f : 4f).padBottom(4f).left();
         }));
     }
 }

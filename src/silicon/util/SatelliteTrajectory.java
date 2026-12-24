@@ -397,7 +397,8 @@ public class SatelliteTrajectory {
             }
         }
 
-        if (hoveredUnit != null && !hoveredDrawn) {
+        if (hoveredUnit != null && !hoveredDrawn
+                && (Core.settings == null || Core.settings.getBool("satellite.hoverTrajectory", true))) {
             SatelliteManager.SatelliteRecord r = SatelliteManager.recordOf(hoveredUnit.id);
             if (r != null) drawTrajectory(r, hoveredUnit, false, true);
         }
