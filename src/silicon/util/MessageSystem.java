@@ -340,7 +340,7 @@ public class MessageSystem {
     public void tickLifecycle() {
         for (int i = data.size - 1; i >= 0; i--) {
             Message m = data.get(i);
-            if (m.type == MessageType.PERSISTENT || m.ttl < 0) continue;
+            if (m.type == MessageType.PERSISTENT || m.ttl <= 0f) continue;
             if (Time.time - m.addedAt >= m.ttl * 60f) removeAt(i);
         }
     }
@@ -687,7 +687,7 @@ public class MessageSystem {
         public Message silent() { this.silent = true; return this; }
         /** 设定徒时消息的显示时限（秒）：玩家已读后到点由<b>各自面板</b>自动移除；
          *  &lt;0 表示不设时限（常驻）；0 也视为常驻。持续型消息忽略本设置。 */
-        public Message life(float seconds) { this.ttl = seconds; return this; }
+        public Message life(float seconds) { this.ttl = seconds <= 0f ? -1f : seconds; return this; }
         /** 单独覆盖覆盖层（消失时间提示）的颜色，允许与气泡颜色不同。 */
         public Message overlayColor(Color c) { this.overlayColor = c; return this; }
 

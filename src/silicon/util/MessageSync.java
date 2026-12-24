@@ -386,7 +386,7 @@ public class MessageSync implements MessageSystem.Listener {
 
     /** 补发判定：持续型 = 始终补发；瞬时 = 仅在 TTL（秒）内（迟到加入不重播已过期瞬时）。 */
     private static boolean replayable(Message m) {
-        return m.type == MessageType.PERSISTENT || m.ttl < 0 || Time.time - m.addedAt < m.ttl * 60f;
+        return m.type == MessageType.PERSISTENT || m.ttl <= 0f || Time.time - m.addedAt < m.ttl * 60f;
     }
 
     // ---------- 序列化 ----------
