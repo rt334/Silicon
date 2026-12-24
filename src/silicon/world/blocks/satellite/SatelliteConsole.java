@@ -901,7 +901,11 @@ public class SatelliteConsole extends Block {
             mindustry.gen.Unit tu = Groups.unit.getByID(targetUnitId);
             if (tu == null || !tu.isValid() || tu.id == unitId || !LoicWeapon.isLowOrbitSatellite(tu)) return false;
             if (tu.team == mindustry.game.Team.derelict) return false;
-            if (tu.team == team && !SatelliteManager.isSandboxTarget(tu)) return false;
+            if (tu.team == team) {
+                if (!SatelliteManager.isSandboxTarget(tu)) return false;
+            } else if (!silicon.util.SatelliteIntel.isReported(team, tu, Time.time)) {
+                return false;
+            }
 
             LoicWeapon.State s = LoicWeapon.state(unitId);
             if (Vars.net != null && Vars.net.active() && !SatelliteManager.isAuthority()) {

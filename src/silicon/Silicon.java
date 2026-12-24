@@ -399,7 +399,12 @@ public class Silicon extends Mod {
                             || tu.team == mindustry.game.Team.derelict) {
                         return;
                     }
-                    if (tu.team == p.team() && !SatelliteManager.isSandboxTarget(tu)) return;
+                    if (tu.team == p.team()) {
+                        if (!SatelliteManager.isSandboxTarget(tu)) return;
+                    } else if (!silicon.util.SatelliteIntel.isReported(p.team(), tu, Time.time)) {
+                        // 严格遵守定位器情报边界：禁止改造客机穿透迷雾点名未探测敌星或枚举 ID
+                        return;
+                    }
                     st.setManualUnit(targetId);
                     if (!st.attackSats) {
                         st.attackSats = true;
