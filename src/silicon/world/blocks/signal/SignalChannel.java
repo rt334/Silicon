@@ -102,12 +102,18 @@ public class SignalChannel {
      * </ul>
      */
     public static float groundEffAt(Team team, String code, float wx, float wy) {
+        return groundEffAt(team, code, wx, wy, null);
+    }
+
+    /** 同 {@link #groundEffAt(Team, String, float, float)}，支持排除指定建筑（中继器测自身入站强度时避免自激） */
+    public static float groundEffAt(Team team, String code, float wx, float wy, Building exclude) {
         if (code == null || code.isEmpty() || team == null) return 0f;
         if (!hasUplink(team, code)) return 0f;
         // 廉价前置：该编码是否有任何地面发射机覆盖到本点（只做距离衰减，不算干扰）。
         // 没有 → 信号必为 0：远处空闲的中继器每 tick 调用时不必跑完整批算
         boolean inRange = false;
         for (SignalSource.SignalSourceBuild sb : SignalSource.allSources(team)) {
+            if (sb == exclude) continue;
             if (sb.signal != null && code.equals(sb.signal.name) && sb.strengthAt(wx, wy) > 0f) {
                 inRange = true;
                 break;
@@ -115,19 +121,105 @@ public class SignalChannel {
         }
         if (!inRange) {
             for (SignalRelay.SignalRelayBuild rb : SignalRelay.allRelays(team)) {
-                if (rb.active && code.equals(rb.selectedSource) && rb.strengthAt(wx, wy) > 0f) {
+                if (rb == exclude) continue;
+                boolean ok = relayAllowed(rb);
+                if (ok && code.equals(rb.selectedSource) && rb.strengthAt(wx, wy) > 0f) {
                     inRange = true;
                     break;
                 }
             }
         }
         if (!inRange) return 0f;
-        effectiveAll(team, wx, wy, probeEff, probeSrc, null, null, code);
+        effectiveAll(team, wx, wy, probeEff, probeSrc, null, null, code, exclude);
         float best = 0f;
         for (int ch = 1; ch <= SignalJammer.CHANNEL_MAX; ch++) {
             if (probeEff[ch] > best) best = probeEff[ch];
         }
         return best;
+    }
+
+    // —— 中继器有根传播缓存（防止自激锁死与双中继互馈环路） ——
+    private static boolean filterRelaysBySet = false;
+    private static arc.struct.ObjectSet<Building> allowedRelays = null;
+    private static final ObjectMap<Team, arc.struct.ObjectSet<Building>> rootedRelayCache = new ObjectMap<>();
+    private static final ObjectMap<Team, Long> rootedCacheTick = new ObjectMap<>();
+    private static final ObjectMap<Team, Integer> rootedCacheRev = new ObjectMap<>();
+    private static final arc.struct.ObjectSet<Building> relaxWork = new arc.struct.ObjectSet<>();
+    private static final arc.struct.ObjectSet<Building> relaxTmp = new arc.struct.ObjectSet<>();
+
+    private static boolean relayAllowed(SignalRelay.SignalRelayBuild rb) {
+        if (filterRelaysBySet) return allowedRelays != null && allowedRelays.contains(rb);
+        return rb.active;
+    }
+
+    /** 判定中继器是否从根发射机（供电信号源或在轨卫星）有根可达且入站信号大于转发阈值（每队每 tick/拓扑版本缓存一次） */
+    public static boolean isRelayRooted(SignalRelay.SignalRelayBuild rb) {
+        if (rb == null || !rb.isValid() || !rb.enabled || rb.power == null || rb.power.status <= 0.001f) return false;
+        if (rb.selectedSource == null || rb.selectedSource.isEmpty()) return false;
+        Team team = rb.team;
+        if (team == null) return false;
+        arc.struct.ObjectSet<Building> rooted = ensureRootedRelays(team);
+        return rooted.contains(rb);
+    }
+
+    private static arc.struct.ObjectSet<Building> ensureRootedRelays(Team team) {
+        long tickKey = Float.floatToRawIntBits(Time.time);
+        int rev = topologyRevision();
+        arc.struct.ObjectSet<Building> cached = rootedRelayCache.get(team);
+        Long prevTick = rootedCacheTick.get(team);
+        Integer prevRev = rootedCacheRev.get(team);
+        if (cached != null && prevTick != null && prevTick == tickKey && prevRev != null && prevRev == rev) {
+            return cached;
+        }
+        if (cached == null) {
+            cached = new arc.struct.ObjectSet<>();
+            rootedRelayCache.put(team, cached);
+        }
+        cached.clear();
+        Seq<SignalRelay.SignalRelayBuild> relays = SignalRelay.allRelays(team);
+        if (relays.size == 0) {
+            rootedCacheTick.put(team, tickKey);
+            rootedCacheRev.put(team, rev);
+            return cached;
+        }
+        relaxWork.clear();
+        // 迭代松弛：第 0 轮仅以信号源 + 卫星为发射体；每轮把所有入站 SINR > 阈值的未激活中继加入下一轮
+        boolean prevFilter = filterRelaysBySet;
+        arc.struct.ObjectSet<Building> prevAllowed = allowedRelays;
+        filterRelaysBySet = true;
+        allowedRelays = relaxWork;
+        try {
+            int maxIters = relays.size + 1;
+            for (int iter = 0; iter < maxIters; iter++) {
+                relaxTmp.clear();
+                for (int i = 0; i < relays.size; i++) {
+                    SignalRelay.SignalRelayBuild r = relays.get(i);
+                    if (relaxWork.contains(r)) continue;
+                    if (!r.enabled || r.power == null || r.power.status <= 0.001f) continue;
+                    String code = r.selectedSource;
+                    if (code == null || code.isEmpty()) continue;
+                    float g = groundEffAt(team, code, r.x, r.y, r);
+                    float s = SatelliteManager.satelliteStrengthAt(team, code, r.x, r.y);
+                    float combined = (float) Math.sqrt((double) g * g + (double) s * s);
+                    if (combined > SignalRelay.FORWARD_THRESHOLD) {
+                        relaxTmp.add(r);
+                    }
+                }
+                if (relaxTmp.isEmpty()) break;
+                for (Building b : relaxTmp) {
+                    relaxWork.add(b);
+                }
+            }
+        } finally {
+            filterRelaysBySet = prevFilter;
+            allowedRelays = prevAllowed;
+        }
+        cached.addAll(relaxWork);
+        relaxWork.clear();
+        relaxTmp.clear();
+        rootedCacheTick.put(team, tickKey);
+        rootedCacheRev.put(team, rev);
+        return cached;
     }
 
     // —— 卫星上行门控 & 18 秒通信星应急维持窗口（Phase 2B） ——
@@ -152,6 +244,9 @@ public class SignalChannel {
         hadSourceSeen.clear();
         uplinkGraceUntil.clear();
         liveSrcCache.clear();
+        rootedRelayCache.clear();
+        rootedCacheTick.clear();
+        rootedCacheRev.clear();
     }
 
     /** 显式记录某编码存在过活源（供单测或刚发射入轨时标记） */
@@ -659,6 +754,12 @@ public class SignalChannel {
      */
     public static void effectiveAll(Team team, float wx, float wy, float[] effOut, Building[] srcOut,
                                     float[] intOut, String[] codeOut, String viewCode) {
+        effectiveAll(team, wx, wy, effOut, srcOut, intOut, codeOut, viewCode, null);
+    }
+
+    /** 同上，支持排除指定建筑（中继器测自身入站强度时避免计入自身） */
+    public static void effectiveAll(Team team, float wx, float wy, float[] effOut, Building[] srcOut,
+                                    float[] intOut, String[] codeOut, String viewCode, Building exclude) {
         String viewId = (viewCode == null || viewCode.isEmpty()) ? null : "S" + viewCode;
         for (int ch = 1; ch <= SignalJammer.CHANNEL_MAX; ch++) {
             bestA[ch] = 0f;
@@ -677,6 +778,7 @@ public class SignalChannel {
         Seq<SignalSource.SignalSourceBuild> srcs = useCulled ? overlaySources : SignalSource.allSources(team);
         for (int idx = 0; idx < srcs.size; idx++) {
             SignalSource.SignalSourceBuild sb = srcs.get(idx);
+            if (sb == exclude) continue;
             float s = sb.strengthAt(wx, wy);
             if (s <= 0f) continue;
             addSource(sb.channel, s, sb.signal.id, sb, viewId);
@@ -685,7 +787,7 @@ public class SignalChannel {
         Seq<SignalRelay.SignalRelayBuild> relays = useCulled ? overlayRelays : SignalRelay.allRelays(team);
         for (int idx = 0; idx < relays.size; idx++) {
             SignalRelay.SignalRelayBuild rb = relays.get(idx);
-            if (!rb.active) continue;
+            if (rb == exclude || !relayAllowed(rb)) continue;
             float s = rb.strengthAt(wx, wy);
             if (s <= 0f) continue;
             // 身份串走缓存（见 SignalRelayBuild.cacheId / Signal.id）：热路径每格都要取，不能现拼

@@ -272,8 +272,13 @@ public class SignalRelay extends Block {
          */
         /** 指定编码在 (wx, wy) 处的地面⊕卫星 RSS 合成入站有效强度（与 updateActive / SignalAutoBind 同口径） */
         public static float inboundCombinedAt(Team team, String code, float wx, float wy) {
+            return inboundCombinedAt(team, code, wx, wy, null);
+        }
+
+        /** 同上，支持排除指定建筑（避免中继器测自身入站强度时自激） */
+        public static float inboundCombinedAt(Team team, String code, float wx, float wy, Building exclude) {
             if (team == null || code == null || code.isEmpty()) return 0f;
-            float g = SignalChannel.groundEffAt(team, code, wx, wy);
+            float g = SignalChannel.groundEffAt(team, code, wx, wy, exclude);
             float s = silicon.util.SatelliteManager.satelliteStrengthAt(team, code, wx, wy);
             return (float) Math.sqrt((double) g * g + (double) s * s);
         }
@@ -288,12 +293,12 @@ public class SignalRelay extends Block {
             boolean newActive = false;
             inGroundEff = 0f;
             inSatEff = 0f;
-            // 被禁用（如开关控制）或断电时不激活；未绑定编码不转发
+            // 被禁用（如开关控制）或断电时不激活；未绑定编码不转发。
+            // 排除自身测量入站强度，并以有根传播缓存判定激活状态，彻底杜绝自激锁死与双中继互馈环路。
             if (enabled && hasPower() && selectedSource != null && !selectedSource.isEmpty()) {
-                inGroundEff = SignalChannel.groundEffAt(team, selectedSource, x, y);
+                inGroundEff = SignalChannel.groundEffAt(team, selectedSource, x, y, this);
                 inSatEff = silicon.util.SatelliteManager.satelliteStrengthAt(team, selectedSource, x, y);
-                float combined = (float) Math.sqrt((double) inGroundEff * inGroundEff + (double) inSatEff * inSatEff);
-                if (combined > FORWARD_THRESHOLD) newActive = true;
+                newActive = SignalChannel.isRelayRooted(this);
             }
             if (newActive != active) {
                 active = newActive;
@@ -347,7 +352,7 @@ public class SignalRelay extends Block {
                 if (!seen.add(code)) continue;
                 if (!filter.isEmpty() && !fuzzyMatch(code, filter)) continue;
                 any = true;
-                boolean reachable = inboundCombinedAt(team, code, x, y) > FORWARD_THRESHOLD;
+                boolean reachable = inboundCombinedAt(team, code, x, y, this) > FORWARD_THRESHOLD;
                 String dot = reachable ? "[green]●[] " : "[lightgray]○[] ";
                 String label = dot + code + " [lightgray]#" + sb.channel + "[]";
                 arc.scene.ui.TextButton btn = new arc.scene.ui.TextButton(label, Styles.flatTogglet);
@@ -372,7 +377,7 @@ public class SignalRelay extends Block {
             sb.append(srcs.size).append(':');
             for (SignalSource.SignalSourceBuild s : srcs) {
                 String code = s.signal == null ? "----" : s.signal.name;
-                boolean reach = inboundCombinedAt(team, code, x, y) > FORWARD_THRESHOLD;
+                boolean reach = inboundCombinedAt(team, code, x, y, this) > FORWARD_THRESHOLD;
                 sb.append(code).append('#').append(s.channel).append(reach ? '+' : '-').append(',');
             }
             return sb.toString();
