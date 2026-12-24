@@ -398,6 +398,15 @@ public class SatelliteLauncher extends Block {
             }
         }
 
+        /** 仅在发射缓冲未满或正在/可以生产时耗电，空闲与生产完成后不再持续消耗 5000/s */
+        @Override
+        public boolean shouldConsume() {
+            if (!enabled) return false;
+            boolean needsCharge = battery < LAUNCH_POWER;
+            boolean canProduce = !produced && (progress > 0f || hasProductionMaterials());
+            return needsCharge || canProduce;
+        }
+
         /** 生产材料是否充足（按当前所选种类：物品 + 冷冻液） */
         public boolean hasProductionMaterials() {
             for (ItemStack stack : productionItems(selectedType)) {
