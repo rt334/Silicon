@@ -78,7 +78,7 @@ public class MessageTest extends Block {
      * 优先级由配置面板「优先级」行手动控制，独立于模板（始终覆盖模板默认优先级）。
      * 无论走哪条，气泡底色都会作为消失时间提示覆盖层的颜色。
      */
-    private static void post(int templateIdx, String title, String content, Color bubble, boolean hexValid, float life, boolean localized, Team team, boolean global, Priority priority) {
+    private static void post(int templateIdx, String title, String content, Color bubble, boolean hexValid, float life, boolean localized, Team team, boolean global, Priority priority, long senderKey) {
         Message m = make(templateIdx, title, content);
         if (templateIdx == 0 && hexValid) m.background(bubble); // 仅「无模板」时应用自定义颜色
         if (localized) applyLocalized(m);
@@ -88,6 +88,7 @@ public class MessageTest extends Block {
         if (MessageSystem.isAuthoritative()) {
             MessageSystem.instance.add(m);
         } else {
+            m.senderKey = senderKey;
             MessageSync.requestAdd(m);
         }
     }
@@ -156,6 +157,8 @@ public class MessageTest extends Block {
         /** 非权威端等待服务器确认投递的来源锚点（-1 = 无未决请求）；服务器广播确认（OP_ADD）后由
          *  {@link #adoptOwnPersistent()} 认领为 {@link #persistent}，在此之前发送按钮显示「取消投递」防重复点击。 */
         private long pendingSenderKey = -1;
+        /** 客户端在服务器回显 OP_ADD 前已点击取消：回显到达时立即补发 REQ_REMOVE 防止遗留孤儿消息 */
+        private boolean pendingCancel = false;
         /** 发送按钮容器（瞬时/持续型切换时重建）。 */
         private Table btnHost;
         /** 发送按钮样式缓存（懒加载，见 {@link #sendStyle()}）。 */
@@ -442,16 +445,16 @@ public class MessageTest extends Block {
             if (this.type == MessageType.TRANSIENT) {
                 // 瞬时：高亮主操作按钮，点击即发送一次
                 this.btnHost.button(Core.bundle.get("block.silicon-message-test.send"),
-                    mindustry.gen.Icon.edit, sendStyle(), () -> post(template, title, content, color, hexValid, life, localized, team, global, priority))
+                    mindustry.gen.Icon.edit, sendStyle(), () -> post(template, title, content, color, hexValid, life, localized, team, global, priority, ownKey()))
                     .growX().height(40f);
             } else {
                 // 已投递（含等待服务器确认中）→ 显示「取消投递」，防止确认到达前重复点击重复投递
-                boolean active = this.persistent != null || this.pendingSenderKey >= 0;
+                boolean active = this.persistent != null || (this.pendingSenderKey >= 0 && !this.pendingCancel);
                 String key = active ? "block.silicon-message-test.cancel" : "block.silicon-message-test.sendPersistent";
                 TextButton btn = new TextButton(Core.bundle.get(key), active ? sendStyle() : Styles.flatTogglet);
                 btn.setChecked(active);
                 btn.clicked(() -> {
-                    if (this.persistent == null && this.pendingSenderKey < 0) {
+                    if (!active) {
                         startPersistent();
                     } else {
                         cancelPersistent();
@@ -475,7 +478,7 @@ public class MessageTest extends Block {
             // 变量仅客户端本地实时渲染；非权威端传给服务器的是某一时刻的快照文本（面板显示该快照）。
             final float sentAt = Time.time;
             final int[] frames = {0};
-            m.var(() -> formatLife(Time.time - sentAt)).var(() -> String.valueOf(frames[0]++));
+            m.var(() -> formatLife((Time.time - sentAt) / 60f)).var(() -> String.valueOf(frames[0]++));
             return m;
         }
 
@@ -493,17 +496,19 @@ public class MessageTest extends Block {
         private void startPersistent() {
             Message m = buildPersistentState();
             if (MessageSystem.isAuthoritative()) {
-                m.handshake(new MessageSystem.Handshake(() -> isAdded()));
+                final mindustry.game.Team owner = team;
+                m.handshake(new MessageSystem.Handshake(() -> isAdded() && team == owner));
                 this.persistent = MessageSystem.instance.post(m);
             } else {
                 m.senderKey = ownKey();
+                this.pendingCancel = false;
                 this.pendingSenderKey = m.senderKey;
                 MessageSync.requestAdd(m);
             }
         }
 
         /** 撤销已投递的持续型消息：权威分支断开握手（系统下一帧扫描失联清除）；非权威分支请求服务器移除。
-         *  尚未收到服务器确认的未决请求也一并放弃（服务器若已受理，会经 {@code requestRemove} 或来源清扫撤销）。 */
+         *  尚未收到服务器确认的未决请求标记 pendingCancel，待回显到达后补发 REQ_REMOVE 防止孤儿消息。 */
         private void cancelPersistent() {
             if (this.persistent != null) {
                 if (MessageSystem.isAuthoritative()) {
@@ -512,17 +517,25 @@ public class MessageTest extends Block {
                     MessageSync.requestRemove(this.persistent.uid);
                 }
                 this.persistent = null;
+                this.pendingSenderKey = -1;
+                this.pendingCancel = false;
+            } else if (this.pendingSenderKey >= 0) {
+                this.pendingCancel = true;
             }
-            this.pendingSenderKey = -1;
         }
 
-        /** 非权威端每帧轮询：服务器广播确认的持续型消息镜像（senderKey == 本块坐标）认领为已投递句柄。 */
+        /** 非权威端每帧轮询：服务器广播确认的持续型消息镜像（senderKey == 本块坐标）认领为已投递句柄；若提前取消则立即补发移除请求。 */
         private void adoptOwnPersistent() {
             if (this.pendingSenderKey < 0 || this.persistent != null) return;
             for (Message m : MessageSystem.instance.all()) {
                 if (m.type == MessageType.PERSISTENT && m.senderKey == this.pendingSenderKey) {
-                    this.persistent = m;
                     this.pendingSenderKey = -1;
+                    if (this.pendingCancel) {
+                        this.pendingCancel = false;
+                        MessageSync.requestRemove(m.uid);
+                    } else {
+                        this.persistent = m;
+                    }
                     this.rebuildSendButton();
                     return;
                 }

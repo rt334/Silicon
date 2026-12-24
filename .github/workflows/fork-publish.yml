@@ -41,32 +41,55 @@ jobs:
 
       - name: Merge source branch (manual dispatch only)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_branch != '' }}
+        env:
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
         run: |
-          set -e
-          git fetch origin "${{ inputs.source_branch }}"
-          git merge --no-ff -m "merge: ${{ inputs.source_branch }} into fork/main" "origin/${{ inputs.source_branch }}"
+          set -euo pipefail
+          if [[ "$SOURCE_BRANCH" == -* ]] || [[ ! "$SOURCE_BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::Invalid source_branch name: $SOURCE_BRANCH"
+            exit 1
+          fi
+          git fetch origin -- "$SOURCE_BRANCH"
+          git merge --no-ff -m "merge: $SOURCE_BRANCH into fork/main" -- "origin/$SOURCE_BRANCH"
           git push origin HEAD:fork/main
 
-      - name: Setup JDK
+      - name: Set up Android build-tools PATH
+        run: echo "${ANDROID_HOME}/build-tools/34.0.0" >> "$GITHUB_PATH"
+
+      - name: Setup JDK 17
         uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: '21'
+          java-version: '17'
 
-      - name: Build jar
+      - name: Build universal jar (Desktop + Android)
+        id: build
         run: |
+          set -euo pipefail
           chmod +x gradlew
-          ./gradlew --no-daemon jar
+          ./gradlew --no-daemon deploy
+          JAR_PATH=$(find build/libs -maxdepth 1 -type f -name '*.jar' ! -name '*Desktop*' ! -name '*Android*' | head -n 1)
+          if [ -z "$JAR_PATH" ]; then
+            echo "::error::Universal deploy jar not found in build/libs"
+            exit 1
+          fi
+          echo "jar_path=$JAR_PATH" >> "$GITHUB_OUTPUT"
 
       - name: Job summary (build info)
+        env:
+          JAR_PATH: ${{ steps.build.outputs.jar_path }}
         run: |
-          echo "### Fork build" >> $GITHUB_STEP_SUMMARY
-          echo "- commit: \`${GITHUB_SHA::7}\`" >> $GITHUB_STEP_SUMMARY
-          echo "- jar: $(stat -c%s build/libs/SiliconDesktop.jar) bytes" >> $GITHUB_STEP_SUMMARY
+          set -euo pipefail
+          HEAD_SHA=$(git rev-parse --short HEAD)
+          echo "### Fork build" >> "$GITHUB_STEP_SUMMARY"
+          echo "- commit: \`$HEAD_SHA\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- jar: $JAR_PATH ($(stat -c%s "$JAR_PATH") bytes)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Refresh rolling release and README block
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          JAR_PATH: ${{ steps.build.outputs.jar_path }}
+          REPO: ${{ github.repository }}
         shell: pwsh
         run: |
-          ./scripts/fork-release.ps1 -Repo "${{ github.repository }}" -Tag fork-latest -Branch fork/main -PushRemote origin -Jar build/libs/SiliconDesktop.jar
+          ./scripts/fork-release.ps1 -Repo "$env:REPO" -Tag fork-latest -Branch fork/main -PushRemote origin -Jar "$env:JAR_PATH"

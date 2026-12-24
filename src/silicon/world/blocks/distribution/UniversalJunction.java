@@ -54,8 +54,15 @@ public class UniversalJunction extends Block {
     /** 每个方向的缓冲容量 */
     public int capacity = 16;
 
-    /** 方向图标（标准方位：0=上 1=右 2=下 3=左） */
-    public static final TextureRegionDrawable[] dirIcons = {Icon.up, Icon.right, Icon.down, Icon.left};
+    /** 懒加载方向图标（避免类初始化早于 Icon.load() 导致数组元素全为 null） */
+    public static TextureRegionDrawable dirIcon(int dir) {
+        switch (dir) {
+            case 0: return Icon.up;
+            case 1: return Icon.right;
+            case 2: return Icon.down;
+            default: return Icon.left;
+        }
+    }
 
     /** 鼠标悬停实时流向提示配色：进料（蓝）、出料（橙黄） */
     private static final Color COL_FLOW_IN = Color.valueOf("4aa8ff");
@@ -170,7 +177,8 @@ public class UniversalJunction extends Block {
         private final boolean[] destExistsScratch = new boolean[4];
         private final boolean[] destAcceptsScratch = new boolean[4];
 
-        private static final int timerMove = 0;
+        /** 基于 delta() 的小数移动进度（替代受帧率与无 timeScale 影响的 timer()） */
+        private float moveProgress = 0f;
 
         /**
          * 解析来料建筑相对于本 1×1 交叉器的标准方位（0=上 1=右 2=下 3=左）。
@@ -228,8 +236,21 @@ public class UniversalJunction extends Block {
 
         @Override
         public void updateTile() {
-            if (timer(timerMove, moveTime)) {
-                moveItem();
+            float step = Math.max(0.01f, moveTime);
+            moveProgress += delta();
+            int steps = 0;
+            final int maxSteps = 8;
+            while (moveProgress >= step && steps < maxSteps) {
+                if (moveItem()) {
+                    moveProgress -= step;
+                    steps++;
+                } else {
+                    moveProgress = Math.min(moveProgress, step);
+                    break;
+                }
+            }
+            if (steps == maxSteps && moveProgress > step) {
+                moveProgress = step;
             }
         }
 
@@ -237,8 +258,10 @@ public class UniversalJunction extends Block {
          * 每 moveTime 从输入方向公平轮询服务一个物品：
          * 若某输入方向当前出口受阻，自动顺延尝试其他有货输入方向，避免单路堵车饿死其余畅通通道；
          * 并严格先出队再调用目标 handleItem，杜绝同步重入破坏队头。
+         *
+         * @return 本次是否成功推进（转移或丢弃失效物品）
          */
-        void moveItem() {
+        boolean moveItem() {
             // 空缓冲方向清除陈旧堵塞标记，防止停料后 UI 永久残留红警报
             for (int d = 0; d < 4; d++) {
                 if (buffer.indexes[d] <= 0) {
@@ -267,7 +290,7 @@ public class UniversalJunction extends Block {
                     // 丢弃已失效物品 ID，避免永久卡死队列头
                     popBufferHead(input);
                     inputRobin[0] = (input + 1) & 3;
-                    return;
+                    return true;
                 }
 
                 int out = pickOutput(input, item);
@@ -281,8 +304,9 @@ public class UniversalJunction extends Block {
                 inputRobin[0] = (input + 1) & 3;
                 dest.handleItem(this, item);
                 liveFlow.recordMove(input, out, laneType, item, Time.time);
-                return;
+                return true;
             }
+            return false;
         }
 
         /** 采集四周目标可用性并委托纯逻辑三态调度器决策 */
@@ -508,7 +532,7 @@ public class UniversalJunction extends Block {
                 for (int d = 0; d < 4; d++) {
                     final int dir = d;
                     Button btn = inputs.button(b -> {
-                        b.image(dirIcons[dir]).padRight(4f);
+                        b.image(dirIcon(dir)).padRight(4f);
                         b.add(dirName(dir));
                     }, () -> {
                         selIn[0] = dir;

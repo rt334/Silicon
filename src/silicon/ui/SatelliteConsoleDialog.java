@@ -319,7 +319,7 @@ public class SatelliteConsoleDialog extends BaseDialog {
         bar.table(left -> {
             left.left();
             // 在线指示灯
-            left.label(() -> console.enabled ? "[#66e38f]●[]" : "[#ff5a4a]●[]").padRight(6f);
+            left.label(() -> console.isOperational() ? "[#66e38f]●[]" : "[#ff5a4a]●[]").padRight(6f);
             left.add(Core.bundle.get("block.silicon-satellite-console.ui.header"))
                     .color(COL_CYAN).padRight(10f);
             left.label(() -> String.format(Locale.ROOT, "[#7c8ea3](%d, %d)[]",
@@ -591,7 +591,10 @@ public class SatelliteConsoleDialog extends BaseDialog {
                 Unit u = selectedUnit();
                 if (u != null) spectateUnit(u);
             });
-            trackBtn.update(() -> trackBtn.setDisabled(selectedUnit() == null));
+            trackBtn.update(() -> {
+                Unit u = selectedUnit();
+                trackBtn.setDisabled(u == null || u.team != team);
+            });
             acts.add(trackBtn).height(30f).growX().uniformX().pad(1f);
 
             TextButton ctrlBtn = new TextButton(Core.bundle.get("block.silicon-satellite-console.roster.possess"), Styles.cleart);
@@ -973,7 +976,6 @@ public class SatelliteConsoleDialog extends BaseDialog {
                 top.add(search).width(140f).height(30f).padRight(4f);
 
                 top.button(Core.bundle.get("block.silicon-satellite-console.signal.clear"), Styles.cleart, () -> {
-                    console.selectedSignal = null;
                     console.configure("");
                     if (srcGridTable != null) rebuildSourceButtons(srcGridTable, search.getText().trim());
                 }).size(58f, 30f);
@@ -1411,7 +1413,7 @@ public class SatelliteConsoleDialog extends BaseDialog {
             return "[#66e38f]" + Core.bundle.format("block.silicon-satellite-console.ui.plan.totReady",
                     Math.round(tot.launchWaitSec), Math.round(tot.leadSec), Math.round(tot.launchWaitSec + tot.leadSec)) + "[]";
         }
-        float lead = SatelliteManager.standardLeadSec(orbit);
+        float lead = SatelliteManager.plannedLeadSec(orbit, console.planTimingMode, console.planDelaySec, w, h);
         return "[#6fd8ff]" + Core.bundle.format("block.silicon-satellite-console.ui.plan.corridorLead",
                 Math.round(lead)) + "[]";
     }
@@ -1472,7 +1474,7 @@ public class SatelliteConsoleDialog extends BaseDialog {
     }
 
     private boolean isAllSystemsGo() {
-        if (!console.enabled) return false;
+        if (!console.isOperational()) return false;
         if (console.bindingKey() != null) return false;
         SatelliteLauncher.SatelliteLauncherBuild h = console.boundHub();
         if (h == null || !h.produced) return false;
@@ -1483,7 +1485,7 @@ public class SatelliteConsoleDialog extends BaseDialog {
 
     private String formatChecklistLine() {
         SatelliteLauncher.SatelliteLauncherBuild h = console.boundHub();
-        boolean cEnabled = console.enabled;
+        boolean cEnabled = console.isOperational();
         boolean cBind = console.bindingKey() == null && h != null;
         boolean cReady = h != null && h.produced;
         boolean cOrbit = SatelliteConsole.orbitAllowed(console.boundType(), console.selectedOrbit);
@@ -1512,8 +1514,11 @@ public class SatelliteConsoleDialog extends BaseDialog {
         boolean any = false;
         int count = 0;
         int perRow = 4;
+        arc.struct.ObjectSet<String> seen = new arc.struct.ObjectSet<>();
         for (SignalSource.SignalSourceBuild sb : srcs) {
-            String code = sb.signal == null ? "----" : sb.signal.name;
+            if (sb.signal == null) continue;
+            String code = sb.signal.name;
+            if (!seen.add(code)) continue;
             if (!filter.isEmpty() && !SatelliteConsole.fuzzyMatch(code, filter)) continue;
             any = true;
             String label = code + " [#7c8ea3]C" + sb.channel + "[]";
@@ -1521,7 +1526,6 @@ public class SatelliteConsoleDialog extends BaseDialog {
             btn.getLabel().setFontScale(0.88f);
             btn.setChecked(code.equals(console.selectedSignal));
             btn.clicked(() -> {
-                console.selectedSignal = code;
                 console.configure(code);
                 console.refreshBinding();
                 updateOrbitButtons();
@@ -1891,13 +1895,21 @@ public class SatelliteConsoleDialog extends BaseDialog {
                     loicRow.add(clearBtn).height(28f).growX().pad(1f);
 
                     loicRow.update(() -> {
-                        LoicWeapon.State st = LoicWeapon.state(r.unitId);
-                        if (autoBtn.isChecked() != st.autoFire) autoBtn.setChecked(st.autoFire);
-                        if (satsBtn.isChecked() != st.attackSats) satsBtn.setChecked(st.attackSats);
-                        String pText = Core.bundle.get(LoicWeapon.priorityShortKey(st.priority));
-                        if (st.uplinkLost) {
+                        LoicWeapon.State st = LoicWeapon.peekState(r.unitId);
+                        boolean autoFire = st != null && st.autoFire;
+                        boolean attackSats = st != null && st.attackSats;
+                        int priority = st != null ? st.priority : LoicWeapon.PRIO_NORMAL;
+                        boolean uplinkLost = st != null && st.uplinkLost;
+                        boolean jammedBlocked = st != null && st.jammedBlocked;
+                        boolean hasManualGround = st != null && st.hasManualGround();
+                        boolean hasManualUnit = st != null && st.hasManualUnit();
+                        boolean hasManualOrder = st != null && st.hasManualOrder();
+                        if (autoBtn.isChecked() != autoFire) autoBtn.setChecked(autoFire);
+                        if (satsBtn.isChecked() != attackSats) satsBtn.setChecked(attackSats);
+                        String pText = Core.bundle.get(LoicWeapon.priorityShortKey(priority));
+                        if (uplinkLost) {
                             prioBtn.setText("[#ff5a4a]" + Core.bundle.get("block.silicon-satellite-console.ui.loic.uplinkLost") + "[]");
-                        } else if (st.jammedBlocked) {
+                        } else if (jammedBlocked) {
                             prioBtn.setText("[#ff5a4a]" + Core.bundle.get("block.silicon-satellite-console.ui.loic.jamBlocked") + "[]");
                         } else {
                             prioBtn.setText("[#ffb35c]" + pText + "[]");
@@ -1906,16 +1918,16 @@ public class SatelliteConsoleDialog extends BaseDialog {
                         if (strikeBtn.isChecked() != active) strikeBtn.setChecked(active);
                         if (active) {
                             strikeBtn.setText("[#ff5a4a]" + Core.bundle.get("block.silicon-satellite-console.loic.striking") + "[]");
-                        } else if (st.hasManualGround()) {
+                        } else if (hasManualGround) {
                             strikeBtn.setText("[#ffb35c]" + Core.bundle.format(
                                     "block.silicon-satellite-console.loic.orderGroundShort",
                                     (int) (st.manualTargetX / 8f), (int) (st.manualTargetY / 8f)) + "[]");
-                        } else if (st.hasManualUnit()) {
+                        } else if (hasManualUnit) {
                             strikeBtn.setText("[#ff5a4a]" + Core.bundle.get("block.silicon-satellite-console.loic.orderUnit") + "[]");
                         } else {
                             strikeBtn.setText(Core.bundle.get("block.silicon-satellite-console.loic.strike"));
                         }
-                        clearBtn.setDisabled(!st.hasManualOrder());
+                        clearBtn.setDisabled(!hasManualOrder);
                     });
                 }).growX().padTop(3f);
             }
@@ -1964,10 +1976,20 @@ public class SatelliteConsoleDialog extends BaseDialog {
             }
         }).width(360f).height(160f).row();
 
-        picker.buttons.button(Core.bundle.get("block.silicon-satellite-console.ui.rebind.unbind"), Styles.defaultt, () -> {
-            console.rebindSatellite(r.unitId, "");
-            picker.hide();
-        }).size(130f, 40f).pad(4f);
+        if (r.type != SatelliteLauncher.TYPE_ION) {
+            picker.buttons.button(Core.bundle.get("block.silicon-satellite-console.ui.rebind.unbind"), Styles.defaultt, () -> {
+                console.rebindSatellite(r.unitId, "");
+                picker.hide();
+            }).size(130f, 40f).pad(4f);
+        }
+        picker.update(() -> {
+            if (console.dead() || !console.isValid() || console.team != team
+                    || (Vars.player != null && Vars.player.team() != team)
+                    || Vars.state == null || Vars.state.isMenu()
+                    || SatelliteManager.recordOf(r.unitId) == null) {
+                picker.hide();
+            }
+        });
         picker.buttons.button(Core.bundle.get("block.silicon-satellite-console.close"), Styles.defaultt, picker::hide)
                 .size(110f, 40f).pad(4f);
         picker.show();
@@ -1979,7 +2001,8 @@ public class SatelliteConsoleDialog extends BaseDialog {
         picker.setFillParent(false);
         picker.closeOnBack();
         picker.cont.margin(10f);
-        int curPrio = LoicWeapon.clampPriority(LoicWeapon.state(r.unitId).priority);
+        LoicWeapon.State peek = LoicWeapon.peekState(r.unitId);
+        int curPrio = LoicWeapon.clampPriority(peek != null ? peek.priority : LoicWeapon.PRIO_NORMAL);
         picker.cont.add(Core.bundle.format("block.silicon-satellite-console.ui.loic.prio.pickerDesc",
                 console.typeShortName(r),
                 Core.bundle.get(LoicWeapon.priorityShortKey(curPrio))))
@@ -2009,6 +2032,14 @@ public class SatelliteConsoleDialog extends BaseDialog {
             }
         }).row();
 
+        picker.update(() -> {
+            if (console.dead() || !console.isValid() || console.team != team
+                    || (Vars.player != null && Vars.player.team() != team)
+                    || Vars.state == null || Vars.state.isMenu()
+                    || SatelliteManager.recordOf(r.unitId) == null) {
+                picker.hide();
+            }
+        });
         picker.buttons.button(Core.bundle.get("block.silicon-satellite-console.close"), Styles.defaultt, picker::hide)
                 .size(110f, 40f).pad(4f);
         picker.show();
@@ -2207,12 +2238,7 @@ public class SatelliteConsoleDialog extends BaseDialog {
                     selectedUnitId = u.id;
                     panToWorld(u.x, u.y);
                 });
-                bot.add(focus).size(56f, 24f).padRight(2f);
-
-                TextButton track = new TextButton(Core.bundle.get("block.silicon-satellite-console.roster.track"), Styles.cleart);
-                track.getLabel().setFontScale(0.82f);
-                track.clicked(() -> spectateUnit(u));
-                bot.add(track).size(56f, 24f);
+                bot.add(focus).size(56f, 24f);
             }).growX();
         }).growX();
 
@@ -2304,7 +2330,10 @@ public class SatelliteConsoleDialog extends BaseDialog {
         StringBuilder sb = new StringBuilder();
         sb.append(hostileBuf.size).append(':');
         for (Unit u : hostileBuf) sb.append(u.id).append(',');
-        sb.append('|').append(locatorBuf.size).append('|').append(asatBuf.size);
+        sb.append('|').append(locatorBuf.size).append(':');
+        for (SatelliteLocator.SatelliteLocatorBuild lb : locatorBuf) sb.append(lb.id).append(',');
+        sb.append('|').append(asatBuf.size).append(':');
+        for (AsatInterceptor.AsatInterceptorBuild ab : asatBuf) sb.append(ab.id).append(',');
         return sb.toString();
     }
 
@@ -2317,7 +2346,7 @@ public class SatelliteConsoleDialog extends BaseDialog {
     }
 
     private void spectateUnit(Unit u) {
-        if (u == null || !u.isValid() || Vars.control == null || Vars.control.input == null) return;
+        if (u == null || !u.isValid() || u.team != team || Vars.control == null || Vars.control.input == null) return;
         if (Vars.control.input instanceof DesktopInput di) {
             di.panning = false;
         }
@@ -3024,9 +3053,8 @@ public class SatelliteConsoleDialog extends BaseDialog {
 
             if (planOrbit != SatelliteConsole.ORBIT_GEO) {
                 float inset = SatelliteManager.scanInset(planOrbit);
-                float reqLead = console.planTimingMode == SatelliteConsole.TIMING_TOT
-                        ? SatelliteManager.solveTotSchedule(planOrbit, console.planDelaySec, worldW, worldH).leadSec
-                        : SatelliteManager.standardLeadSec(planOrbit);
+                float reqLead = SatelliteManager.plannedLeadSec(
+                        planOrbit, console.planTimingMode, console.planDelaySec, worldW, worldH);
                 SatelliteManager.solveCorridor(planOrbit, snapWX, snapWY, console.planCorridor,
                         worldW, worldH, inset, reqLead, tmpPickSol);
                 float duPerSec = 60f / SatelliteManager.orbitPeriod(planOrbit);
@@ -3114,9 +3142,8 @@ public class SatelliteConsoleDialog extends BaseDialog {
             float previewDur = SatelliteTrajectory.PREVIEW_SECONDS;
 
             if (console.planHasTarget) {
-                float reqLead = console.planTimingMode == SatelliteConsole.TIMING_TOT
-                        ? SatelliteManager.solveTotSchedule(planOrbit, console.planDelaySec, worldW, worldH).leadSec
-                        : SatelliteManager.standardLeadSec(planOrbit);
+                float reqLead = SatelliteManager.plannedLeadSec(
+                        planOrbit, console.planTimingMode, console.planDelaySec, worldW, worldH);
                 SatelliteManager.solveCorridor(planOrbit, console.planTargetX, console.planTargetY,
                         console.planCorridor, worldW, worldH, inset, reqLead, tmpLaunchSol);
                 u0 = tmpLaunchSol.uLaunch;

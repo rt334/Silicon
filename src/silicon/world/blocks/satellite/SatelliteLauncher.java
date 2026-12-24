@@ -343,6 +343,12 @@ public class SatelliteLauncher extends Block {
 
         @Override
         public void updateTile() {
+            if (launchAnim >= 0f) {
+                launchAnim += Time.delta;
+                if (launchAnim >= SatelliteLaunchVfx.DURATION_TICKS) {
+                    launchAnim = -1f;
+                }
+            }
             // 材料行随种类实时更新（切换种类即时重建）
             if (selectedType != lastShownType) {
                 lastShownType = selectedType;
@@ -396,6 +402,15 @@ public class SatelliteLauncher extends Block {
                 }
                 register();
             }
+        }
+
+        /** 仅在发射缓冲未满或正在/可以生产时耗电，空闲与生产完成后不再持续消耗 5000/s */
+        @Override
+        public boolean shouldConsume() {
+            if (!enabled) return false;
+            boolean needsCharge = battery < LAUNCH_POWER;
+            boolean canProduce = !produced && (progress > 0f || hasProductionMaterials());
+            return needsCharge || canProduce;
         }
 
         /** 生产材料是否充足（按当前所选种类：物品 + 冷冻液） */
@@ -536,12 +551,7 @@ public class SatelliteLauncher extends Block {
             }
 
             if (launchAnim >= 0f) {
-                launchAnim += Time.delta;
-                if (launchAnim >= SatelliteLaunchVfx.DURATION_TICKS) {
-                    launchAnim = -1f;
-                } else {
-                    SatelliteLaunchVfx.drawLaunchSequence(x, y, launchAnim, launchType, launchOrbit);
-                }
+                SatelliteLaunchVfx.drawLaunchSequence(x, y, launchAnim, launchType, launchOrbit);
             }
         }
 
@@ -553,6 +563,7 @@ public class SatelliteLauncher extends Block {
             if (Vars.control != null && Vars.control.input != null) {
                 Vars.control.input.config.hideConfig();
             }
+            if (silicon.util.WorldLaunchPicker.isActive()) return;
             openDialog();
         }
 
@@ -585,6 +596,7 @@ public class SatelliteLauncher extends Block {
         @Override
         public void display(Table table) {
             super.display(table);
+            if (Vars.player != null && Vars.player.team() != team) return;
             table.row();
             // info 表撑满面板宽度，使各 bar 长度与原版（生命值等）bar 一致，而非随物品行宽度变化
             table.table(info -> {
@@ -697,7 +709,7 @@ public class SatelliteLauncher extends Block {
                 if (sig == null || sig.isEmpty()) continue;
                 if (!SignalChannel.inSignalRange(team, sig, cb.x, cb.y)) continue;
                 Seq<SatelliteLauncher.SatelliteLauncherBuild> hubs = SatelliteManager.hubsInSignal(team, sig);
-                if (hubs.size == 1 && hubs.first() == this && SatelliteManager.consolesInSignal(team, sig) == 1) {
+                if (hubs.size == 1 && hubs.first() == this && SatelliteManager.consolesInSignal(team, sig) <= 1) {
                     displayOrbit = cb.selectedOrbit;
                     return cb;
                 }

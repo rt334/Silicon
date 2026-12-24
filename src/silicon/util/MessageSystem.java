@@ -293,21 +293,40 @@ public class MessageSystem {
         }
     }
 
-    /** 把瞬时消息裁剪到不超过上限：逐条从底部（最旧）剔除，并即时通知视图。持续型消息不占瞬时上限、也不参与剔除。 */
+    /** 把各分桶（全局消息与各队伍各自独立）的瞬时消息裁剪到不超过上限：
+     *  避免某一队伍或敌方刷屏挤掉其他队伍或听服房主的低优先级消息。持续型消息不占瞬时上限、也不参与剔除。 */
     private void trimOverflow() {
         int max = maxMessagesSetting();
-        int transientCount = 0;
+        // 先统计各队伍分桶与全局分桶的瞬时数量
+        arc.struct.ObjectMap<Team, Integer> teamCounts = new arc.struct.ObjectMap<>();
+        int globalCount = 0;
         for (int i = 0; i < data.size; i++) {
-            if (data.get(i).type != MessageType.PERSISTENT) transientCount++;
+            Message m = data.get(i);
+            if (m.type == MessageType.PERSISTENT) continue;
+            if (m.global || m.team == null) {
+                globalCount++;
+            } else {
+                teamCounts.put(m.team, teamCounts.get(m.team, 0) + 1);
+            }
         }
-        while (transientCount > max) {
-            // 从底部向上找非持续型消息剔除；若全是持续型则停止（它们不被上限约束）
-            int idx = data.size - 1;
-            while (idx >= 0 && data.get(idx).type == MessageType.PERSISTENT) idx--;
-            if (idx < 0) return;
-            Message removed = data.remove(idx);
-            transientCount--;
-            for (Listener l : listeners) l.messageTrimmed(removed, idx);
+        // 逐条从底部（最旧）剔除超限分桶的瞬时消息
+        for (int i = data.size - 1; i >= 0; i--) {
+            Message m = data.get(i);
+            if (m.type == MessageType.PERSISTENT) continue;
+            if (m.global || m.team == null) {
+                if (globalCount > max) {
+                    Message removed = data.remove(i);
+                    globalCount--;
+                    for (Listener l : listeners) l.messageTrimmed(removed, i);
+                }
+            } else {
+                int c = teamCounts.get(m.team, 0);
+                if (c > max) {
+                    teamCounts.put(m.team, c - 1);
+                    Message removed = data.remove(i);
+                    for (Listener l : listeners) l.messageTrimmed(removed, i);
+                }
+            }
         }
     }
 
@@ -321,7 +340,7 @@ public class MessageSystem {
     public void tickLifecycle() {
         for (int i = data.size - 1; i >= 0; i--) {
             Message m = data.get(i);
-            if (m.type == MessageType.PERSISTENT || m.ttl < 0) continue;
+            if (m.type == MessageType.PERSISTENT || m.ttl <= 0f) continue;
             if (Time.time - m.addedAt >= m.ttl * 60f) removeAt(i);
         }
     }
@@ -444,7 +463,7 @@ public class MessageSystem {
      */
     public static Message emergency(String title, String content) {
         return new Message(title, content).priority(Priority.HIGH)
-            .background(COLOR_EMERGENCY).titleColor(Color.white).icon(Icon.warning);
+            .background(COLOR_EMERGENCY).titleColor(Color.white).icon(Icon.warning, "warning");
     }
 
     /** 紧急模板 + 设时限：等同 {@link #emergency(String, String)} 再 {@link Message#life(float)}。 */
@@ -458,7 +477,7 @@ public class MessageSystem {
      */
     public static Message warning(String title, String content) {
         return new Message(title, content).priority(Priority.MEDIUM)
-            .background(COLOR_WARNING).titleColor(Color.white).icon(Icon.warning);
+            .background(COLOR_WARNING).titleColor(Color.white).icon(Icon.warning, "warning");
     }
 
     /** 警告模板 + 设时限。 */
@@ -471,7 +490,7 @@ public class MessageSystem {
      */
     public static Message info(String title, String content) {
         return new Message(title, content).priority(Priority.LOW)
-            .background(COLOR_INFO).titleColor(Color.white).icon(Icon.info);
+            .background(COLOR_INFO).titleColor(Color.white).icon(Icon.info, "info");
     }
 
     /** 提示模板 + 设时限。 */
@@ -484,7 +503,7 @@ public class MessageSystem {
      */
     public static Message normal(String title, String content) {
         return new Message(title, content).priority(Priority.LOW)
-            .background(COLOR_REGULAR).titleColor(Color.lightGray).icon(Icon.info);
+            .background(COLOR_REGULAR).titleColor(Color.lightGray).icon(Icon.info, "info");
     }
 
     /** 常规模板 + 设时限。 */
@@ -520,6 +539,8 @@ public class MessageSystem {
         public float titleScale = 1f;
         public float contentScale = 0.8f;
         public Drawable icon = Icon.info;
+        /** 图标名称（供无头服务器等 Icon.icons 为空的进程准确序列化图标） */
+        public String iconName = "info";
         public Drawable background = tint(0.45f, 0.45f, 0.45f, 0.4f);
         /** 气泡的基底颜色（rgb + 满透明度）；覆盖层默认自动采用它。 */
         public Color bubbleColor = new Color(0.45f, 0.45f, 0.45f, 1f);
@@ -605,7 +626,25 @@ public class MessageSystem {
         /** 设置正文字体缩放（默认 0.8）。 */
         public Message contentScale(float s) { this.contentScale = s; return this; }
         /** 设置图标：<b>展开行右侧</b>与<b>收起态小方块中央</b>均显示该图标。 */
-        public Message icon(Drawable i) { this.icon = i; return this; }
+        public Message icon(Drawable i) {
+            this.icon = i;
+            if (i == null) {
+                this.iconName = null;
+            } else if (i == Icon.warning) {
+                this.iconName = "warning";
+            } else if (i == Icon.info) {
+                this.iconName = "info";
+            } else {
+                this.iconName = null;
+            }
+            return this;
+        }
+        /** 设置图标并显式记录图标名称（无头服务端同步不丢失图标）。 */
+        public Message icon(Drawable i, String name) {
+            this.icon = i;
+            this.iconName = name;
+            return this;
+        }
         /** 设置优先级（决定分组排序）。 */
         public Message priority(Priority p) { this.priority = p; return this; }
         /** 直接指定气泡背景贴图（覆盖默认底色）。 */
@@ -648,7 +687,7 @@ public class MessageSystem {
         public Message silent() { this.silent = true; return this; }
         /** 设定徒时消息的显示时限（秒）：玩家已读后到点由<b>各自面板</b>自动移除；
          *  &lt;0 表示不设时限（常驻）；0 也视为常驻。持续型消息忽略本设置。 */
-        public Message life(float seconds) { this.ttl = seconds; return this; }
+        public Message life(float seconds) { this.ttl = seconds <= 0f ? -1f : seconds; return this; }
         /** 单独覆盖覆盖层（消失时间提示）的颜色，允许与气泡颜色不同。 */
         public Message overlayColor(Color c) { this.overlayColor = c; return this; }
 
@@ -676,12 +715,20 @@ public class MessageSystem {
                 if (c == '{') {
                     int j = i + 1;
                     int index = 0;
+                    boolean overflow = false;
                     while (j < text.length() && Character.isDigit(text.charAt(j))) {
-                        index = index * 10 + (text.charAt(j) - '0');
+                        int d = text.charAt(j) - '0';
+                        if (!overflow) {
+                            if (index > (Integer.MAX_VALUE - d) / 10 || index >= vars.size) {
+                                overflow = true;
+                            } else {
+                                index = index * 10 + d;
+                            }
+                        }
                         j++;
                     }
-                    if (j > i + 1 && j < text.length() && text.charAt(j) == '}'
-                        && index < vars.size && vars.get(index) != null) {
+                    if (!overflow && j > i + 1 && j < text.length() && text.charAt(j) == '}'
+                        && index >= 0 && index < vars.size && vars.get(index) != null) {
                         String v = vars.get(index).get();
                         out.append(v != null ? v : "");
                         i = j;

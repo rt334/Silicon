@@ -65,14 +65,14 @@ public class MessageSync implements MessageSystem.Listener {
     private static final int MAX_CLIENT_TITLE_LEN = 256;
     private static final int MAX_CLIENT_CONTENT_LEN = 1024;
     private static final int MAX_CLIENT_KEY_LEN = 128;
-    private static final float CLIENT_RATE_WINDOW = 2f * 60f; // 2 秒窗口（tick）
+    private static final long CLIENT_RATE_WINDOW_MS = 2000L; // 2 秒窗口（挂钟毫秒，不受暂停时 Time.time 冻结影响）
     private static final int MAX_CLIENT_ADDS_PER_WINDOW = 6;
     private static final int MAX_CLIENT_UPDATES_PER_WINDOW = 20;
 
     private static final ObjectMap<String, ClientRate> clientRates = new ObjectMap<>();
 
     private static final class ClientRate {
-        float windowStart;
+        long windowStart;
         int adds;
         int updates;
     }
@@ -142,11 +142,14 @@ public class MessageSync implements MessageSystem.Listener {
                         m.team = player.team();
                         // 非管理员禁止通过客机请求发送全局消息，防向敌方刷屏或伪造全服公告
                         if (m.global && !player.admin) m.global = false;
-                        // 持续型消息必须绑定合法的同队来源方块，且受单队数量上限约束
+                        // 权限与来源约束：仅允许有效同队 MessageTestBuild 来源（或管理员 / 沙盒无限资源规则），
+                        // 防止非沙盒生存/PvP 局内普通玩家伪造全队高优告警或借核心坐标钉死常驻消息
+                        boolean privileged = player.admin || (Vars.state != null && Vars.state.rules.infiniteResources);
+                        boolean validSource = m.senderKey >= 0 && ownsSourceBlock(player, m.senderKey);
                         if (m.type == MessageType.PERSISTENT) {
-                            if (m.senderKey < 0 || !ownsSourceBlock(player, m.senderKey)) continue;
+                            if (!validSource) continue;
                             if (countClientPersistent(player.team()) >= MAX_CLIENT_PERSISTENT_PER_TEAM) continue;
-                        } else if (m.senderKey >= 0 && !ownsSourceBlock(player, m.senderKey)) {
+                        } else if (!validSource && !privileged) {
                             continue;
                         }
                         MessageSystem.instance.add(m);
@@ -198,6 +201,7 @@ public class MessageSync implements MessageSystem.Listener {
         target.titleScale = src.titleScale;
         target.contentScale = src.contentScale;
         target.icon = src.icon;
+        target.iconName = src.iconName;
         target.titleKey = src.titleKey;
         target.contentKey = src.contentKey;
         target.title = src.title;
@@ -214,12 +218,19 @@ public class MessageSync implements MessageSystem.Listener {
         m.titleKey = clampLen(m.titleKey, MAX_CLIENT_KEY_LEN);
         m.contentKey = clampLen(m.contentKey, MAX_CLIENT_KEY_LEN);
         m.soundName = clampLen(m.soundName, MAX_CLIENT_KEY_LEN);
+        m.iconName = clampLen(m.iconName, MAX_CLIENT_KEY_LEN);
         if (!Float.isFinite(m.titleScale)) m.titleScale = 1f;
         else m.titleScale = Math.max(0.5f, Math.min(2f, m.titleScale));
         if (!Float.isFinite(m.contentScale)) m.contentScale = 0.8f;
         else m.contentScale = Math.max(0.5f, Math.min(2f, m.contentScale));
-        if (!Float.isFinite(m.ttl)) m.ttl = -1f;
-        else if (m.ttl > 300f) m.ttl = 300f;
+        if (m.type == MessageType.PERSISTENT) {
+            m.ttl = -1f;
+        } else {
+            // 客户端瞬时消息强制夹紧到正数 TTL，防止 ttl=-1 绕过服务端中继缓冲淘汰并永久挤占其他消息
+            if (!Float.isFinite(m.ttl) || m.ttl <= 0f) m.ttl = 15f;
+            else if (m.ttl < 1f) m.ttl = 1f;
+            else if (m.ttl > 300f) m.ttl = 300f;
+        }
     }
 
     private static String clampLen(String s, int max) {
@@ -233,12 +244,12 @@ public class MessageSync implements MessageSystem.Listener {
         if (key == null) key = String.valueOf(player.id);
         if (clientRates.size > 256) clientRates.clear();
         ClientRate rate = clientRates.get(key);
-        float now = Time.time;
+        long now = Time.millis();
         if (rate == null) {
             rate = new ClientRate();
             rate.windowStart = now;
             clientRates.put(key, rate);
-        } else if (now - rate.windowStart >= CLIENT_RATE_WINDOW || now < rate.windowStart) {
+        } else if (now - rate.windowStart >= CLIENT_RATE_WINDOW_MS || now < rate.windowStart) {
             rate.windowStart = now;
             rate.adds = 0;
             rate.updates = 0;
@@ -269,7 +280,7 @@ public class MessageSync implements MessageSystem.Listener {
         int x = (int) (senderKey >> 32);
         int y = (int) (senderKey & 0xffffffffL);
         Building b = Vars.world.build(x, y);
-        return b != null && b.team == player.team();
+        return b instanceof silicon.world.blocks.sandbox.MessageTest.MessageTestBuild && b.team == player.team();
     }
 
     // ---------- 服务器：变更广播 ----------
@@ -342,7 +353,9 @@ public class MessageSync implements MessageSystem.Listener {
             int x = (int) (m.senderKey >> 32);
             int y = (int) (m.senderKey & 0xffffffffL);
             Building b = Vars.world.build(x, y);
-            if (b == null || b.team != m.team) MessageSystem.instance.removeAt(i);
+            if (!(b instanceof silicon.world.blocks.sandbox.MessageTest.MessageTestBuild) || b.team != m.team) {
+                MessageSystem.instance.removeAt(i);
+            }
         }
     }
 
@@ -373,7 +386,7 @@ public class MessageSync implements MessageSystem.Listener {
 
     /** 补发判定：持续型 = 始终补发；瞬时 = 仅在 TTL（秒）内（迟到加入不重播已过期瞬时）。 */
     private static boolean replayable(Message m) {
-        return m.type == MessageType.PERSISTENT || m.ttl < 0 || Time.time - m.addedAt < m.ttl * 60f;
+        return m.type == MessageType.PERSISTENT || m.ttl <= 0f || Time.time - m.addedAt < m.ttl * 60f;
     }
 
     // ---------- 序列化 ----------
@@ -413,7 +426,7 @@ public class MessageSync implements MessageSystem.Listener {
         out.writeInt(m.overlayColor.rgba8888());
         out.writeFloat(m.titleScale);
         out.writeFloat(m.contentScale);
-        out.writeUTF(iconName(m.icon));
+        out.writeUTF(m.iconName != null && !m.iconName.isEmpty() ? m.iconName : iconName(m.icon));
         if (includeKeys) {
             out.writeUTF(m.titleKey != null ? m.titleKey : "");
             out.writeUTF(m.contentKey != null ? m.contentKey : "");
@@ -461,6 +474,7 @@ public class MessageSync implements MessageSystem.Listener {
         m.overlayColor = overlayColor;
         m.titleScale = titleScale;
         m.contentScale = contentScale;
+        m.iconName = iconName;
         m.icon = resolveIcon(iconName);
         m.team = teamId >= 0 && teamId < Team.all.length ? Team.get(teamId) : null;
         m.global = global;

@@ -124,6 +124,14 @@ public class BlockSearch{
         }
     }
 
+    /** Walk parent chain to verify an element is actually visible (not hidden by an ancestor such as PlacementFragment). */
+    static boolean isEffectivelyVisible(Element e){
+        for(Element cur = e; cur != null; cur = cur.parent){
+            if(!cur.visible) return false;
+        }
+        return true;
+    }
+
     static void update(){
         PlacementFragment frag = fragment();
         if(frag == null) return;
@@ -142,6 +150,23 @@ public class BlockSearch{
             if(!showHistoryEnabled()) closeHistory();
         }
 
+        //global outside-click dismissal: closes history dropdown and releases field focus even when clicking the map/HUD outside PlacementFragment
+        if(Core.scene != null
+                && ((historyList != null && historyList.visible) || (field != null && Core.scene.getKeyboardFocus() == field))
+                && (Core.input.keyTap(KeyCode.mouseLeft) || Core.input.keyTap(KeyCode.mouseRight))){
+            arc.math.geom.Vec2 stage = Core.scene.screenToStageCoordinates(
+                    arc.util.Tmp.v1.set(Core.input.mouseX(), Core.input.mouseY()));
+            Element hit = Core.scene.hit(stage.x, stage.y, true);
+            boolean insideSearch = hit != null && (hit.isDescendantOf(searchRow)
+                    || (historyList != null && hit.isDescendantOf(historyList)));
+            if(!insideSearch){
+                closeHistory();
+                if(field != null && Core.scene.getKeyboardFocus() == field){
+                    Core.scene.setKeyboardFocus(null);
+                }
+            }
+        }
+
         //shortcut key (default '/') focuses the search input without typing the trigger char into it
         if(state.isGame()
                 && Silicon.keyBlockSearch != null
@@ -150,11 +175,16 @@ public class BlockSearch{
                 && !Core.scene.hasKeyboard()
                 && !Core.scene.hasDialog()
                 && !(ui != null && ui.chatfrag != null && ui.chatfrag.shown())
+                && ui != null && ui.hudfrag != null && ui.hudfrag.shown
+                && control != null && control.input != null && !control.input.commandMode
                 && field != null
                 && field.getScene() != null
-                && searchRow.visible){
+                && isEffectivelyVisible(searchRow)){
             Core.app.post(() -> {
-                if(field != null && field.getScene() != null && Core.scene != null){
+                if(field != null && field.getScene() != null && Core.scene != null
+                        && ui != null && ui.hudfrag != null && ui.hudfrag.shown
+                        && control != null && control.input != null && !control.input.commandMode
+                        && isEffectivelyVisible(searchRow)){
                     closeHistory();
                     Core.scene.setKeyboardFocus(field);
                     field.selectAll();
@@ -465,6 +495,8 @@ public class BlockSearch{
         ObjectMap<Category, Block> selected = getField(selectedBlocksF, frag);
         if(selected != null) selected.put(block.category, control.input.block);
         frag.currentCategory = block.category; //after the search clears, the grid opens on this block's category
+        // sync lastCategory so update() doesn't misinterpret cross-category picks as external switches when clearOnSelect is false
+        lastCategory = block.category;
 
         //remember the query that led to this pick, so the search can be repeated later
         if(field != null && !field.getText().trim().isEmpty()){

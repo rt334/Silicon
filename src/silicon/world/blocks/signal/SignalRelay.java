@@ -96,6 +96,7 @@ public class SignalRelay extends Block {
     /** 标记缓存失效（建筑增删时调用） */
     public static void markDirty() {
         dirty = true;
+        relayCache.clear();
         SignalChannel.bumpRevision();
     }
 
@@ -189,7 +190,8 @@ public class SignalRelay extends Block {
                     && (!Vars.net.active() || silicon.util.SatelliteManager.isAuthority())
                     && !SignalChannel.hasUplink(team, selectedSource)) {
                 selectedSource = null;
-                configure("");
+                SignalChannel.bumpRevision();
+                if (Vars.net.server()) silicon.util.NetSync.sendTeamConfig(this, "");
             }
             // 实时检测能否转发：每 tick 按 SINR 有效强度重算——干扰器开关、信号源断电/禁用、
             // 绑定变更、级联上下游变化都在同一 tick 生效。
@@ -221,12 +223,17 @@ public class SignalRelay extends Block {
             return selfId;
         }
 
-        /** 查找绑定的信号源（按编号） */
-        public SignalSource.SignalSourceBuild findSource() {            if (selectedSource == null || selectedSource.isEmpty()) return null;
+        /** 查找绑定的信号源（按编号；多台同码时优先返回正在发射的源） */
+        public SignalSource.SignalSourceBuild findSource() {
+            if (selectedSource == null || selectedSource.isEmpty()) return null;
+            SignalSource.SignalSourceBuild fallback = null;
             for (SignalSource.SignalSourceBuild sb : SignalSource.allSources(team)) {
-                if (sb.signal != null && selectedSource.equals(sb.signal.name)) return sb;
+                if (sb.signal != null && selectedSource.equals(sb.signal.name)) {
+                    if (sb.emitting()) return sb;
+                    if (fallback == null) fallback = sb;
+                }
             }
-            return null;
+            return fallback;
         }
 
         /** signalChannel() 拓扑版本缓存：避免覆盖热路径每格线性扫描全部源与卫星 */
@@ -271,8 +278,13 @@ public class SignalRelay extends Block {
          */
         /** 指定编码在 (wx, wy) 处的地面⊕卫星 RSS 合成入站有效强度（与 updateActive / SignalAutoBind 同口径） */
         public static float inboundCombinedAt(Team team, String code, float wx, float wy) {
+            return inboundCombinedAt(team, code, wx, wy, null);
+        }
+
+        /** 同上，支持排除指定建筑（避免中继器测自身入站强度时自激） */
+        public static float inboundCombinedAt(Team team, String code, float wx, float wy, Building exclude) {
             if (team == null || code == null || code.isEmpty()) return 0f;
-            float g = SignalChannel.groundEffAt(team, code, wx, wy);
+            float g = SignalChannel.groundEffAt(team, code, wx, wy, exclude);
             float s = silicon.util.SatelliteManager.satelliteStrengthAt(team, code, wx, wy);
             return (float) Math.sqrt((double) g * g + (double) s * s);
         }
@@ -287,12 +299,12 @@ public class SignalRelay extends Block {
             boolean newActive = false;
             inGroundEff = 0f;
             inSatEff = 0f;
-            // 被禁用（如开关控制）或断电时不激活；未绑定编码不转发
+            // 被禁用（如开关控制）或断电时不激活；未绑定编码不转发。
+            // 排除自身测量入站强度，并以有根传播缓存判定激活状态，彻底杜绝自激锁死与双中继互馈环路。
             if (enabled && hasPower() && selectedSource != null && !selectedSource.isEmpty()) {
-                inGroundEff = SignalChannel.groundEffAt(team, selectedSource, x, y);
+                inGroundEff = SignalChannel.groundEffAt(team, selectedSource, x, y, this);
                 inSatEff = silicon.util.SatelliteManager.satelliteStrengthAt(team, selectedSource, x, y);
-                float combined = (float) Math.sqrt((double) inGroundEff * inGroundEff + (double) inSatEff * inSatEff);
-                if (combined > FORWARD_THRESHOLD) newActive = true;
+                newActive = SignalChannel.isRelayRooted(this);
             }
             if (newActive != active) {
                 active = newActive;
@@ -342,11 +354,12 @@ public class SignalRelay extends Block {
             arc.struct.ObjectSet<String> seen = new arc.struct.ObjectSet<>();
             int perRow = 4, count = 0;
             for (SignalSource.SignalSourceBuild sb : srcs) {
-                String code = sb.signal == null ? "----" : sb.signal.name;
+                if (sb.signal == null) continue;
+                String code = sb.signal.name;
                 if (!seen.add(code)) continue;
                 if (!filter.isEmpty() && !fuzzyMatch(code, filter)) continue;
                 any = true;
-                boolean reachable = inboundCombinedAt(team, code, x, y) > FORWARD_THRESHOLD;
+                boolean reachable = inboundCombinedAt(team, code, x, y, this) > FORWARD_THRESHOLD;
                 String dot = reachable ? "[green]●[] " : "[lightgray]○[] ";
                 String label = dot + code + " [lightgray]#" + sb.channel + "[]";
                 arc.scene.ui.TextButton btn = new arc.scene.ui.TextButton(label, Styles.flatTogglet);
@@ -370,8 +383,9 @@ public class SignalRelay extends Block {
             Seq<SignalSource.SignalSourceBuild> srcs = SignalSource.allSources(team);
             sb.append(srcs.size).append(':');
             for (SignalSource.SignalSourceBuild s : srcs) {
-                String code = s.signal == null ? "----" : s.signal.name;
-                boolean reach = inboundCombinedAt(team, code, x, y) > FORWARD_THRESHOLD;
+                if (s.signal == null) continue;
+                String code = s.signal.name;
+                boolean reach = inboundCombinedAt(team, code, x, y, this) > FORWARD_THRESHOLD;
                 sb.append(code).append('#').append(s.channel).append(reach ? '+' : '-').append(',');
             }
             return sb.toString();

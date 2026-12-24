@@ -443,8 +443,14 @@ public class SatelliteUnits {
                 // 判据 unit.getPlayer()（UnitComp.java:955）：只有真被接管时才补位 —— 未接管时
                 // controller 仍是轨迹控制器、updateUnit 已在驱动，这里再跑会双倍累加相位。
                 // !net.client() 保证相位只在服务端累加一次，客机仍旧靠单位同步取位置。
-                if(!Vars.net.client() && unit.getPlayer() != null){
-                    OrbitSatelliteController.applyMotion(unit, orbit);
+                if(!Vars.net.client()){
+                    if(unit.getPlayer() != null){
+                        OrbitSatelliteController.applyMotion(unit, orbit);
+                    }
+                }else if(unit.isLocal()){
+                    // 远程客机接管卫星时 x/y/rotation 为 @SyncLocal：本地不推进则会原地冻结并把旧坐标回传服务端互相拉扯。
+                    // 这里依据客机镜像名册做本地轨道推演（每 30 tick 由 sat-state 校偏）。
+                    OrbitSatelliteController.applyLocalClientPrediction(unit, orbit);
                 }
             }
 

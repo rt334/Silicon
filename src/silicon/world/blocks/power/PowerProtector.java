@@ -76,6 +76,8 @@ public class PowerProtector extends PowerGenerator {
         saveConfig = false;      // Don't save configuration
         displayFlow = false;     // Don't display flow
         drawArrow = false;  // Don't draw arrow
+        // 禁止超速穹顶缩放：PowerGraph 注入/抽取按 timeScale 放大，而电网净变化记账基于 1x
+        canOverdrive = false;
         consumePowerDynamic((entity) -> ((PowerProtectorBuild) entity).tickRPower).optional(false, false);
     }
 
@@ -132,7 +134,7 @@ public class PowerProtector extends PowerGenerator {
     public boolean canPlaceOn(Tile tile, Team team, int rotation) {
         AtomicBoolean canPlace = new AtomicBoolean(true);
         PowerNode.getNodeLinks(tile, this, team, other -> {
-            if (!canPlace.get() || other == null || other.power == null) return;
+            if (!canPlace.get() || other == null || other.power == null || other.power.graph == null) return;
             Seq<Building> consumers = other.power.graph.consumers;
             for (int i = 0; i < consumers.size; i++) {
                 if (consumers.items[i] instanceof PowerProtectorBuild) {
@@ -143,7 +145,7 @@ public class PowerProtector extends PowerGenerator {
         });
         if (!canPlace.get()) return false;
         BeamNode.getNodeLinks(tile, this, team, other -> {
-            if (!canPlace.get() || other == null || other.power == null) return;
+            if (!canPlace.get() || other == null || other.power == null || other.power.graph == null) return;
             Seq<Building> consumers = other.power.graph.consumers;
             for (int i = 0; i < consumers.size; i++) {
                 if (consumers.items[i] instanceof PowerProtectorBuild) {
@@ -155,7 +157,8 @@ public class PowerProtector extends PowerGenerator {
         if (!canPlace.get()) return false;
         for (Point2 p : Edges.getEdges(size)) {
             Tile t = tile.nearby(p);
-            if (t != null && t.build != null && t.build.power != null) {
+            if (t != null && t.build != null && t.build.team == team
+                    && t.build.power != null && t.build.power.graph != null) {
                 Seq<Building> consumers = t.build.power.graph.consumers;
                 for (int i = 0; i < consumers.size; i++) {
                     if (consumers.items[i] instanceof PowerProtectorBuild) {
@@ -191,6 +194,10 @@ public class PowerProtector extends PowerGenerator {
         private float lastTickRPower = 0f;
         private boolean error = false;
         private Building node = null;
+        /** 当前 node 是否为恢复期临时自动连线（仅临时连接在恢复完成时才自动断开，避免误断玩家自带节点） */
+        private boolean tempLinked = false;
+        /** 读档后延迟解析的节点位置（避免按格序读取时目标建筑尚未创建导致临时连线丢失） */
+        private int pendingNodePos = -1;
 
         /**
          * Updates the tile every frame
@@ -203,6 +210,16 @@ public class PowerProtector extends PowerGenerator {
                 tickRPower = 0f;
                 lastTickRPower = 0f;
                 return;
+            }
+            if (pendingNodePos != -1 && mindustry.Vars.world != null) {
+                Building resolved = mindustry.Vars.world.build(pendingNodePos);
+                pendingNodePos = -1;
+                if (resolved != null && resolved.isValid() && resolved.team == team) {
+                    node = resolved;
+                } else {
+                    node = null;
+                    tempLinked = false;
+                }
             }
             {
                 // #23 保护/恢复期间免疫外部关停（开关方块、逻辑控制等）：
@@ -291,9 +308,12 @@ public class PowerProtector extends PowerGenerator {
                 growthTimer = 0f;
             }
 
+            float dt = Math.max(delta(), Mathf.FLOAT_ROUNDING_ERROR);
             tickPPower = Math.max(-(powerChanged.get(self()) - lastTickPPower) - powerStored.get(self()), 0f);
 
-            totalSpentPower = Mathf.clamp(tickPPower + totalSpentPower, Mathf.FLOAT_ROUNDING_ERROR, Float.MAX_VALUE);
+            // PowerGraph 按 delta() 注入能量，债务累加必须同步乘 dt，消除 30/60/144 FPS 偏差
+            totalSpentPower = Math.min(Float.MAX_VALUE, Math.max(Mathf.FLOAT_ROUNDING_ERROR,
+                    totalSpentPower + (double) tickPPower * dt));
         }
 
         /**
@@ -309,16 +329,22 @@ public class PowerProtector extends PowerGenerator {
                 updateTick();
             }
 
-            // 进入恢复时建立电网连接（仅首次或断开后节流重试，避免无可用节点时每帧全队扫描排序），之后保持不中断
+            // 进入恢复时仅在自身电网无正余电时才建立临时连接（避免误并入其他保护器电网或误断玩家原有节点）
             if (node != null && (!node.isValid() || node.team != team)) {
                 node = null;
+                pendingNodePos = -1;
+                tempLinked = false;
             }
-            if (node == null || !power.graph.all.contains(node)) {
+            boolean ownHasPower = (powerCapacity.get(self()) > Mathf.FLOAT_ROUNDING_ERROR
+                    && powerStored.get(self()) > Mathf.FLOAT_ROUNDING_ERROR)
+                    || powerChanged.get(self()) > Mathf.FLOAT_ROUNDING_ERROR;
+            if (!ownHasPower && (node == null || !power.graph.all.contains(node))) {
                 if (linkRetryTimer <= 0f) {
                     linkRetryTimer = 30f;
                     // 尝试连接电网（如果尚未连接）
                     getLink(team, other -> {
                         node = other;
+                        tempLinked = true;
                         other.power.links.addUnique(pos());
                         if (team == other.team) {
                             power.links.addUnique(other.pos());
@@ -341,13 +367,15 @@ public class PowerProtector extends PowerGenerator {
                 tickRPower = 0f;
                 lastTickRPower = 0f;
                 linkRetryTimer = 0f;
-                // 恢复完成：断开临时电网连接（仅断开仍存活且属于本队的节点）
-                if (node != null) {
+                // 恢复完成：仅由权威端断开本轮临时创建的连接（避免多人客机与服务端反复 toggle）
+                if (tempLinked && node != null && !mindustry.Vars.net.client()) {
                     if (node.isValid() && node.team == team && node.power != null && node.power.links.contains(pos())) {
                         node.configureAny(pos());
                     }
-                    node = null;
                 }
+                node = null;
+                pendingNodePos = -1;
+                tempLinked = false;
             }
         }
 
@@ -371,20 +399,29 @@ public class PowerProtector extends PowerGenerator {
                 tickRPower = 0f;
                 return;
             }
+            float dt = Math.max(delta(), Mathf.FLOAT_ROUNDING_ERROR);
             lastTickRPower = tickRPower * repayStatus(); // #1 按电网实际交付比例偿还（本块为纯消费，generator efficiency 恒 0 曾致恢复期不耗电）
-            // Reduce the current spent power by the recovery amount
-            totalSpentPower -= lastTickRPower;
+            // PowerGraph 按 delta() 扣电，债务抵扣同步乘 dt
+            totalSpentPower -= (double) lastTickRPower * dt;
 
-            // Add interest at secondRecoveryRate (0.1%/s) of remaining spent power
-            double interestPerTick = totalSpentPower > 0d ? (totalSpentPower * secondRecoveryRate) / 60.0 : 0d;
-            totalSpentPower += interestPerTick;
+            // Add interest at secondRecoveryRate (0.1%/s) scaled by Time.delta
+            double interestThisFrame = totalSpentPower > 0d
+                    ? (totalSpentPower * secondRecoveryRate * Time.delta) / 60.0 : 0d;
+            totalSpentPower += interestThisFrame;
             if (totalSpentPower > recoveryInitialDebt) {
                 recoveryInitialDebt = totalSpentPower;
             }
-            double dP = rPowerPrincipal + interestPerTick;
+            if (totalSpentPower <= 0d) {
+                tickRPower = 0f;
+                return;
+            }
+            double maxRate = Math.min(totalSpentPower / dt, Float.MAX_VALUE);
+            double interestRate = interestThisFrame / dt;
+            double dP = Math.min(rPowerPrincipal + interestRate, maxRate);
             if (dP < Float.MAX_VALUE) {
-                tickRPower = (float) Mathf.clamp(powerStored.get(self()) / 2 + powerChanged.get(self()) + lastTickRPower,
-                        Math.max(Mathf.FLOAT_ROUNDING_ERROR, dP), Float.MAX_VALUE);
+                double desired = powerStored.get(self()) / 2.0 + powerChanged.get(self()) + lastTickRPower;
+                tickRPower = (float) Math.min(maxRate,
+                        Math.max(Math.max(Mathf.FLOAT_ROUNDING_ERROR, dP), desired));
             } else {
                 tickRPower = Float.MAX_VALUE;
             }
@@ -427,7 +464,7 @@ public class PowerProtector extends PowerGenerator {
 
         @Override
         public byte version() {
-            return 8;
+            return 9;
         }
 
         @Override
@@ -482,7 +519,20 @@ public class PowerProtector extends PowerGenerator {
                 // and cannot be cast to PowerNode.
                 for (int i = 0; i < buildings.size; i++) {
                     Building b = buildings.items[i];
-                    if (b instanceof PowerNode.PowerNodeBuild p && p.power != null && p.power.links.size < ((PowerNode) p.block).maxNodes) {
+                    if (b instanceof PowerNode.PowerNodeBuild p && p.power != null && p.power.graph != null
+                            && p.power.links.size < ((PowerNode) p.block).maxNodes) {
+                        if (p.power.graph == power.graph || p.power.links.contains(pos())) continue;
+                        // 跳过已含其他 PowerProtector 或 PowerVoid 的电网，防止并网触发永久 error 死锁
+                        boolean forbidden = false;
+                        Seq<Building> all = p.power.graph.all;
+                        for (int j = 0; j < all.size; j++) {
+                            Building gb = all.items[j];
+                            if ((gb instanceof PowerProtectorBuild && gb != self()) || gb.block instanceof PowerVoid) {
+                                forbidden = true;
+                                break;
+                            }
+                        }
+                        if (forbidden) continue;
                         tempBuilds.add(p);
                     }
                 }
@@ -518,6 +568,8 @@ public class PowerProtector extends PowerGenerator {
             write.f(lastTickRPower);
             write.b(error ? 1 : 0);
             TypeIO.writeBuilding(write, node);
+            write.i(node != null && node.isValid() ? node.pos() : pendingNodePos);
+            write.bool(tempLinked);
         }
 
         @Override
@@ -542,7 +594,17 @@ public class PowerProtector extends PowerGenerator {
             lastTickRPower = read.f();
             if (!Float.isFinite(lastTickRPower) || lastTickRPower < 0f) lastTickRPower = 0f;
             error = read.b() == 1;
-            node = TypeIO.readBuilding(read);
+            Building legacyNode = TypeIO.readBuilding(read);
+            if (revision >= 9) {
+                int savedPos = read.i();
+                tempLinked = read.bool();
+                node = null;
+                pendingNodePos = savedPos;
+            } else {
+                node = legacyNode;
+                pendingNodePos = -1;
+                tempLinked = false;
+            }
             linkRetryTimer = 0f;
             recoveryInitialDebt = status == -1 ? Math.max(totalSpentPower, 0d) : 0d;
         }

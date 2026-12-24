@@ -595,7 +595,6 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
         if (row == null) {
             return;
         }
-        this.list.getChildren().remove(row);
         row.remove();
         this.list.invalidateHierarchy();
     }
@@ -799,7 +798,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
             if (index < 0 || index >= this.getChildren().size) {
                 return;
             }
-            this.getChildren().remove(index).remove();
+            this.getChildren().get(index).remove();
             this.invalidateHierarchy();
         }
 
@@ -915,7 +914,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
             for (Element e : this.getChildren()) {
                 MessageRow r = (MessageRow) e;
                 if (r.msg.type == MessageType.PERSISTENT) continue;
-                if (!r.read || !(r.msg.ttl >= 0.0f) || r.expired) continue;
+                if (!r.read || !(r.msg.ttl > 0.0f) || r.expired) continue;
                 r.age += delta;
                 if (r.age < r.msg.ttl) continue;
                 r.expired = true;
@@ -1154,13 +1153,13 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
 
         /** 气泡填充色：时限消息透明度折半（让倒计时条更醒目）。 */
         private Color bubbleFillColor() {
-            float a = this.msg.bubbleColor.a * (this.msg.ttl >= 0.0f ? 0.5f : 1.0f);
+            float a = this.msg.bubbleColor.a * (this.msg.ttl > 0.0f ? 0.5f : 1.0f);
             return this.tmpFill.set(this.msg.bubbleColor.r, this.msg.bubbleColor.g, this.msg.bubbleColor.b, a);
         }
 
         /** 画时限倒计时条：展开为满高条、收起为底部细条（仅已读瞬时型时限消息；持续型不受时限约束）。 */
         private void drawCountdown() {
-            if (this.msg.type == MessageType.PERSISTENT || this.msg.ttl < 0.0f || !this.read || this.expired) {
+            if (this.msg.type == MessageType.PERSISTENT || this.msg.ttl <= 0.0f || !this.read || this.expired) {
                 return;
             }
             float alpha = this.color.a * this.parentAlpha;

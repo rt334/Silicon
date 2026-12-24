@@ -124,6 +124,18 @@ public class SatelliteManager {
         return Math.max(MIN_LEAD_SEC, standardLeadSec(orbit) * 0.6f);
     }
 
+    /** 统一计算当前计划时序下的飞临前置时长（秒），供预览、摘要与排程共用 */
+    public static float plannedLeadSec(int orbit, int timingMode, float delaySec, float worldW, float worldH) {
+        if (orbit == SatelliteConsole.ORBIT_GEO) return 0f;
+        if (timingMode == SatelliteConsole.TIMING_TOT) {
+            return solveTotSchedule(orbit, delaySec, worldW, worldH).leadSec;
+        }
+        if (timingMode == SatelliteConsole.TIMING_DELAY) {
+            return standardLeadSec(orbit);
+        }
+        return immediateLeadSec(orbit);
+    }
+
     /** 某颗在轨卫星是否具备被动自动电子诱饵（MEO / GEO / LOIC 具备，低成本 LEO 信号星不具备） */
     public static boolean hasPassiveEcm(SatelliteRecord r) {
         if (r == null) return false;
@@ -392,6 +404,8 @@ public class SatelliteManager {
                     // 从当前位置近似续接轨迹：主轴对齐（EW=经度，SSO=纬度，GEO=定点方位角）
                     if (r.orbit == SatelliteConsole.ORBIT_GEO) {
                         r.phase = Mathf.atan2(u.x - cx, u.y - cy) / Mathf.PI2;
+                        r.geoX = u.x;
+                        r.geoY = u.y;
                     } else if (r.orbit == SatelliteConsole.ORBIT_SSO) {
                         r.phase = u.y / Vars.world.unitHeight();
                     } else {
@@ -636,8 +650,20 @@ public class SatelliteManager {
     }
 
     /** 卫星**实体**的存在度（供绘制用）：按 unitId 查名册取该记录的存在度；
+     *  纯客机仅查本队名册（敌星无权威相位同步，若查残留记录会冻结淡入淡出导致永久隐身）；
      *  名册缺失（读档竞态、尚未登记）时按 1 处理，避免卫星在补建名册前隐形 */
     public static float presenceOf(int unitId) {
+        if (!isAuthority()) {
+            Team pt = Vars.player != null ? Vars.player.team() : null;
+            if (pt == null) return 1f;
+            Seq<SatelliteRecord> list = satRecords.get(pt);
+            if (list == null) return 1f;
+            for (int i = 0; i < list.size; i++) {
+                SatelliteRecord r = list.get(i);
+                if (r.unitId == unitId) return presence(r.orbit, scanU(r));
+            }
+            return 1f;
+        }
         SatelliteRecord r = recordOf(unitId);
         return r == null ? 1f : presence(r.orbit, scanU(r));
     }
@@ -901,6 +927,13 @@ public class SatelliteManager {
         return raw * SignalChannel.sinrQuality(raw, SignalChannel.NOISE_FLOOR + jam);
     }
 
+    /** 单条记录在 (wx,wy) 处的有效强度（复用调用方已算出的同信道干扰值，避免重复全图扫干扰器） */
+    public static float satelliteEffAt(SatelliteRecord r, float wx, float wy, float jam) {
+        float raw = satelliteRawAt(r, wx, wy);
+        if (raw <= 0f) return 0f;
+        return raw * SignalChannel.sinrQuality(raw, SignalChannel.NOISE_FLOOR + Math.max(0f, jam));
+    }
+
     /** 单条记录在 (wx,wy) 处的原始强度（未折算干扰）：覆盖圆内为该轨道定值 × 存在度，圆外 0 */
     public static float satelliteRawAt(SatelliteRecord r, float wx, float wy) {
         Unit u = Groups.unit.getByID(r.unitId);
@@ -981,12 +1014,20 @@ public class SatelliteManager {
      * 频谱面板"无编码视图"（检测器）逐信道取最强编码时用它。
      */
     public static float bestSatelliteAt(Team team, float wx, float wy, String[] codeOut, int channelFilter) {
+        return bestSatelliteAt(team, wx, wy, codeOut, channelFilter, null);
+    }
+
+    /** 同上，支持传入已预计算的按信道干扰数组 {@code jamByChannel[1..CHANNEL_MAX]}（覆盖热路径免重复扫干扰器） */
+    public static float bestSatelliteAt(Team team, float wx, float wy, String[] codeOut,
+                                        int channelFilter, float[] jamByChannel) {
         satGroupCodes.clear();
         satGroupCount = 0;
         for (SatelliteRecord r : satellites(team)) {
             if (channelFilter >= 1 && r.channel != channelFilter) continue;
             if (r.code != null && !silicon.world.blocks.signal.SignalChannel.hasUplink(team, r.code)) continue;
-            float e = satelliteEffAt(r, wx, wy);
+            float e = (jamByChannel != null && r.channel >= 1 && r.channel < jamByChannel.length)
+                    ? satelliteEffAt(r, wx, wy, jamByChannel[r.channel])
+                    : satelliteEffAt(r, wx, wy);
             if (e <= 0f) continue;
             int idx = -1;
             for (int i = 0; i < satGroupCount; i++) {
@@ -1047,12 +1088,13 @@ public class SatelliteManager {
         return list == null || list.isEmpty() ? -1 : list.get(0).lockedType;
     }
 
-    /** 某队伍正在制造的卫星种类（按生产锁定类型；-1=无）——客机读镜像，权威端扫描中枢生产状态 */
+    /** 某队伍正在制造的卫星种类（按生产锁定类型；-1=无）——客机读镜像，权威端读按队缓存 */
     public static int producingType(Team team) {
         if (!isAuthority()) return producingTypeMirror.get(team, -1);
-        for (Building b : Groups.build) {
-            if (b instanceof SatelliteLauncher.SatelliteLauncherBuild lb
-                    && lb.team == team && !lb.produced && lb.progress > 0f) {
+        Seq<SatelliteLauncher.SatelliteLauncherBuild> hubs = SatelliteLauncher.allLaunchers(team);
+        for (int i = 0; i < hubs.size; i++) {
+            SatelliteLauncher.SatelliteLauncherBuild lb = hubs.get(i);
+            if (!lb.produced && lb.progress > 0f) {
                 return lb.lockedType;
             }
         }
@@ -1156,6 +1198,12 @@ public class SatelliteManager {
             if (teamId < 0 || teamId >= Team.all.length) return;
             Team team = Team.get(teamId);
             if (team == null) return;
+            // 纯客机切队后清除非本队残留记录，防止敌星/旧队名册滞留
+            if (!isAuthority()) {
+                for (ObjectMap.Entry<Team, Seq<SatelliteRecord>> e : satRecords) {
+                    if (e.key != team && e.value != null) e.value.clear();
+                }
+            }
             Seq<SatelliteRecord> list = satRecords.get(team, Seq::new);
             applyPrevIonIds.clear();
             applyCurIonIds.clear();
@@ -1284,11 +1332,8 @@ public class SatelliteManager {
 
     /** 从所选编码的现存信号源解析信道（发射时固化；之后源信道变更/拆除都不影响本卫星） */
     static int resolveChannel(Team team, String code) {
-        for (silicon.world.blocks.signal.SignalSource.SignalSourceBuild sb
-                : silicon.world.blocks.signal.SignalSource.allSources(team)) {
-            if (sb.signal != null && code.equals(sb.signal.name)) return sb.channel;
-        }
-        return -1;
+        if (team == null || code == null || code.isEmpty()) return -1;
+        return SignalChannel.channelForCode(team, code);
     }
 
     /**
@@ -1307,6 +1352,8 @@ public class SatelliteManager {
         SatelliteRecord target = list.find(r -> r.unitId == unitId);
         if (target == null) return false;
         if (newCode == null || newCode.isEmpty()) {
+            // 禁止解绑 LOIC（否则会绕过地面信号源上行反制机制）
+            if (target.type == SatelliteLauncher.TYPE_ION) return false;
             target.code = null;
             target.channel = -1;
         } else {
@@ -1444,9 +1491,9 @@ public class SatelliteManager {
         if (hubs.size > 1) return LAUNCH_MULTI_HUB;
         if (consolesInSignal(team, signalName) > 1) return LAUNCH_MULTI_CONSOLE;
         SatelliteLauncher.SatelliteLauncherBuild launcher = hubs.first();
+        if (!launcher.produced) return LAUNCH_NO_READY;
         int type = launcher.lockedType;
         if (!SatelliteConsole.orbitAllowed(type, orbit)) return LAUNCH_ORBIT_FORBIDDEN;
-        if (!launcher.produced) return LAUNCH_NO_READY;
         int fuel = SatelliteConsole.fuelFor(orbit);
         int reason = launcher.checkLaunchResources(fuel);
         if (reason != LAUNCH_OK) return reason;
@@ -1457,12 +1504,16 @@ public class SatelliteManager {
         if (cTile != null && cTile.build instanceof SatelliteConsole.SatelliteConsoleBuild cb && cb.team == team) {
             cb.triggerUplinkPulse();
         }
+        boolean fogEnabled = Vars.state != null && Vars.state.rules.fog && Vars.fogControl != null;
         if (Vars.net.server()) {
-            String fxPublic = launcher.tileX() + "," + launcher.tileY() + "|" + type + "|" + orbit;
-            String fxTeam = fxPublic + "|" + consoleTx + "," + consoleTy;
+            String fxTeam = launcher.tileX() + "," + launcher.tileY() + "|" + type + "|" + orbit + "|" + consoleTx + "," + consoleTy;
             for (Player p : Groups.player) {
-                if (p.con != null) {
-                    Call.clientPacketReliable(p.con, "sat-launch-fx", p.team() == team ? fxTeam : fxPublic);
+                if (p == null || p.con == null) continue;
+                if (p.team() == team) {
+                    Call.clientPacketReliable(p.con, "sat-launch-fx", fxTeam);
+                } else if (!fogEnabled || Vars.fogControl.isVisibleTile(p.team(), launcher.tileX(), launcher.tileY())) {
+                    // 仅对迷雾可见的敌方观察者播放无敏感载荷/轨道的发射特效（绝不向迷雾外泄漏发射井坐标）
+                    Call.clientPacketReliable(p.con, "sat-launch-fx", launcher.tileX() + "," + launcher.tileY() + "|-1|-1");
                 }
             }
         }
@@ -1502,9 +1553,26 @@ public class SatelliteManager {
         rec.unitId = unit.id;
         satRecords.get(team, Seq::new).add(rec);
 
-        Call.effect(Fx.launchAccelerator, launcher.x, launcher.y, 0f, null);
-        Call.effect(Fx.bigShockwave, launcher.x, launcher.y, 0f, null);
-        Call.effect(launchFx, launcher.x, launcher.y, 0f, null);
+        if (Vars.net != null && Vars.net.server() && Groups.player != null) {
+            for (Player p : Groups.player) {
+                if (p == null || p.con == null) continue;
+                if (p.team() == team || !fogEnabled || Vars.fogControl.isVisibleTile(p.team(), launcher.tileX(), launcher.tileY())) {
+                    Call.effect(p.con, Fx.launchAccelerator, launcher.x, launcher.y, 0f, Color.white);
+                    Call.effect(p.con, Fx.bigShockwave, launcher.x, launcher.y, 0f, Color.white);
+                    Call.effect(p.con, launchFx, launcher.x, launcher.y, 0f, Color.white);
+                }
+            }
+            if (!Vars.headless && (Vars.player == null || Vars.player.team() == team
+                    || !fogEnabled || Vars.fogControl.isVisibleTile(Vars.player.team(), launcher.tileX(), launcher.tileY()))) {
+                Fx.launchAccelerator.at(launcher.x, launcher.y);
+                Fx.bigShockwave.at(launcher.x, launcher.y);
+                launchFx.at(launcher.x, launcher.y);
+            }
+        } else if (!Vars.headless) {
+            Fx.launchAccelerator.at(launcher.x, launcher.y);
+            Fx.bigShockwave.at(launcher.x, launcher.y);
+            launchFx.at(launcher.x, launcher.y);
+        }
         SiliconSounds.playOrFallback("satellite-launch", Sounds.coreLaunch, launcher.x, launcher.y, 1f, 1f);
         String teamName = Core.bundle.get("team." + team.name + ".name", team.name);
         String typeKey;

@@ -94,6 +94,7 @@ public class SignalJammer extends Block {
 
     public static void markDirty() {
         dirty = true;
+        jammerList.clear();
         SignalChannel.bumpRevision();
     }
 

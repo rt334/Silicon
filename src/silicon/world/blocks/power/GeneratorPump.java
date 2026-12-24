@@ -78,9 +78,25 @@ public class GeneratorPump extends LiquidBlock {
         hasLiquids = true;
         hasPower = true;
         outputsPower = true;
+        consumesPower = true;
         conductivePower = true;
         outputsLiquid = true;
-        consPower = new ConsumePower(0, 0, false);
+        consume(new ConsumePowerDynamic((mindustry.gen.Building build) -> {
+            EasierMdyGeneratorPumpBuild b = (EasierMdyGeneratorPumpBuild) build;
+            if (!b.enabled || (b.amount == 0f && b.liquids.currentAmount() == 0f)) return 0f;
+            float boostFrac = b.optionalEfficiency;
+            if (boostFrac <= 0.001f && boosterLiquid != null && b.liquids != null) {
+                boostFrac = Mathf.clamp(b.liquids.get(boosterLiquid.liquid) / Math.max(boosterLiquid.amount, 0.0001f));
+            }
+            float gross = Mathf.lerp(0f, powerProduction, boostFrac);
+            float consume = b.amount != 0f ? powerConsumption : 0f;
+            return Math.max(0f, consume - gross);
+        }) {
+            @Override
+            public float efficiency(mindustry.gen.Building build) {
+                return requestedPower(build) <= 0.0001f ? 1f : super.efficiency(build);
+            }
+        });
     }
 
     @Override
@@ -122,7 +138,10 @@ public class GeneratorPump extends LiquidBlock {
                     Core.bundle.format("bar.poweroutput",
                             Strings.fixed(entity.getPowerProduction() * 60 * entity.timeScale(), 1)),
                     () -> Pal.powerBar,
-                    () -> entity.productionEfficiency)
+                    () -> {
+                        float maxNet = Math.max(0.0001f, powerProduction - powerConsumption);
+                        return Mathf.clamp(entity.getPowerProduction() / maxNet);
+                    })
             );
         }
     }
@@ -314,9 +333,10 @@ public class GeneratorPump extends LiquidBlock {
             // 电网尚无任何产出时放行消费让泵转起来,此后正常按 status 门控。
             boolean graphCold = power != null && power.graph != null
                     && power.graph.getLastPowerProduced() <= 0.0001f
-                    // 必须同时看存量：电网里有电池、且唯一产者刚好把产量吃满时 produced 同样是 0——
-                    // 那是"满负荷"不是"冷启动"，只看产量会绕过欠压停转语义、从电池倒抽电
-                    && power.graph.getLastPowerStored() <= 0.0001f;
+                    // 电网零需求（仅接已充电电池而无任何负载/产者）时 PowerGraph 不会放电池，status 恒 0；
+                    // 此时亦应允许泵启动发电，否则接入已充电池后永久停机死锁
+                    && (power.graph.getLastPowerStored() <= 0.0001f
+                        || power.graph.getLastPowerNeeded() <= 0.0001f);
             return enabled && (amount != 0 || liquids.currentAmount() != 0)
                     && power != null && (power.status != 0 || graphCold);
         }

@@ -302,7 +302,10 @@ public class LoicWeapon extends Weapon {
     public static boolean hasLoicUplink(Unit unit) {
         if (unit == null) return false;
         SatelliteManager.SatelliteRecord rec = SatelliteManager.recordOf(unit.id);
-        if (rec == null || rec.code == null || rec.code.isEmpty()) return true;
+        if (rec == null || rec.code == null || rec.code.isEmpty()) {
+            // 仅沙盒自测模式放行无绑定编码的 LOIC，正式对战禁止借解绑绕过上行失联
+            return SatelliteManager.testSatelliteAvailable();
+        }
         return silicon.world.blocks.signal.SignalChannel.hasUplink(unit.team, rec.code);
     }
 
@@ -340,7 +343,7 @@ public class LoicWeapon extends Weapon {
     public static boolean isLowValueBuilding(Building b) {
         if (b == null || b.block == null) return true;
         if (b instanceof silicon.world.blocks.distribution.ItemTransferHub.ItemTransferHubBuild) return false;
-        if (b instanceof silicon.world.blocks.power.GeneratorPump.GeneratorPumpBuild) return false;
+        if (b.block instanceof silicon.world.blocks.power.GeneratorPump) return false;
         if (b.block instanceof Turret) return false;
         if (b.block instanceof PowerGenerator) return false;
         if (b.block instanceof CoreBlock) return false;
@@ -439,6 +442,12 @@ public class LoicWeapon extends Weapon {
             mount.rotate = false;
             mount.shoot = false;
             s.jammedBlocked = false;
+        } else if (!SatelliteManager.isAuthority()) {
+            // 非权威客机不自行运行敌我自主索敌（敌方客机无敌星名册，本地模拟会导致停火/失联的敌方 LOIC 产生幻影轰炸）。
+            // 权威端开火结果与反星光束经单位同步及 sat-loic-beam 下发。
+            mount.target = null;
+            mount.rotate = false;
+            mount.shoot = false;
         } else {
             // 无人接管模式：走自动索敌 + 指定优先种类 + 控制台手动优先打击流程
             boolean can = unit.canShoot();
@@ -547,6 +556,7 @@ public class LoicWeapon extends Weapon {
             float bestToMark2 = Float.MAX_VALUE;
             if (ground) {
                 for (Building b : Groups.build) {
+                    if (!b.isValid() || b.block == null || !b.block.targetable) continue;
                     if (b.team == Team.derelict || b.team == unit.team) continue;
                     if (!unit.type.targetUnderBlocks && b.block.underBullets) continue;
                     float halfHit = b.hitSize() * 0.5f;
@@ -623,6 +633,7 @@ public class LoicWeapon extends Weapon {
         int bestGroundRank = Integer.MAX_VALUE;
         if (ground) {
             for (Building b : Groups.build) {
+                if (!b.isValid() || b.block == null || !b.block.targetable) continue;
                 if (b.team == Team.derelict || b.team == unit.team) continue;
                 if (!unit.type.targetUnderBlocks && b.block.underBullets) continue;
                 float reach = limit + b.hitSize() * 0.5f;
@@ -738,7 +749,7 @@ public class LoicWeapon extends Weapon {
         }
 
         if (target instanceof Building b) {
-            if (!b.isValid() || b.team == Team.derelict) return true;
+            if (!b.isValid() || b.block == null || !b.block.targetable || b.team == Team.derelict) return true;
             // 与 findTarget 对称：建筑永远只打敌方（不使用沙盒放宽）
             if (b.team == unit.team) return true;
             if (!unit.type.targetUnderBlocks && b.block.underBullets) return true;
@@ -799,7 +810,8 @@ public class LoicWeapon extends Weapon {
         // 先判定目标是否为低轨卫星（反星打击不受地面干扰穹顶阻断）
         Unit target = null;
         if (manualPlayer) {
-            target = findAimedSatellite(unit, shootX, shootY, mount.aimX, mount.aimY, bullet.range + Math.abs(shootY));
+            // 用 this.shootY（枪口偏移字段），避免被同名形参 shootY（世界 Y 坐标）遮蔽导致射程膨胀到全图
+            target = findAimedSatellite(unit, shootX, shootY, mount.aimX, mount.aimY, bullet.range + Math.abs(this.shootY));
         } else if (mount.target instanceof Unit u && isLowOrbitSatellite(u)) {
             target = u;
         }
@@ -808,7 +820,9 @@ public class LoicWeapon extends Weapon {
             SatelliteManager.SatelliteRecord rec = SatelliteManager.recordOf(unit.id);
             float checkX = mount.target instanceof Building b ? b.x : mount.aimX;
             float checkY = mount.target instanceof Building b ? b.y : mount.aimY;
-            if (isGroundJammedFor(rec, checkX, checkY)) {
+            // 子弹开启 scaleLife 会被截断在射程圆内，干扰穹顶检测必须使用截断后的实际弹着点
+            Vec2 clamped = clampAimPoint(shootX, shootY, checkX, checkY, bullet.range, arc.util.Tmp.v1);
+            if (isGroundJammedFor(rec, clamped.x, clamped.y)) {
                 s.jammedBlocked = true;
                 return;
             }
@@ -820,14 +834,20 @@ public class LoicWeapon extends Weapon {
                 shootX, shootY, Mathf.random(0.95f, 1.05f), 0.9f);
 
         if (target != null) {
+            if (!SatelliteManager.isAuthority()) return;
             float hitX = target.x, hitY = target.y;
             float beamRot = Angles.angle(shootX, shootY, hitX, hitY);
-            // 卫星目标不生成可碰撞子弹：补齐完整轨道离子束 + 命中爆裂视觉链
-            SatelliteUnits.ionShootFx.at(shootX, shootY, beamRot);
-            SatelliteUnits.ionOrbitalBeamFx.at(shootX, shootY, beamRot, new float[]{hitX, hitY});
-            SatelliteUnits.ionHitFx.at(hitX, hitY, beamRot);
-            Fx.shockwave.at(hitX, hitY);
-            if (!SatelliteManager.isAuthority()) return;
+            // 卫星目标不生成可碰撞子弹：权威端本地播放（非无头）并向全员客机广播特效包，避免因 unitDeath 竞态丢光束
+            playLoicBeamFx(shootX, shootY, hitX, hitY, beamRot);
+            if (mindustry.Vars.net != null && mindustry.Vars.net.server() && Groups.player != null) {
+                String pkt = Math.round(shootX) + "," + Math.round(shootY) + "|"
+                        + Math.round(hitX) + "," + Math.round(hitY);
+                for (mindustry.gen.Player p : Groups.player) {
+                    if (p != null && p != mindustry.Vars.player && p.con != null) {
+                        Call.clientPacketReliable(p.con, "sat-loic-beam", pkt);
+                    }
+                }
+            }
             float beforeHealth = target.health;
             target.health -= bullet.damage;
             target.hitTime = 1f;
@@ -849,6 +869,15 @@ public class LoicWeapon extends Weapon {
             return;
         }
         super.shoot(unit, mount, shootX, shootY, rotation);
+    }
+
+    /** 播放 LOIC 反星轨道离子束与命中特效（仅客户端/听服本地） */
+    public static void playLoicBeamFx(float shootX, float shootY, float hitX, float hitY, float beamRot) {
+        if (mindustry.Vars.headless) return;
+        SatelliteUnits.ionShootFx.at(shootX, shootY, beamRot);
+        SatelliteUnits.ionOrbitalBeamFx.at(shootX, shootY, beamRot, new float[]{hitX, hitY});
+        SatelliteUnits.ionHitFx.at(hitX, hitY, beamRot);
+        Fx.shockwave.at(hitX, hitY);
     }
 
     // ————— 诊断辅助 —————

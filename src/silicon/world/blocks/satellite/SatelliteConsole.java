@@ -319,10 +319,10 @@ public class SatelliteConsole extends Block {
         private int hubCount = 0;
         private int consoleCount = 0;
         private boolean consoleInRange = false;
-        /** 上次收到 sat-launch 请求的时间（tick；速率限制用，不落存档） */
-        public float lastLaunchRequest = Float.NEGATIVE_INFINITY;
-        /** 上次收到 sat-retire 请求的时间（tick；与发射同一套限流，挡客机重放） */
-        public float lastRetireRequest = Float.NEGATIVE_INFINITY;
+        /** 上次收到 sat-launch 请求的时间（Time.millis() 毫秒；速率限制用，不落存档；用挂钟时间避免暂停时 Time.time 冻结） */
+        public long lastLaunchRequest = Long.MIN_VALUE;
+        /** 上次收到 sat-retire 请求的时间（Time.millis() 毫秒；与发射同一套限流，挡客机重放） */
+        public long lastRetireRequest = Long.MIN_VALUE;
         /** 发射瞬间控制台顶部天线发出的轨道上行脉冲计时（纯视觉，不落存档） */
         public float uplinkPulse = -1f;
         /** 悬停/选中时节流刷新绑定中枢的时间戳（tick） */
@@ -477,12 +477,6 @@ public class SatelliteConsole extends Block {
             boolean hasPow = power != null && power.status > 0.001f;
             boolean ready = boundHub != null && boundHub.isValid() && boundHub.produced;
             boolean producing = boundHub != null && boundHub.isValid() && !boundHub.produced && boundHub.progress > 0f;
-            if (uplinkPulse >= 0f) {
-                uplinkPulse += Time.delta;
-                if (uplinkPulse >= SatelliteLaunchVfx.UPLINK_PULSE_TICKS) {
-                    uplinkPulse = -1f;
-                }
-            }
             SatelliteLaunchVfx.drawConsoleOverlay(x, y, hasPow, enabled, ready, producing, uplinkPulse,
                     scheduleActive, isPreheating());
         }
@@ -492,6 +486,12 @@ public class SatelliteConsole extends Block {
          */
         @Override
         public void updateTile() {
+            if (uplinkPulse >= 0f) {
+                uplinkPulse += Time.delta;
+                if (uplinkPulse >= SatelliteLaunchVfx.UPLINK_PULSE_TICKS) {
+                    uplinkPulse = -1f;
+                }
+            }
             if (Vars.net != null && Vars.net.active() && !SatelliteManager.isAuthority()) {
                 // 客机平滑递减展示倒计时，真正点火由主机权威执行并通过 sat-schedule-sync 对齐
                 if (scheduleActive) {
@@ -501,7 +501,7 @@ public class SatelliteConsole extends Block {
             }
             if (selectedSignal != null && !selectedSignal.isEmpty() && !SignalChannel.hasUplink(team, selectedSignal)) {
                 selectedSignal = null;
-                configure("");
+                if (Vars.net != null && Vars.net.server()) silicon.util.NetSync.sendTeamConfig(this, "");
                 if (scheduleActive) {
                     cancelScheduleAuthority(ABORT_SIGNAL_LOST);
                 }
@@ -731,9 +731,19 @@ public class SatelliteConsole extends Block {
             showAbortToastIfLocal(team, abortCode);
         }
 
+        /** 控制台是否处于有效供电状态（无电力模块时视为供电正常） */
+        public boolean isPowered() {
+            return power == null || power.status > 0.001f;
+        }
+
+        /** 控制台是否同时满足已启用且有电 */
+        public boolean isOperational() {
+            return enabled && isPowered();
+        }
+
         /** 发射卫星：本队可点发射。若设置了目标点则按自定义走廊/悬停点入轨；权威端直接执行，纯客机发包请求 */
         public void launch() {
-            if (!enabled) {
+            if (!isOperational()) {
                 if (!Vars.headless && Vars.ui != null) {
                     Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 }
@@ -777,7 +787,8 @@ public class SatelliteConsole extends Block {
 
         /** 切换单颗 LOIC 的优先目标种类（0=常规 / 1=反防空 / 2=反星 / 3=炮塔 / 4=电力 / 5=工业 / 6=核心） */
         public void setLoicPriority(int unitId, int priority) {
-            if (!enabled) {
+            if (!isValid() || dead()) return;
+            if (!isOperational()) {
                 if (!Vars.headless && Vars.ui != null) {
                     Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 }
@@ -794,7 +805,7 @@ public class SatelliteConsole extends Block {
 
         /** 批量切换本队全部 LOIC 的目标优先教范 */
         public void setAllLoicPriority(int priority) {
-            if (!enabled) {
+            if (!isOperational()) {
                 if (!Vars.headless && Vars.ui != null) {
                     Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 }
@@ -817,7 +828,7 @@ public class SatelliteConsole extends Block {
          * 并本地乐观更新（主机回执 {@code sat-loic-result} 会再覆盖一次）。
          */
         public void toggleLoic(int unitId, boolean autoFire) {
-            if (!enabled) {
+            if (!isOperational()) {
                 showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }
@@ -846,7 +857,7 @@ public class SatelliteConsole extends Block {
 
         /** 手动标定某颗 LOIC 的地面优先打击坐标（14 格半径）；权威端落盘并同步同队，客机发包请求 */
         public boolean setLoicManualGround(int unitId, float wx, float wy) {
-            if (!enabled) {
+            if (!isOperational()) {
                 showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return false;
             }
@@ -879,7 +890,7 @@ public class SatelliteConsole extends Block {
 
         /** 手动点名某颗 LOIC 优先拦截指定敌方低轨卫星；若该 LOIC 未开启对星则同步启用 */
         public boolean setLoicManualUnit(int unitId, int targetUnitId) {
-            if (!enabled) {
+            if (!isOperational()) {
                 showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return false;
             }
@@ -891,7 +902,11 @@ public class SatelliteConsole extends Block {
             mindustry.gen.Unit tu = Groups.unit.getByID(targetUnitId);
             if (tu == null || !tu.isValid() || tu.id == unitId || !LoicWeapon.isLowOrbitSatellite(tu)) return false;
             if (tu.team == mindustry.game.Team.derelict) return false;
-            if (tu.team == team && !SatelliteManager.isSandboxTarget(tu)) return false;
+            if (tu.team == team) {
+                if (!SatelliteManager.isSandboxTarget(tu)) return false;
+            } else if (!silicon.util.SatelliteIntel.isReported(team, tu, Time.time)) {
+                return false;
+            }
 
             LoicWeapon.State s = LoicWeapon.state(unitId);
             if (Vars.net != null && Vars.net.active() && !SatelliteManager.isAuthority()) {
@@ -917,7 +932,7 @@ public class SatelliteConsole extends Block {
 
         /** 清除某颗 LOIC 的手动点名标定（恢复自由索敌） */
         public void clearLoicManualTarget(int unitId) {
-            if (!enabled) {
+            if (!isOperational()) {
                 showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }
@@ -940,7 +955,7 @@ public class SatelliteConsole extends Block {
 
         /** 一键清除本队全部在轨 LOIC 的手动点名打击标定 */
         public void clearAllLoicTargets() {
-            if (!enabled) {
+            if (!isOperational()) {
                 showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }
@@ -961,7 +976,7 @@ public class SatelliteConsole extends Block {
          * 防空一键同步：将本队空闲（或全部）定位器与反卫星拦截塔绑定到指定存活信号编码。
          */
         public void syncAirDefenseSignal(String code, boolean onlyUnbound) {
-            if (!enabled) {
+            if (!isOperational()) {
                 showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }
@@ -984,7 +999,7 @@ public class SatelliteConsole extends Block {
          * 全队反卫星拦截塔一键切换目标优先策略（0=优先LOIC / 1=残血 / 2=最近 / 3=低轨）。
          */
         public void setAllAsatPriority(int priority) {
-            if (!enabled) {
+            if (!isOperational()) {
                 showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }
@@ -1007,7 +1022,7 @@ public class SatelliteConsole extends Block {
          * @param attackSats null = 保持不变
          */
         public void setAllLoic(Boolean autoFire, Boolean attackSats) {
-            if (!enabled) {
+            if (!isOperational()) {
                 showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }
@@ -1029,7 +1044,8 @@ public class SatelliteConsole extends Block {
 
         /** 在轨重绑信号编码：将失联或需改频的在轨卫星切到另一条存活信号编码（空串=解绑） */
         public void rebindSatellite(int unitId, String newCode) {
-            if (!enabled) {
+            if (!isValid() || dead()) return;
+            if (!isOperational()) {
                 showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }
@@ -1073,7 +1089,7 @@ public class SatelliteConsole extends Block {
 
         /** 执行退役：权威端直接 kill；客机发 sat-retire 交主机校验并执行 */
         public void retire(int unitId) {
-            if (!enabled) {
+            if (!isOperational()) {
                 showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }
@@ -1141,6 +1157,7 @@ public class SatelliteConsole extends Block {
             if (Vars.control != null && Vars.control.input != null) {
                 Vars.control.input.config.hideConfig();
             }
+            if (silicon.util.WorldLaunchPicker.isActive()) return;
             openDialog();
         }
 
@@ -1280,7 +1297,7 @@ public class SatelliteConsole extends Block {
         public void read(Reads read, byte revision) {
             super.read(read, revision);
             String s = read.str();
-            selectedSignal = s.isEmpty() ? null : s;
+            selectedSignal = (s == null || s.isEmpty() || !silicon.world.meta.Signal.isValidCode(s)) ? null : s;
             if (revision >= 1) {
                 selectedOrbit = Math.max(ORBIT_LEO, Math.min(ORBIT_SSO, read.i()));
             }
@@ -1333,6 +1350,9 @@ public class SatelliteConsole extends Block {
                     }
                     if (restored >= ROSTER_MAX) continue;
                     restored++;
+                    // 纯客机进房快照包含敌队控制台：仍须消费完字节保持流对齐，但绝不写入客机 satRecords，
+                    // 避免泄漏敌方名册及敌星相位冻结在进房时刻导致永远隐身（本队名册由 sat-state 下发）。
+                    if (Vars.net != null && Vars.net.client()) continue;
                     SatelliteManager.restoreRecord(team, unitId, channel, orbit, code, phase, type,
                             loicAmmo, loicAuto, loicAtk, mMode, mX, mY, mUnitId,
                             waveOffset, (byte) orbitDir, geoX, geoY, ecmCd, loicPrio);
@@ -1344,19 +1364,46 @@ public class SatelliteConsole extends Block {
                 scheduleActive = (planFlags & 2) != 0;
                 planCorridor = SatelliteManager.clampCorridor(read.b());
                 planTimingMode = Mathf.clamp(read.b(), TIMING_IMMEDIATE, TIMING_TOT);
-                planDelaySec = Mathf.clamp(Float.intBitsToFloat(read.i()), MIN_DELAY_SEC, MAX_DELAY_SEC);
+                float rawDelay = Float.intBitsToFloat(read.i());
+                planDelaySec = Float.isFinite(rawDelay) ? Mathf.clamp(rawDelay, MIN_DELAY_SEC, MAX_DELAY_SEC) : 30f;
                 if (planHasTarget) {
-                    planTargetX = Float.intBitsToFloat(read.i());
-                    planTargetY = Float.intBitsToFloat(read.i());
+                    float rtx = Float.intBitsToFloat(read.i());
+                    float rty = Float.intBitsToFloat(read.i());
+                    if (Float.isFinite(rtx) && Float.isFinite(rty)) {
+                        planTargetX = rtx;
+                        planTargetY = rty;
+                    } else {
+                        planHasTarget = false;
+                        planTargetX = 0f;
+                        planTargetY = 0f;
+                    }
                 } else {
                     planTargetX = 0f;
                     planTargetY = 0f;
                 }
                 if (scheduleActive) {
-                    scheduleRemainingTicks = Math.max(0f, Float.intBitsToFloat(read.i()));
-                    scheduleLeadSec = Math.max(0f, Float.intBitsToFloat(read.i()));
+                    float rem = Float.intBitsToFloat(read.i());
+                    float lead = Float.intBitsToFloat(read.i());
                     scheduleOrbit = Mathf.clamp(read.b(), ORBIT_LEO, ORBIT_SSO);
+                    if (Float.isFinite(rem) && Float.isFinite(lead)) {
+                        scheduleRemainingTicks = Mathf.clamp(rem, 0f, MAX_DELAY_SEC * 60f);
+                        scheduleLeadSec = Mathf.clamp(lead, 0f, MAX_DELAY_SEC);
+                    } else {
+                        scheduleActive = false;
+                        scheduleRemainingTicks = 0f;
+                        scheduleLeadSec = 0f;
+                        scheduleOrbit = selectedOrbit;
+                    }
                 } else {
+                    scheduleRemainingTicks = 0f;
+                    scheduleLeadSec = 0f;
+                    scheduleOrbit = selectedOrbit;
+                }
+                if (Vars.net != null && Vars.net.client()) {
+                    planHasTarget = false;
+                    planTargetX = 0f;
+                    planTargetY = 0f;
+                    scheduleActive = false;
                     scheduleRemainingTicks = 0f;
                     scheduleLeadSec = 0f;
                     scheduleOrbit = selectedOrbit;

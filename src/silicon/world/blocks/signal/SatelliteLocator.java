@@ -197,7 +197,7 @@ public class SatelliteLocator extends Block {
                 SatelliteIntel.clearPublisher(team, selectedSignal, id);
                 if (!Vars.net.active() || SatelliteManager.isAuthority()) {
                     selectedSignal = null;
-                    configure("");
+                    if (Vars.net.server()) silicon.util.NetSync.sendTeamConfig(this, "");
                 }
                 bound = false;
             }
@@ -369,7 +369,6 @@ public class SatelliteLocator extends Block {
                 t.row();
                 // 信号绑定：发布到该编码，只有绑定同一编码的拦截塔能读到
                 SignalBindUI.build(t, team, () -> selectedSignal, code -> {
-                    selectedSignal = code;
                     configure(code == null ? "" : code);
                 });
             });

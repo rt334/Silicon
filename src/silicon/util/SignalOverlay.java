@@ -207,7 +207,10 @@ public class SignalOverlay {
     }
 
     public static Color relayColor(SignalRelayBuild rb) {
-        return signalColor(rb.cacheId(), groundHue(rb.x, rb.y));
+        String key = (rb.selectedSource != null && !rb.selectedSource.isEmpty())
+                ? rb.selectedSource
+                : rb.cacheId();
+        return signalColor(key, groundHue(rb.x, rb.y));
     }
 
     static Color satelliteColor(String code, float t, Color out) {
@@ -431,12 +434,15 @@ public class SignalOverlay {
      * 探测指定世界坐标所在格的实时信号状态（光标探针用，纯计算无渲染依赖）。
      * 严格遵循当前 {@code viewCode} 与 {@code filterCh}（0=全信道，1~5=单信道）。
      */
+    /** 战争迷雾可见性判断：迷雾未启用时全图可见；启用时严格尊重队伍视野，防止信号覆盖/探针透视敌方干扰器 */
+    static boolean isFogVisible(Team team, int gx, int gy) {
+        if (Vars.state == null || !Vars.state.rules.fog || Vars.fogControl == null || team == null) return true;
+        return Vars.fogControl.isVisibleTile(team, gx, gy);
+    }
+
     public static ProbeResult probeTile(Team team, float worldX, float worldY, String viewCode, int filterCh) {
         int gx = Mathf.round(worldX / 8f);
         int gy = Mathf.round(worldY / 8f);
-        float wx = gx * 8f, wy = gy * 8f;
-        SignalChannel.usableAll(team, wx, wy, effBuf, srcBuf, intBuf, codeBuf, viewCode);
-
         ProbeResult r = probeTmp;
         r.gx = gx;
         r.gy = gy;
@@ -448,6 +454,11 @@ public class SignalOverlay {
         r.code = null;
         r.jammed = false;
         r.relayCapable = false;
+        if (!isFogVisible(team, gx, gy)) {
+            return r;
+        }
+        float wx = gx * 8f, wy = gy * 8f;
+        SignalChannel.usableAll(team, wx, wy, effBuf, srcBuf, intBuf, codeBuf, viewCode);
 
         int chStart = (filterCh >= 1 && filterCh <= SignalJammer.CHANNEL_MAX) ? filterCh : 1;
         int chEnd = (filterCh >= 1 && filterCh <= SignalJammer.CHANNEL_MAX) ? filterCh : SignalJammer.CHANNEL_MAX;
@@ -572,6 +583,7 @@ public class SignalOverlay {
             final float digitH = Fonts.def.getCapHeight();
             for (int gx = x0; gx <= x1; gx++) {
                 for (int gy = y0; gy <= y1; gy++) {
+                    if (!isFogVisible(team, gx, gy)) continue;
                     float wx = gx * cell, wy = gy * cell;
                     float s = bestSignal(team, wx, wy, bestSrc, bestCode, viewCode, filterChannel);
                     if (s <= 0f) {
@@ -624,27 +636,40 @@ public class SignalOverlay {
     static void drawRangeComposite(Team team, float alpha, String viewCode) {
         if (!computeCoverBounds(team, viewCode, filterChannel)) return;
         Rect view = Core.camera.bounds(Tmp.r1);
-        int x0 = Math.max((int) Math.floor(view.x / 8f) - 1, (int) Math.floor(coverBounds.x / 8f));
-        int x1 = Math.min((int) Math.ceil((view.x + view.width) / 8f) + 1, (int) Math.ceil((coverBounds.x + coverBounds.width) / 8f));
-        int y0 = Math.max((int) Math.floor(view.y / 8f) - 1, (int) Math.floor(coverBounds.y / 8f));
-        int y1 = Math.min((int) Math.ceil((view.y + view.height) / 8f) + 1, (int) Math.ceil((coverBounds.y + coverBounds.height) / 8f));
+        int covX0 = (int) Math.floor(coverBounds.x / 8f);
+        int covY0 = (int) Math.floor(coverBounds.y / 8f);
+        int covX1 = (int) Math.ceil((coverBounds.x + coverBounds.width) / 8f);
+        int covY1 = (int) Math.ceil((coverBounds.y + coverBounds.height) / 8f);
         if (Vars.world != null) {
-            x0 = Math.max(0, x0);
-            y0 = Math.max(0, y0);
-            x1 = Math.min(Vars.world.width() - 1, x1);
-            y1 = Math.min(Vars.world.height() - 1, y1);
+            covX0 = Math.max(0, covX0);
+            covY0 = Math.max(0, covY0);
+            covX1 = Math.min(Vars.world.width() - 1, covX1);
+            covY1 = Math.min(Vars.world.height() - 1, covY1);
         }
+        int x0 = Math.max((int) Math.floor(view.x / 8f) - 1, covX0);
+        int x1 = Math.min((int) Math.ceil((view.x + view.width) / 8f) + 1, covX1);
+        int y0 = Math.max((int) Math.floor(view.y / 8f) - 1, covY0);
+        int y1 = Math.min((int) Math.ceil((view.y + view.height) / 8f) + 1, covY1);
         if (x0 > x1 || y0 > y1) return;
 
-        int tileW = x1 - x0 + 1;
-        int tileH = y1 - y0 + 1;
+        // 重建时增加外边距缓冲，小幅平移视口可直接复用既有 GPU 纹理而不逐帧上传
+        final int pad = 16;
+        int rx0 = Math.max(x0 - pad, covX0);
+        int ry0 = Math.max(y0 - pad, covY0);
+        int rx1 = Math.min(x1 + pad, covX1);
+        int ry1 = Math.min(y1 + pad, covY1);
+        int tileW = rx1 - rx0 + 1;
+        int tileH = ry1 - ry0 + 1;
         int step = Math.max(1, (Math.max(tileW, tileH) + MAX_HEATMAP_DIM - 1) / MAX_HEATMAP_DIM);
         int pw = (tileW + step - 1) / step;
         int ph = (tileH + step - 1) / step;
 
+        int cacheGx1 = cacheGx0 + Math.max(0, cachePw - 1) * cacheStep;
+        int cacheGy1 = cacheGy0 + Math.max(0, cachePh - 1) * cacheStep;
         int topoRev = SignalChannel.topologyRevision();
         boolean sameView = heatmapValid
-                && cacheGx0 == x0 && cacheGy0 == y0 && cachePw == pw && cachePh == ph && cacheStep == step
+                && x0 >= cacheGx0 && y0 >= cacheGy0 && x1 <= cacheGx1 && y1 <= cacheGy1
+                && cacheStep == step
                 && cacheTeam == team
                 && (viewCode == null ? cacheViewCode == null : viewCode.equals(cacheViewCode))
                 && cacheFilterCh == filterChannel
@@ -655,7 +680,7 @@ public class SignalOverlay {
         boolean expired = Time.time - cacheBuiltTime >= refreshTicks || Time.time < cacheBuiltTime;
 
         if (!sameView || expired) {
-            rebuildRangeHeatmap(team, viewCode, x0, y0, pw, ph, step, topoRev);
+            rebuildRangeHeatmap(team, viewCode, rx0, ry0, pw, ph, step, topoRev);
         }
 
         if (rangeRegion != null && cachePw > 0 && cachePh > 0) {
@@ -696,9 +721,12 @@ public class SignalOverlay {
         try {
             float halfStepOffset = (step - 1) * 4f;
             for (int ix = 0; ix < pw; ix++) {
-                float wx = (x0 + ix * step) * 8f + halfStepOffset;
+                int gx = x0 + ix * step;
+                float wx = gx * 8f + halfStepOffset;
                 for (int iy = 0; iy < ph; iy++) {
-                    float wy = (y0 + iy * step) * 8f + halfStepOffset;
+                    int gy = y0 + iy * step;
+                    if (!isFogVisible(team, gx, gy)) continue;
+                    float wy = gy * 8f + halfStepOffset;
                     float s = bestSignal(team, wx, wy, bestSrc, bestCode, viewCode, filterChannel);
                     int py = ph - 1 - iy; // Pixmap Y 向下，世界 Y 向上
                     if (s <= 0f) {

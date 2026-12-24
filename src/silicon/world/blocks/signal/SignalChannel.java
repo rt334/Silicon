@@ -102,12 +102,18 @@ public class SignalChannel {
      * </ul>
      */
     public static float groundEffAt(Team team, String code, float wx, float wy) {
+        return groundEffAt(team, code, wx, wy, null);
+    }
+
+    /** 同 {@link #groundEffAt(Team, String, float, float)}，支持排除指定建筑（中继器测自身入站强度时避免自激） */
+    public static float groundEffAt(Team team, String code, float wx, float wy, Building exclude) {
         if (code == null || code.isEmpty() || team == null) return 0f;
         if (!hasUplink(team, code)) return 0f;
         // 廉价前置：该编码是否有任何地面发射机覆盖到本点（只做距离衰减，不算干扰）。
         // 没有 → 信号必为 0：远处空闲的中继器每 tick 调用时不必跑完整批算
         boolean inRange = false;
         for (SignalSource.SignalSourceBuild sb : SignalSource.allSources(team)) {
+            if (sb == exclude) continue;
             if (sb.signal != null && code.equals(sb.signal.name) && sb.strengthAt(wx, wy) > 0f) {
                 inRange = true;
                 break;
@@ -115,19 +121,105 @@ public class SignalChannel {
         }
         if (!inRange) {
             for (SignalRelay.SignalRelayBuild rb : SignalRelay.allRelays(team)) {
-                if (rb.active && code.equals(rb.selectedSource) && rb.strengthAt(wx, wy) > 0f) {
+                if (rb == exclude) continue;
+                boolean ok = relayAllowed(rb);
+                if (ok && code.equals(rb.selectedSource) && rb.strengthAt(wx, wy) > 0f) {
                     inRange = true;
                     break;
                 }
             }
         }
         if (!inRange) return 0f;
-        effectiveAll(team, wx, wy, probeEff, probeSrc, null, null, code);
+        effectiveAll(team, wx, wy, probeEff, probeSrc, null, null, code, exclude);
         float best = 0f;
         for (int ch = 1; ch <= SignalJammer.CHANNEL_MAX; ch++) {
             if (probeEff[ch] > best) best = probeEff[ch];
         }
         return best;
+    }
+
+    // —— 中继器有根传播缓存（防止自激锁死与双中继互馈环路） ——
+    private static boolean filterRelaysBySet = false;
+    private static arc.struct.ObjectSet<Building> allowedRelays = null;
+    private static final ObjectMap<Team, arc.struct.ObjectSet<Building>> rootedRelayCache = new ObjectMap<>();
+    private static final ObjectMap<Team, Long> rootedCacheTick = new ObjectMap<>();
+    private static final ObjectMap<Team, Integer> rootedCacheRev = new ObjectMap<>();
+    private static final arc.struct.ObjectSet<Building> relaxWork = new arc.struct.ObjectSet<>();
+    private static final arc.struct.ObjectSet<Building> relaxTmp = new arc.struct.ObjectSet<>();
+
+    private static boolean relayAllowed(SignalRelay.SignalRelayBuild rb) {
+        if (filterRelaysBySet) return allowedRelays != null && allowedRelays.contains(rb);
+        return rb.active;
+    }
+
+    /** 判定中继器是否从根发射机（供电信号源或在轨卫星）有根可达且入站信号大于转发阈值（每队每 tick/拓扑版本缓存一次） */
+    public static boolean isRelayRooted(SignalRelay.SignalRelayBuild rb) {
+        if (rb == null || !rb.isValid() || !rb.enabled || rb.power == null || rb.power.status <= 0.001f) return false;
+        if (rb.selectedSource == null || rb.selectedSource.isEmpty()) return false;
+        Team team = rb.team;
+        if (team == null) return false;
+        arc.struct.ObjectSet<Building> rooted = ensureRootedRelays(team);
+        return rooted.contains(rb);
+    }
+
+    private static arc.struct.ObjectSet<Building> ensureRootedRelays(Team team) {
+        long tickKey = Float.floatToRawIntBits(Time.time);
+        int rev = topologyRevision();
+        arc.struct.ObjectSet<Building> cached = rootedRelayCache.get(team);
+        Long prevTick = rootedCacheTick.get(team);
+        Integer prevRev = rootedCacheRev.get(team);
+        if (cached != null && prevTick != null && prevTick == tickKey && prevRev != null && prevRev == rev) {
+            return cached;
+        }
+        if (cached == null) {
+            cached = new arc.struct.ObjectSet<>();
+            rootedRelayCache.put(team, cached);
+        }
+        cached.clear();
+        Seq<SignalRelay.SignalRelayBuild> relays = SignalRelay.allRelays(team);
+        if (relays.size == 0) {
+            rootedCacheTick.put(team, tickKey);
+            rootedCacheRev.put(team, rev);
+            return cached;
+        }
+        relaxWork.clear();
+        // 迭代松弛：第 0 轮仅以信号源 + 卫星为发射体；每轮把所有入站 SINR > 阈值的未激活中继加入下一轮
+        boolean prevFilter = filterRelaysBySet;
+        arc.struct.ObjectSet<Building> prevAllowed = allowedRelays;
+        filterRelaysBySet = true;
+        allowedRelays = relaxWork;
+        try {
+            int maxIters = relays.size + 1;
+            for (int iter = 0; iter < maxIters; iter++) {
+                relaxTmp.clear();
+                for (int i = 0; i < relays.size; i++) {
+                    SignalRelay.SignalRelayBuild r = relays.get(i);
+                    if (relaxWork.contains(r)) continue;
+                    if (!r.enabled || r.power == null || r.power.status <= 0.001f) continue;
+                    String code = r.selectedSource;
+                    if (code == null || code.isEmpty()) continue;
+                    float g = groundEffAt(team, code, r.x, r.y, r);
+                    float s = SatelliteManager.satelliteStrengthAt(team, code, r.x, r.y);
+                    float combined = (float) Math.sqrt((double) g * g + (double) s * s);
+                    if (combined > SignalRelay.FORWARD_THRESHOLD) {
+                        relaxTmp.add(r);
+                    }
+                }
+                if (relaxTmp.isEmpty()) break;
+                for (Building b : relaxTmp) {
+                    relaxWork.add(b);
+                }
+            }
+        } finally {
+            filterRelaysBySet = prevFilter;
+            allowedRelays = prevAllowed;
+        }
+        cached.addAll(relaxWork);
+        relaxWork.clear();
+        relaxTmp.clear();
+        rootedCacheTick.put(team, tickKey);
+        rootedCacheRev.put(team, rev);
+        return cached;
     }
 
     // —— 卫星上行门控 & 18 秒通信星应急维持窗口（Phase 2B） ——
@@ -152,6 +244,9 @@ public class SignalChannel {
         hadSourceSeen.clear();
         uplinkGraceUntil.clear();
         liveSrcCache.clear();
+        rootedRelayCache.clear();
+        rootedCacheTick.clear();
+        rootedCacheRev.clear();
     }
 
     /** 显式记录某编码存在过活源（供单测或刚发射入轨时标记） */
@@ -165,6 +260,33 @@ public class SignalChannel {
         seen.put(code, Boolean.TRUE);
         ObjectMap<String, Float> g = uplinkGraceUntil.get(team);
         if (g != null) g.remove(code);
+    }
+
+    /** 地面信号源失联/被拆/换队/改名时调用：若该编码已无其他活源且仍有通信星在轨，立即锁定 18 秒应急维持截止时刻 */
+    public static void onSourceLost(Team team, String oldCode) {
+        onSourceLost(team, oldCode, Time.time);
+    }
+
+    /** 可传入显式时间戳的重载 */
+    public static void onSourceLost(Team team, String oldCode, float now) {
+        if (team == null || oldCode == null || oldCode.isEmpty()) return;
+        invalidateLiveSources();
+        if (hasLiveSource(team, oldCode)) return;
+        ObjectMap<String, Boolean> seen = hadSourceSeen.get(team);
+        if (seen == null || !Boolean.TRUE.equals(seen.get(oldCode))) return;
+        if (!SatelliteManager.hasLiveCommSat(team, oldCode)) {
+            ObjectMap<String, Float> g = uplinkGraceUntil.get(team);
+            if (g != null) g.remove(oldCode);
+            return;
+        }
+        ObjectMap<String, Float> gMap = uplinkGraceUntil.get(team);
+        if (gMap == null) {
+            gMap = new ObjectMap<>();
+            uplinkGraceUntil.put(team, gMap);
+        }
+        if (gMap.get(oldCode) == null) {
+            gMap.put(oldCode, now + UPLINK_GRACE_TICKS);
+        }
     }
 
     /**
@@ -278,16 +400,22 @@ public class SignalChannel {
             if (outJam != null && outJam.length > 0) outJam[0] = 0f;
             return 0f;
         }
-        int ch = channelForCode(team, code);
-        float jam = (ch >= 1 && ch <= SignalJammer.CHANNEL_MAX) ? jammerAt(ch, wx, wy) : 0f;
-        if (outJam != null && outJam.length > 0) outJam[0] = jam;
         usableAll(team, wx, wy, codeProbeEff, codeProbeSrc, null, codeProbeCode, code);
-        if (ch >= 1 && ch <= SignalJammer.CHANNEL_MAX) {
-            return codeProbeEff[ch];
-        }
+        int bestCh = -1;
         float best = 0f;
+        int jammedCh = -1;
         for (int c = 1; c <= SignalJammer.CHANNEL_MAX; c++) {
-            if (codeProbeEff[c] > best) best = codeProbeEff[c];
+            if (codeProbeEff[c] > best) {
+                best = codeProbeEff[c];
+                bestCh = c;
+            }
+            if (jammedCh < 0 && lastUsableJammedCh[c]) {
+                jammedCh = c;
+            }
+        }
+        if (outJam != null && outJam.length > 0) {
+            int reportCh = bestCh >= 1 ? bestCh : (jammedCh >= 1 ? jammedCh : channelForCode(team, code));
+            outJam[0] = (reportCh >= 1 && reportCh <= SignalJammer.CHANNEL_MAX) ? jamA[reportCh] : 0f;
         }
         return best;
     }
@@ -299,6 +427,14 @@ public class SignalChannel {
     /** 每信道最强身份对应的编码（"S"+编码 身份的第一个字符是 'S'；未绑定中继的 "R<pos>" 身份为 null） */
     private static final String[] bestCodeA = new String[SignalJammer.CHANNEL_MAX + 1];
     private static final float[] otherA = new float[SignalJammer.CHANNEL_MAX + 1];
+    // 全局视图同码多源聚合表（每信道最多 32 个独立身份，避免 S_A → S_B → R_A 遍历顺序产生虚假自干扰）
+    private static final int ID_CAP = 32;
+    private static final float[] totalA = new float[SignalJammer.CHANNEL_MAX + 1];
+    private static final int[] idCountA = new int[SignalJammer.CHANNEL_MAX + 1];
+    private static final String[][] idKeysA = new String[SignalJammer.CHANNEL_MAX + 1][ID_CAP];
+    private static final float[][] idMaxA = new float[SignalJammer.CHANNEL_MAX + 1][ID_CAP];
+    private static final float[][] idSumA = new float[SignalJammer.CHANNEL_MAX + 1][ID_CAP];
+    private static final Building[][] idSrcA = new Building[SignalJammer.CHANNEL_MAX + 1][ID_CAP];
     private static final float[] aciA = new float[SignalJammer.CHANNEL_MAX + 1];
     private static final float[] jamA = new float[SignalJammer.CHANNEL_MAX + 1];
     /** 指定编码视图：该编码在本信道的最强功率 / 其余全部身份的功率和 / 该编码最强那一台的建筑 */
@@ -498,21 +634,41 @@ public class SignalChannel {
         if (ch < SignalJammer.CHANNEL_MAX) aciA[ch + 1] += s * acir(1);
         if (ch > 2) aciA[ch - 2] += s * acir(2);
         if (ch < SignalJammer.CHANNEL_MAX - 1) aciA[ch + 2] += s * acir(2);
-        // 本信道：同身份取最强不互扰，不同身份计 CCI
-        if (id.equals(bestIdA[ch])) {
-            if (s > bestA[ch]) {
-                bestA[ch] = s;
-                bestSrcA[ch] = src;
-                bestCodeA[ch] = codeOfId(id);
+        // 全局视图：按身份聚合 max 与 sum（遍历结束后再用 totalA - sum(winner) 精确得到 CCI，消除虚假自干扰）
+        totalA[ch] += s;
+        if (viewId == null) {
+            int n = idCountA[ch];
+            int found = -1;
+            for (int k = 0; k < n; k++) {
+                if (id.equals(idKeysA[ch][k])) {
+                    found = k;
+                    break;
+                }
             }
-        } else if (s > bestA[ch]) {
-            otherA[ch] += bestA[ch];
-            bestA[ch] = s;
-            bestIdA[ch] = id;
-            bestSrcA[ch] = src;
-            bestCodeA[ch] = codeOfId(id);
-        } else {
-            otherA[ch] += s;
+            if (found >= 0) {
+                idSumA[ch][found] += s;
+                if (s > idMaxA[ch][found]) {
+                    idMaxA[ch][found] = s;
+                    idSrcA[ch][found] = src;
+                }
+            } else if (n < ID_CAP) {
+                idKeysA[ch][n] = id;
+                idMaxA[ch][n] = s;
+                idSumA[ch][n] = s;
+                idSrcA[ch][n] = src;
+                idCountA[ch] = n + 1;
+            } else {
+                // 超出槽位上限的极罕见场景回退到旧的单趟语义
+                if (s > bestA[ch]) {
+                    otherA[ch] += bestA[ch];
+                    bestA[ch] = s;
+                    bestIdA[ch] = id;
+                    bestSrcA[ch] = src;
+                    bestCodeA[ch] = codeOfId(id);
+                } else {
+                    otherA[ch] += s;
+                }
+            }
         }
         // 指定编码视图：本编码取最强（同码多台视为同一路信号），其余身份（含当前最强那一路）
         // 全部计入该编码面对的 CCI——这样显示出的强度就是该编码在该点真实可用的强度
@@ -581,7 +737,7 @@ public class SignalChannel {
                 if (!hasUplink(team, r.code)) continue;
                 int rc = r.channel;
                 if (rc < 1 || rc > SignalJammer.CHANNEL_MAX) continue;
-                float e = silicon.util.SatelliteManager.satelliteEffAt(r, wx, wy);
+                float e = silicon.util.SatelliteManager.satelliteEffAt(r, wx, wy, jamA[rc]);
                 if (e > 0f) {
                     usableSatSq[rc] += e * e;
                 } else if (jamA[rc] > 0f && silicon.util.SatelliteManager.satelliteRawAt(r, wx, wy) > NOISE_FLOOR) {
@@ -595,7 +751,7 @@ public class SignalChannel {
                 if (rc < 1 || rc > SignalJammer.CHANNEL_MAX) continue;
                 if (r.code == null || codeOut[rc] == null || !codeOut[rc].equals(r.code)) continue;
                 if (!hasUplink(team, r.code)) continue; // 上行门控（含 18s 应急维持窗口）
-                float e = silicon.util.SatelliteManager.satelliteEffAt(r, wx, wy);
+                float e = silicon.util.SatelliteManager.satelliteEffAt(r, wx, wy, jamA[rc]);
                 if (e > 0f) {
                     usableSatSq[rc] += e * e;
                 } else if (jamA[rc] > 0f && silicon.util.SatelliteManager.satelliteRawAt(r, wx, wy) > NOISE_FLOOR) {
@@ -610,7 +766,7 @@ public class SignalChannel {
                 s = silicon.util.SatelliteManager.stackEff(usableSatSq[ch]);
             } else {
                 usableSatCode[0] = null;
-                s = silicon.util.SatelliteManager.bestSatelliteAt(team, wx, wy, usableSatCode, ch);
+                s = silicon.util.SatelliteManager.bestSatelliteAt(team, wx, wy, usableSatCode, ch, jamA);
                 if (s > 0f) {
                     codeOut[ch] = usableSatCode[0]; // 只有卫星：归属该信道最强卫星编码（未绑定 = null）
                 } else if (!lastUsableJammedCh[ch] && jamA[ch] > 0f && effOut[ch] <= 0f) {
@@ -659,6 +815,12 @@ public class SignalChannel {
      */
     public static void effectiveAll(Team team, float wx, float wy, float[] effOut, Building[] srcOut,
                                     float[] intOut, String[] codeOut, String viewCode) {
+        effectiveAll(team, wx, wy, effOut, srcOut, intOut, codeOut, viewCode, null);
+    }
+
+    /** 同上，支持排除指定建筑（中继器测自身入站强度时避免计入自身） */
+    public static void effectiveAll(Team team, float wx, float wy, float[] effOut, Building[] srcOut,
+                                    float[] intOut, String[] codeOut, String viewCode, Building exclude) {
         String viewId = (viewCode == null || viewCode.isEmpty()) ? null : "S" + viewCode;
         for (int ch = 1; ch <= SignalJammer.CHANNEL_MAX; ch++) {
             bestA[ch] = 0f;
@@ -666,6 +828,8 @@ public class SignalChannel {
             bestIdA[ch] = null;
             bestCodeA[ch] = null;
             otherA[ch] = 0f;
+            totalA[ch] = 0f;
+            idCountA[ch] = 0;
             aciA[ch] = 0f;
             jamA[ch] = 0f;
             viewA[ch] = 0f;
@@ -677,6 +841,7 @@ public class SignalChannel {
         Seq<SignalSource.SignalSourceBuild> srcs = useCulled ? overlaySources : SignalSource.allSources(team);
         for (int idx = 0; idx < srcs.size; idx++) {
             SignalSource.SignalSourceBuild sb = srcs.get(idx);
+            if (sb == exclude) continue;
             float s = sb.strengthAt(wx, wy);
             if (s <= 0f) continue;
             addSource(sb.channel, s, sb.signal.id, sb, viewId);
@@ -685,7 +850,7 @@ public class SignalChannel {
         Seq<SignalRelay.SignalRelayBuild> relays = useCulled ? overlayRelays : SignalRelay.allRelays(team);
         for (int idx = 0; idx < relays.size; idx++) {
             SignalRelay.SignalRelayBuild rb = relays.get(idx);
-            if (!rb.active) continue;
+            if (rb == exclude || !relayAllowed(rb)) continue;
             float s = rb.strengthAt(wx, wy);
             if (s <= 0f) continue;
             // 身份串走缓存（见 SignalRelayBuild.cacheId / Signal.id）：热路径每格都要取，不能现拼
@@ -704,15 +869,46 @@ public class SignalChannel {
         // 每信道有效信号 = 信号功率 × 质量因子(SINR)：干扰压信噪比，不从幅度扣功率
         for (int ch = 1; ch <= SignalJammer.CHANNEL_MAX; ch++) {
             boolean byCode = viewId != null;
+            if (!byCode && idCountA[ch] > 0) {
+                int n = idCountA[ch];
+                int win = 0;
+                float winMax = idMaxA[ch][0];
+                for (int k = 1; k < n; k++) {
+                    if (idMaxA[ch][k] > winMax) {
+                        winMax = idMaxA[ch][k];
+                        win = k;
+                    }
+                }
+                if (winMax >= bestA[ch]) {
+                    bestA[ch] = winMax;
+                    bestIdA[ch] = idKeysA[ch][win];
+                    bestSrcA[ch] = idSrcA[ch][win];
+                    bestCodeA[ch] = codeOfId(bestIdA[ch]);
+                    otherA[ch] = Math.max(0f, totalA[ch] - idSumA[ch][win]);
+                } else {
+                    // 溢出槽位胜出：其余槽位总和计入 CCI
+                    otherA[ch] = Math.max(0f, totalA[ch] - bestA[ch]);
+                }
+                // 释放临时引用防泄漏
+                for (int k = 0; k < n; k++) {
+                    idKeysA[ch][k] = null;
+                    idSrcA[ch][k] = null;
+                }
+            }
             float sig = byCode ? viewA[ch] : bestA[ch];
             float baseI = NOISE_FLOOR + (byCode ? viewOtherA[ch] : otherA[ch]) + aciA[ch];
             float i = baseI + jamA[ch];
             effOut[ch] = sig * sinrQuality(sig, i);
             groundJammedCh[ch] = sig > 0f && effOut[ch] <= 0f && jamA[ch] > 0f
                     && sig * sinrQuality(sig, baseI) > 0f;
-            srcOut[ch] = byCode ? viewSrcA[ch] : bestSrcA[ch];
+            if (!byCode && effOut[ch] <= 0f) {
+                srcOut[ch] = null;
+                if (codeOut != null) codeOut[ch] = null;
+            } else {
+                srcOut[ch] = byCode ? viewSrcA[ch] : bestSrcA[ch];
+                if (codeOut != null) codeOut[ch] = byCode ? viewCode : bestCodeA[ch];
+            }
             if (intOut != null) intOut[ch] = i;
-            if (codeOut != null) codeOut[ch] = byCode ? viewCode : bestCodeA[ch];
         }
     }
 }
