@@ -1076,13 +1076,20 @@ public class ItemTransferHub extends Block {
                 collectNetworkBuildings((ItemTransferHubBuild) other, coveredByHubs);
             }
 
-            // ② 非中枢建筑：只连「已选中枢网络之外」的，同样就近；
-            //    容量裁决在 Integer 处理器内（满员静默跳过）
+            // ② 非中枢建筑：只连「已选中枢网络之外」的，同样就近；达到容量上限立即停止避免发无效配置包
+            int remaining = hubBlock.maxConnections - links.size;
             for (Building other : cands) {
+                if (remaining <= 0 || links.size >= hubBlock.maxConnections) break;
                 if (other instanceof ItemTransferHubBuild || hasAnyLink(other.pos())) continue;
                 if (coveredByHubs.contains(other)) continue;
                 if (!autoConnectTargetValid(this, other)) continue;
+                int before = links.size;
                 configure(other.pos());
+                if (links.size > before) {
+                    remaining = hubBlock.maxConnections - links.size;
+                } else {
+                    remaining--;
+                }
             }
         }
 
