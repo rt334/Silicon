@@ -21,7 +21,9 @@ jobs:
   # ① 引导：PR 打开/同步/重开/就绪时，用 GH_PAT 代发 /review 触发真实审查
   # GITHUB_TOKEN 发的评论不会触发 issue_comment（GitHub 安全机制），必须 GH_PAT
   bootstrap:
-    if: github.event_name == 'pull_request_target'
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association)
     runs-on: ubuntu-latest
     steps:
       - name: Ask robin to review
@@ -35,12 +37,11 @@ jobs:
             echo "::warning::GH_PAT 未配置，无法自动触发审查。请在 仓库 Settings → Secrets 配置 GH_PAT（repo 权限 PAT）后重跑，或手动评论 /robin。"
             exit 0
           fi
-          # 去重：已存在 bot 的 /review 则跳过，避免对同一 PR 刷屏
-          # synchronize 场景下若需每次推送都自动审，可去掉此检查或改为按 head_sha 区分
-          existing=$(gh api "repos/$REPO/issues/$NUMBER/comments" \
-            --jq '[.[]|select(.user.login=="github-actions[bot]" and (.body|startswith("/review")))]|length')
+          # 去重：使用分页 API 匹配专属隐藏标记（兼容 GH_PAT 以个人账号发评的身份）
+          existing=$(gh api --paginate "repos/$REPO/issues/$NUMBER/comments" \
+            --jq '[.[]|select(.body|contains("<!-- robin-bootstrap -->"))]|length')
           if [ "$existing" -eq 0 ]; then
-            gh pr comment "$NUMBER" --repo "$REPO" --body "/review"
+            gh pr comment "$NUMBER" --repo "$REPO" --body $'/review\n\n<!-- robin-bootstrap -->'
             echo "Posted /review via GH_PAT (event=$EVENT)"
           else
             echo "Bootstrap /review already present ($existing), skip auto (use /robin to force)"
@@ -78,7 +79,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Robin review
-        uses: antongulin/robin@v2.7.2
+        uses: antongulin/robin@f95d68722a65995f5f1b62c04afdec4dcec5c2b8 # v2.7.2
         with:
           github-token: ${{ github.token }}
           llm-api-key: ${{ secrets.LLM_API_KEY }}
