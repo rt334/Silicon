@@ -76,9 +76,14 @@ public class SignalSource extends Block {
             // tileConfig 双向通道同队客户端可发包:必须校验格式(4 位大写字母/数字, 统一走 Signal.isValidCode),
             // 否则超长/任意字符串会进入 SignalOverlay 颜色缓存与各处 UI
             if (!Signal.isValidCode(value)) return;
+            String oldCode = b.signal == null ? null : b.signal.name;
             b.signal = new Signal(value);
             // 客机编码经 tileConfig 到位会改变上行门控判定（placed 时 signal 还是 null，缓存可能已记 false）
             SignalChannel.invalidateLiveSources();
+            if (oldCode != null && !oldCode.equals(value)) {
+                SignalChannel.onSourceLost(b.team, oldCode);
+            }
+            SignalChannel.markSourceSeen(b.team, value);
             SignalChannel.bumpRevision();
         });
         // 信道（1~5）
@@ -281,6 +286,7 @@ public class SignalSource extends Block {
             // 服务器端生成唯一信号；客户端等待 tileConfig 同步（按队定向,不向敌队广播）
             if (Vars.net.client()) return;
             signal = new Signal(generateUniqueName());
+            SignalChannel.markSourceSeen(team, signal.name);
             if (Vars.net.server()) {
                 silicon.util.NetSync.sendTeamConfig(this, signal.name);
             }
@@ -305,18 +311,30 @@ public class SignalSource extends Block {
             // onRemoved() 在建筑离开 Groups.build 之前调用：先把自己从缓存里摘掉并置 removed 标记，
             // 这样即使拆除瞬间有代码触发缓存重建，死源也不会回流（rebuildCache 里还会再挡一次）
             removed = true;
+            String lostCode = signal == null ? null : signal.name;
             for (Seq<SignalSourceBuild> list : sourceCache.values()) {
                 list.remove(this, true);
             }
             markDirty();
+            if (lostCode != null) {
+                SignalChannel.onSourceLost(team, lostCode);
+            }
         }
 
         @Override
         public void changeTeam(Team next) {
+            Team prevTeam = team;
+            String code = signal == null ? null : signal.name;
             super.changeTeam(next);
             // 夺取/换队：旧队的 (team, code) 缓存必须失效，否则旧队中继器/卫星
             // 依据残留缓存继续广播一个已不属于它的编码，直到下一次增删源才纠正
             markDirty();
+            if (prevTeam != next && code != null) {
+                SignalChannel.onSourceLost(prevTeam, code);
+            }
+            if (code != null) {
+                SignalChannel.markSourceSeen(team, code);
+            }
             if (Vars.net != null && Vars.net.server()) {
                 if (signal != null) {
                     silicon.util.NetSync.sendTeamConfig(this, signal.name);
@@ -470,6 +488,9 @@ public class SignalSource extends Block {
             String name = read.str();
             // 存档里的编码同样校验（旧档/损坏档里的畸形串不进入缓存与 UI）
             signal = Signal.isValidCode(name) ? new Signal(name) : null;
+            if (signal != null) {
+                SignalChannel.markSourceSeen(team, signal.name);
+            }
             if (revision >= 1) {
                 // 越界信道会被 addSource 的守卫直接丢弃（该源永不发射），而占用计数按 sb.channel == ch
                 // 也数不到它——静默失效且不可诊断。读档时夹取到合法范围（与 configure 同口径）；

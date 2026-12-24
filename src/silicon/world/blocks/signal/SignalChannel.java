@@ -262,6 +262,33 @@ public class SignalChannel {
         if (g != null) g.remove(code);
     }
 
+    /** 地面信号源失联/被拆/换队/改名时调用：若该编码已无其他活源且仍有通信星在轨，立即锁定 18 秒应急维持截止时刻 */
+    public static void onSourceLost(Team team, String oldCode) {
+        onSourceLost(team, oldCode, Time.time);
+    }
+
+    /** 可传入显式时间戳的重载 */
+    public static void onSourceLost(Team team, String oldCode, float now) {
+        if (team == null || oldCode == null || oldCode.isEmpty()) return;
+        invalidateLiveSources();
+        if (hasLiveSource(team, oldCode)) return;
+        ObjectMap<String, Boolean> seen = hadSourceSeen.get(team);
+        if (seen == null || !Boolean.TRUE.equals(seen.get(oldCode))) return;
+        if (!SatelliteManager.hasLiveCommSat(team, oldCode)) {
+            ObjectMap<String, Float> g = uplinkGraceUntil.get(team);
+            if (g != null) g.remove(oldCode);
+            return;
+        }
+        ObjectMap<String, Float> gMap = uplinkGraceUntil.get(team);
+        if (gMap == null) {
+            gMap = new ObjectMap<>();
+            uplinkGraceUntil.put(team, gMap);
+        }
+        if (gMap.get(oldCode) == null) {
+            gMap.put(oldCode, now + UPLINK_GRACE_TICKS);
+        }
+    }
+
     /**
      * 指定编码当前是否存在本队存活的地面信号源（删除最后一个该编码源 → false）。
      */
