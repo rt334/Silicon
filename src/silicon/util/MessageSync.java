@@ -65,14 +65,14 @@ public class MessageSync implements MessageSystem.Listener {
     private static final int MAX_CLIENT_TITLE_LEN = 256;
     private static final int MAX_CLIENT_CONTENT_LEN = 1024;
     private static final int MAX_CLIENT_KEY_LEN = 128;
-    private static final float CLIENT_RATE_WINDOW = 2f * 60f; // 2 秒窗口（tick）
+    private static final long CLIENT_RATE_WINDOW_MS = 2000L; // 2 秒窗口（挂钟毫秒，不受暂停时 Time.time 冻结影响）
     private static final int MAX_CLIENT_ADDS_PER_WINDOW = 6;
     private static final int MAX_CLIENT_UPDATES_PER_WINDOW = 20;
 
     private static final ObjectMap<String, ClientRate> clientRates = new ObjectMap<>();
 
     private static final class ClientRate {
-        float windowStart;
+        long windowStart;
         int adds;
         int updates;
     }
@@ -233,12 +233,12 @@ public class MessageSync implements MessageSystem.Listener {
         if (key == null) key = String.valueOf(player.id);
         if (clientRates.size > 256) clientRates.clear();
         ClientRate rate = clientRates.get(key);
-        float now = Time.time;
+        long now = Time.millis();
         if (rate == null) {
             rate = new ClientRate();
             rate.windowStart = now;
             clientRates.put(key, rate);
-        } else if (now - rate.windowStart >= CLIENT_RATE_WINDOW || now < rate.windowStart) {
+        } else if (now - rate.windowStart >= CLIENT_RATE_WINDOW_MS || now < rate.windowStart) {
             rate.windowStart = now;
             rate.adds = 0;
             rate.updates = 0;

@@ -319,10 +319,10 @@ public class SatelliteConsole extends Block {
         private int hubCount = 0;
         private int consoleCount = 0;
         private boolean consoleInRange = false;
-        /** 上次收到 sat-launch 请求的时间（tick；速率限制用，不落存档） */
-        public float lastLaunchRequest = Float.NEGATIVE_INFINITY;
-        /** 上次收到 sat-retire 请求的时间（tick；与发射同一套限流，挡客机重放） */
-        public float lastRetireRequest = Float.NEGATIVE_INFINITY;
+        /** 上次收到 sat-launch 请求的时间（Time.millis() 毫秒；速率限制用，不落存档；用挂钟时间避免暂停时 Time.time 冻结） */
+        public long lastLaunchRequest = Long.MIN_VALUE;
+        /** 上次收到 sat-retire 请求的时间（Time.millis() 毫秒；与发射同一套限流，挡客机重放） */
+        public long lastRetireRequest = Long.MIN_VALUE;
         /** 发射瞬间控制台顶部天线发出的轨道上行脉冲计时（纯视觉，不落存档） */
         public float uplinkPulse = -1f;
         /** 悬停/选中时节流刷新绑定中枢的时间戳（tick） */

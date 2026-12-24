@@ -14,7 +14,7 @@ import arc.scene.style.TextureRegionDrawable;
 import arc.scene.ui.ScrollPane;
 import arc.scene.ui.TextButton;
 import arc.scene.ui.TextField;
-import arc.struct.ObjectFloatMap;
+import arc.struct.ObjectMap;
 import arc.util.Time;
 import mindustry.core.GameState;
 import mindustry.game.EventType;
@@ -86,8 +86,11 @@ public class Silicon extends Mod {
     /** sat-launch 速率限制（tick）：同一控制台两次请求的最小间隔，挡客户端重放刷扫描。
      *  单位是 tick 而非秒（与 {@code Time.time} 的量纲一致），30 tick ≈ 0.5 秒。 */
     public static final int LAUNCH_REQUEST_COOLDOWN_TICKS = 30;
-    /** 服务端自定义包按玩家限流表（key = uuid + "|" + channel → 上次受理的 Time.time） */
-    private static final ObjectFloatMap<String> serverPacketCooldowns = new ObjectFloatMap<>();
+    /** 同上，换算为毫秒（限流改用挂钟时间 Time.millis()，不受暂停冻结 Time.time 影响） */
+    public static final long LAUNCH_REQUEST_COOLDOWN_MS = (long) (LAUNCH_REQUEST_COOLDOWN_TICKS * 1000f / 60f);
+    /** 服务端自定义包按玩家限流表（key = uuid + "|" + channel → 上次受理的 Time.millis()；
+     *  必须用挂钟时间：游戏暂停时 Time.time 冻结，用它限流会让暂停后的“取消暂停”包永远被判过频而丢弃） */
+    private static final ObjectMap<String, Long> serverPacketCooldowns = new ObjectMap<>();
     private static final int MAX_PAUSE_WHITELIST = 128;
     private static final int MAX_PAUSE_NAME_LEN = 64;
 
@@ -104,9 +107,10 @@ public class Silicon extends Mod {
         String id = p.uuid();
         if (id == null || id.isEmpty()) id = String.valueOf(p.id);
         String key = id + "|" + channel;
-        float now = Time.time;
-        float last = serverPacketCooldowns.get(key, Float.NEGATIVE_INFINITY);
-        if (now >= last && now - last < cooldownTicks) {
+        long now = Time.millis();
+        long cooldownMs = (long) Math.max(1f, cooldownTicks * 1000f / 60f);
+        Long last = serverPacketCooldowns.get(key);
+        if (last != null && now >= last && now - last < cooldownMs) {
             return false;
         }
         serverPacketCooldowns.put(key, now);
@@ -240,11 +244,12 @@ public class Silicon extends Mod {
                 // 这里按控制台限流（合法双击本来也会因 produced 已清空而失败，限流只挡重放）。
                 // 限流必须与"真实失败"用不同回包：都回 "fail" 会让合法双击的第二次弹「发射失败」，
                 // 把"点太快"误导成"配置有问题"。
-                if (Time.time >= cb.lastLaunchRequest && Time.time - cb.lastLaunchRequest < LAUNCH_REQUEST_COOLDOWN_TICKS) {
+                long launchNow = Time.millis();
+                if (launchNow >= cb.lastLaunchRequest && launchNow - cb.lastLaunchRequest < LAUNCH_REQUEST_COOLDOWN_MS) {
                     Call.clientPacketReliable(p.con, "sat-result", "busy");
                     return;
                 }
-                cb.lastLaunchRequest = Time.time;
+                cb.lastLaunchRequest = launchNow;
                 if (cb.team != p.team()) {
                     // 只能操作本队控制台;越权请求回笼统 fail(细节只进日志,不向可疑客户端透露原因)
                     SiliconLog.info("sat-launch: team mismatch from " + p.name);
@@ -422,8 +427,9 @@ public class Silicon extends Mod {
                     return;
                 }
                 if (cb.team != p.team() || !cb.enabled) return;
-                if (Time.time >= cb.lastRetireRequest && Time.time - cb.lastRetireRequest < LAUNCH_REQUEST_COOLDOWN_TICKS) return;
-                cb.lastRetireRequest = Time.time;
+                long retireNow = Time.millis();
+                if (retireNow >= cb.lastRetireRequest && retireNow - cb.lastRetireRequest < LAUNCH_REQUEST_COOLDOWN_MS) return;
+                cb.lastRetireRequest = retireNow;
                 int unitId = Integer.parseInt(parts[1].trim());
                 mindustry.gen.Unit su = mindustry.gen.Groups.unit.getByID(unitId);
                 if (su == null || su.team != p.team()) return;
