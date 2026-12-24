@@ -976,7 +976,6 @@ public class SatelliteConsoleDialog extends BaseDialog {
                 top.add(search).width(140f).height(30f).padRight(4f);
 
                 top.button(Core.bundle.get("block.silicon-satellite-console.signal.clear"), Styles.cleart, () -> {
-                    console.selectedSignal = null;
                     console.configure("");
                     if (srcGridTable != null) rebuildSourceButtons(srcGridTable, search.getText().trim());
                 }).size(58f, 30f);
@@ -1515,8 +1514,11 @@ public class SatelliteConsoleDialog extends BaseDialog {
         boolean any = false;
         int count = 0;
         int perRow = 4;
+        arc.struct.ObjectSet<String> seen = new arc.struct.ObjectSet<>();
         for (SignalSource.SignalSourceBuild sb : srcs) {
-            String code = sb.signal == null ? "----" : sb.signal.name;
+            if (sb.signal == null) continue;
+            String code = sb.signal.name;
+            if (!seen.add(code)) continue;
             if (!filter.isEmpty() && !SatelliteConsole.fuzzyMatch(code, filter)) continue;
             any = true;
             String label = code + " [#7c8ea3]C" + sb.channel + "[]";
@@ -1524,7 +1526,6 @@ public class SatelliteConsoleDialog extends BaseDialog {
             btn.getLabel().setFontScale(0.88f);
             btn.setChecked(code.equals(console.selectedSignal));
             btn.clicked(() -> {
-                console.selectedSignal = code;
                 console.configure(code);
                 console.refreshBinding();
                 updateOrbitButtons();

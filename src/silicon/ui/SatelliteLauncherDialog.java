@@ -330,7 +330,6 @@ public class SatelliteLauncherDialog extends BaseDialog {
                         TextButton btn = buildPayloadCardButton(type);
                         btn.setChecked(launcher.selectedType == type);
                         btn.clicked(() -> {
-                            launcher.selectedType = type;
                             launcher.configure(type);
                             rebuildMaterialRows();
                         });

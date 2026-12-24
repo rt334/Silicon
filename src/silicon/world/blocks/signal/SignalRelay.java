@@ -353,7 +353,8 @@ public class SignalRelay extends Block {
             arc.struct.ObjectSet<String> seen = new arc.struct.ObjectSet<>();
             int perRow = 4, count = 0;
             for (SignalSource.SignalSourceBuild sb : srcs) {
-                String code = sb.signal == null ? "----" : sb.signal.name;
+                if (sb.signal == null) continue;
+                String code = sb.signal.name;
                 if (!seen.add(code)) continue;
                 if (!filter.isEmpty() && !fuzzyMatch(code, filter)) continue;
                 any = true;
@@ -381,7 +382,8 @@ public class SignalRelay extends Block {
             Seq<SignalSource.SignalSourceBuild> srcs = SignalSource.allSources(team);
             sb.append(srcs.size).append(':');
             for (SignalSource.SignalSourceBuild s : srcs) {
-                String code = s.signal == null ? "----" : s.signal.name;
+                if (s.signal == null) continue;
+                String code = s.signal.name;
                 boolean reach = inboundCombinedAt(team, code, x, y, this) > FORWARD_THRESHOLD;
                 sb.append(code).append('#').append(s.channel).append(reach ? '+' : '-').append(',');
             }

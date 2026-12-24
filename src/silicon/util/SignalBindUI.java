@@ -83,7 +83,8 @@ public class SignalBindUI {
         sb.append(srcs.size).append(':');
         for (int i = 0; i < srcs.size; i++) {
             SignalSource.SignalSourceBuild s = srcs.get(i);
-            sb.append(s.signal == null ? "----" : s.signal.name).append('#').append(s.channel).append(',');
+            if (s.signal == null) continue;
+            sb.append(s.signal.name).append('#').append(s.channel).append(',');
         }
         return sb.toString();
     }
@@ -108,7 +109,8 @@ public class SignalBindUI {
         ObjectSet<String> seen = new ObjectSet<>();
         int count = 0;
         for (SignalSource.SignalSourceBuild sb : srcs) {
-            String code = sb.signal == null ? "----" : sb.signal.name;
+            if (sb.signal == null) continue;
+            String code = sb.signal.name;
             if (!seen.add(code)) continue;
             if (!filter.isEmpty() && !SatelliteConsole.fuzzyMatch(code, filter)) continue;
             any = true;

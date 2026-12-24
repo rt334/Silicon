@@ -1158,18 +1158,12 @@ public class AsatInterceptor extends Turret {
                                 Core.bundle.get(priorityShortKey(mode)), mindustry.ui.Styles.flatTogglet);
                         pb.getLabel().setFontScale(0.84f);
                         pb.update(() -> pb.setChecked(targetPriority == mode));
-                        pb.clicked(() -> {
-                            targetPriority = mode;
-                            configure(Integer.valueOf(mode));
-                        });
+                        pb.clicked(() -> configure(Integer.valueOf(mode)));
                         prioRow.add(pb).height(28f).pad(1.5f).minWidth(52f);
                     }
                 }).padTop(3f).padBottom(3f).row();
                 // 信号绑定：必须与定位器绑定同一编码才有情报
-                SignalBindUI.build(t, team, () -> selectedSignal, code -> {
-                    selectedSignal = code;
-                    configure(code == null ? "" : code);
-                });
+                SignalBindUI.build(t, team, () -> selectedSignal, code -> configure(code == null ? "" : code));
             });
         }
 
