@@ -731,9 +731,19 @@ public class SatelliteConsole extends Block {
             showAbortToastIfLocal(team, abortCode);
         }
 
+        /** 控制台是否处于有效供电状态（无电力模块时视为供电正常） */
+        public boolean isPowered() {
+            return power == null || power.status > 0.001f;
+        }
+
+        /** 控制台是否同时满足已启用且有电 */
+        public boolean isOperational() {
+            return enabled && isPowered();
+        }
+
         /** 发射卫星：本队可点发射。若设置了目标点则按自定义走廊/悬停点入轨；权威端直接执行，纯客机发包请求 */
         public void launch() {
-            if (!enabled) {
+            if (!isOperational()) {
                 if (!Vars.headless && Vars.ui != null) {
                     Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 }
@@ -777,7 +787,7 @@ public class SatelliteConsole extends Block {
 
         /** 切换单颗 LOIC 的优先目标种类（0=常规 / 1=反防空 / 2=反星 / 3=炮塔 / 4=电力 / 5=工业 / 6=核心） */
         public void setLoicPriority(int unitId, int priority) {
-            if (!enabled) {
+            if (!isOperational()) {
                 if (!Vars.headless && Vars.ui != null) {
                     Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 }
@@ -794,7 +804,7 @@ public class SatelliteConsole extends Block {
 
         /** 批量切换本队全部 LOIC 的目标优先教范 */
         public void setAllLoicPriority(int priority) {
-            if (!enabled) {
+            if (!isOperational()) {
                 if (!Vars.headless && Vars.ui != null) {
                     Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 }
@@ -817,7 +827,7 @@ public class SatelliteConsole extends Block {
          * 并本地乐观更新（主机回执 {@code sat-loic-result} 会再覆盖一次）。
          */
         public void toggleLoic(int unitId, boolean autoFire) {
-            if (!enabled) {
+            if (!isOperational()) {
                 showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }
@@ -846,7 +856,7 @@ public class SatelliteConsole extends Block {
 
         /** 手动标定某颗 LOIC 的地面优先打击坐标（14 格半径）；权威端落盘并同步同队，客机发包请求 */
         public boolean setLoicManualGround(int unitId, float wx, float wy) {
-            if (!enabled) {
+            if (!isOperational()) {
                 showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return false;
             }
@@ -879,7 +889,7 @@ public class SatelliteConsole extends Block {
 
         /** 手动点名某颗 LOIC 优先拦截指定敌方低轨卫星；若该 LOIC 未开启对星则同步启用 */
         public boolean setLoicManualUnit(int unitId, int targetUnitId) {
-            if (!enabled) {
+            if (!isOperational()) {
                 showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return false;
             }
@@ -917,7 +927,7 @@ public class SatelliteConsole extends Block {
 
         /** 清除某颗 LOIC 的手动点名标定（恢复自由索敌） */
         public void clearLoicManualTarget(int unitId) {
-            if (!enabled) {
+            if (!isOperational()) {
                 showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }
@@ -940,7 +950,7 @@ public class SatelliteConsole extends Block {
 
         /** 一键清除本队全部在轨 LOIC 的手动点名打击标定 */
         public void clearAllLoicTargets() {
-            if (!enabled) {
+            if (!isOperational()) {
                 showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }
@@ -961,7 +971,7 @@ public class SatelliteConsole extends Block {
          * 防空一键同步：将本队空闲（或全部）定位器与反卫星拦截塔绑定到指定存活信号编码。
          */
         public void syncAirDefenseSignal(String code, boolean onlyUnbound) {
-            if (!enabled) {
+            if (!isOperational()) {
                 showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }
@@ -984,7 +994,7 @@ public class SatelliteConsole extends Block {
          * 全队反卫星拦截塔一键切换目标优先策略（0=优先LOIC / 1=残血 / 2=最近 / 3=低轨）。
          */
         public void setAllAsatPriority(int priority) {
-            if (!enabled) {
+            if (!isOperational()) {
                 showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }
@@ -1007,7 +1017,7 @@ public class SatelliteConsole extends Block {
          * @param attackSats null = 保持不变
          */
         public void setAllLoic(Boolean autoFire, Boolean attackSats) {
-            if (!enabled) {
+            if (!isOperational()) {
                 showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }
@@ -1029,7 +1039,7 @@ public class SatelliteConsole extends Block {
 
         /** 在轨重绑信号编码：将失联或需改频的在轨卫星切到另一条存活信号编码（空串=解绑） */
         public void rebindSatellite(int unitId, String newCode) {
-            if (!enabled) {
+            if (!isOperational()) {
                 showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }
@@ -1073,7 +1083,7 @@ public class SatelliteConsole extends Block {
 
         /** 执行退役：权威端直接 kill；客机发 sat-retire 交主机校验并执行 */
         public void retire(int unitId) {
-            if (!enabled) {
+            if (!isOperational()) {
                 showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;
             }

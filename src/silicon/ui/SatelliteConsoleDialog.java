@@ -319,7 +319,7 @@ public class SatelliteConsoleDialog extends BaseDialog {
         bar.table(left -> {
             left.left();
             // 在线指示灯
-            left.label(() -> console.enabled ? "[#66e38f]●[]" : "[#ff5a4a]●[]").padRight(6f);
+            left.label(() -> console.isOperational() ? "[#66e38f]●[]" : "[#ff5a4a]●[]").padRight(6f);
             left.add(Core.bundle.get("block.silicon-satellite-console.ui.header"))
                     .color(COL_CYAN).padRight(10f);
             left.label(() -> String.format(Locale.ROOT, "[#7c8ea3](%d, %d)[]",
@@ -1472,7 +1472,7 @@ public class SatelliteConsoleDialog extends BaseDialog {
     }
 
     private boolean isAllSystemsGo() {
-        if (!console.enabled) return false;
+        if (!console.isOperational()) return false;
         if (console.bindingKey() != null) return false;
         SatelliteLauncher.SatelliteLauncherBuild h = console.boundHub();
         if (h == null || !h.produced) return false;
@@ -1483,7 +1483,7 @@ public class SatelliteConsoleDialog extends BaseDialog {
 
     private String formatChecklistLine() {
         SatelliteLauncher.SatelliteLauncherBuild h = console.boundHub();
-        boolean cEnabled = console.enabled;
+        boolean cEnabled = console.isOperational();
         boolean cBind = console.bindingKey() == null && h != null;
         boolean cReady = h != null && h.produced;
         boolean cOrbit = SatelliteConsole.orbitAllowed(console.boundType(), console.selectedOrbit);

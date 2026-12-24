@@ -263,7 +263,7 @@ public class Silicon extends Mod {
                     return;
                 }
                 cb.lastLaunchRequest = launchNow;
-                if (!cb.enabled) {
+                if (!cb.isOperational()) {
                     Call.clientPacketReliable(p.con, "sat-result", "disabled");
                     return;
                 }
@@ -342,7 +342,7 @@ public class Silicon extends Mod {
                 if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb)) {
                     return;
                 }
-                if (cb.team != p.team() || !cb.enabled) return;
+                if (cb.team != p.team() || !cb.isOperational()) return;
                 int unitId = Integer.parseInt(parts[1].trim());
                 mindustry.gen.Unit su = mindustry.gen.Groups.unit.getByID(unitId);
                 if (su == null || su.team != p.team()) return;
@@ -375,7 +375,7 @@ public class Silicon extends Mod {
                 if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb)) {
                     return;
                 }
-                if (cb.team != p.team() || !cb.enabled) return;
+                if (cb.team != p.team() || !cb.isOperational()) return;
                 int unitId = Integer.parseInt(parts[1].trim());
                 mindustry.gen.Unit su = mindustry.gen.Groups.unit.getByID(unitId);
                 if (su == null || su.team != p.team()) return;
@@ -433,7 +433,7 @@ public class Silicon extends Mod {
                 if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb)) {
                     return;
                 }
-                if (cb.team != p.team() || !cb.enabled) return;
+                if (cb.team != p.team() || !cb.isOperational()) return;
                 long retireNow = Time.millis();
                 if (retireNow >= cb.lastRetireRequest && retireNow - cb.lastRetireRequest < LAUNCH_REQUEST_COOLDOWN_MS) return;
                 cb.lastRetireRequest = retireNow;
@@ -463,7 +463,7 @@ public class Silicon extends Mod {
                 if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb)) {
                     return;
                 }
-                if (cb.team != p.team() || !cb.enabled) return;
+                if (cb.team != p.team() || !cb.isOperational()) return;
                 int unitId = Integer.parseInt(parts[1].trim());
                 String newCode = parts[2].trim();
                 if (!newCode.isEmpty() && !silicon.world.meta.Signal.isValidCode(newCode)) return;
@@ -488,7 +488,7 @@ public class Silicon extends Mod {
                 if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb)) {
                     return;
                 }
-                if (cb.team != p.team() || !cb.enabled) return;
+                if (cb.team != p.team() || !cb.isOperational()) return;
                 int autoCode = Integer.parseInt(parts[1].trim());
                 int satsCode = Integer.parseInt(parts[2].trim());
                 Boolean autoVal = autoCode < 0 ? null : (autoCode != 0);
@@ -511,7 +511,7 @@ public class Silicon extends Mod {
                 if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb)) {
                     return;
                 }
-                if (cb.team != p.team() || !cb.enabled) return;
+                if (cb.team != p.team() || !cb.isOperational()) return;
                 SatelliteManager.clearAllLoicTargets(p.team());
             } catch (NumberFormatException ignored) {
             } catch (Exception ex) {
@@ -532,7 +532,7 @@ public class Silicon extends Mod {
                 if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb)) {
                     return;
                 }
-                if (cb.team != p.team() || !cb.enabled) return;
+                if (cb.team != p.team() || !cb.isOperational()) return;
                 String code = parts[1].trim();
                 if (!silicon.world.meta.Signal.isValidCode(code)) return;
                 boolean onlyUnbound = Integer.parseInt(parts[2].trim()) != 0;
@@ -556,7 +556,7 @@ public class Silicon extends Mod {
                 if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb)) {
                     return;
                 }
-                if (cb.team != p.team() || !cb.enabled) return;
+                if (cb.team != p.team() || !cb.isOperational()) return;
                 int prio = silicon.world.blocks.defense.AsatInterceptor.clampPriority(Integer.parseInt(parts[1].trim()));
                 silicon.util.SignalAutoBind.batchSetAsatPriority(p.team(), prio);
             } catch (NumberFormatException ignored) {
@@ -578,7 +578,7 @@ public class Silicon extends Mod {
                 if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb)) {
                     return;
                 }
-                if (cb.team != p.team() || !cb.enabled) return;
+                if (cb.team != p.team() || !cb.isOperational()) return;
                 boolean arm = Integer.parseInt(parts[1].trim()) != 0;
                 if (!arm) {
                     cb.cancelScheduleAuthority(silicon.world.blocks.satellite.SatelliteConsole.ABORT_MANUAL);
@@ -615,7 +615,7 @@ public class Silicon extends Mod {
                 if (tile == null || !(tile.build instanceof silicon.world.blocks.satellite.SatelliteConsole.SatelliteConsoleBuild cb)) {
                     return;
                 }
-                if (cb.team != p.team() || !cb.enabled) return;
+                if (cb.team != p.team() || !cb.isOperational()) return;
                 int unitId = Integer.parseInt(parts[1].trim());
                 int prio = silicon.util.LoicWeapon.clampPriority(Integer.parseInt(parts[2].trim()));
                 if (unitId < 0) {
