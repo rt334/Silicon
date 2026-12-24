@@ -1538,8 +1538,8 @@ public class ItemTransferHub extends Block {
                         continue;
                     }
 
-                    // ② 核心满 / 拒收 / 无核：产物回流仓库
-                    //    （findNearestStorage 排除推送源自身，防自投自收虚增吞吐）
+                    // ② 核心满 / 拒收 / 无核：仅矿机/工厂产物回流仓库；仓库盈余绝不再倒往另一仓库，杜绝双仓 6Hz 乒乓互倒
+                    if (isStorage) continue;
                     StorageBlock.StorageBuild storage = findNearestStorage(producer, item);
                     if (storage != null) {
                         forceTransferToStorage(producer, storage, item, 10);
