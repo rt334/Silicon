@@ -465,6 +465,8 @@ public class BlockSearch{
         ObjectMap<Category, Block> selected = getField(selectedBlocksF, frag);
         if(selected != null) selected.put(block.category, control.input.block);
         frag.currentCategory = block.category; //after the search clears, the grid opens on this block's category
+        // sync lastCategory so update() doesn't misinterpret cross-category picks as external switches when clearOnSelect is false
+        lastCategory = block.category;
 
         //remember the query that led to this pick, so the search can be repeated later
         if(field != null && !field.getText().trim().isEmpty()){
