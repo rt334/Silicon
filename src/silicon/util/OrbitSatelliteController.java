@@ -93,6 +93,31 @@ public class OrbitSatelliteController extends AIController {
     }
 
     /**
+     * 远程联机客机本地接管时的轨道预测：仅更新本地镜像坐标/朝向，由服务端每 30 tick 的 sat-state 校偏。
+     * 不触发权威侧 reconcileMissing / ecmCooldown 维护。
+     */
+    public static void applyLocalClientPrediction(Unit u, int orbit) {
+        if (u == null || Vars.world == null || Vars.world.unitWidth() <= 0f || Vars.world.unitHeight() <= 0f) return;
+        SatelliteManager.SatelliteRecord rec = SatelliteManager.recordOf(u.id);
+        if (rec == null) return;
+        if (orbit != SatelliteConsole.ORBIT_GEO) {
+            int dir = rec.orbitDir < 0 ? -1 : 1;
+            rec.phase += dir * (Time.delta / SatelliteManager.orbitPeriod(orbit));
+        }
+        u.set(SatelliteManager.scanX(rec), SatelliteManager.scanY(rec));
+        u.vel.set(0f, 0f);
+        if (orbit == SatelliteConsole.ORBIT_GEO) return;
+        u.rotation = tangentAngle(
+                orbit,
+                SatelliteManager.scanU(rec),
+                rec.waveOffset,
+                rec.orbitDir,
+                Vars.world.unitWidth(),
+                Vars.world.unitHeight(),
+                SatelliteManager.scanInset(orbit));
+    }
+
+    /**
      * 星下点轨迹在进度 {@code u} 处的解析切线角（默认波偏 0、顺行 +1，向后兼容旧签名）。
      */
     public static float tangentAngle(int orbit, float u, float worldW, float worldH, float inset) {
