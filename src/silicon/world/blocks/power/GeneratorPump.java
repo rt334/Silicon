@@ -78,9 +78,25 @@ public class GeneratorPump extends LiquidBlock {
         hasLiquids = true;
         hasPower = true;
         outputsPower = true;
+        consumesPower = true;
         conductivePower = true;
         outputsLiquid = true;
-        consPower = new ConsumePower(0, 0, false);
+        consume(new ConsumePowerDynamic((mindustry.gen.Building build) -> {
+            EasierMdyGeneratorPumpBuild b = (EasierMdyGeneratorPumpBuild) build;
+            if (!b.enabled || (b.amount == 0f && b.liquids.currentAmount() == 0f)) return 0f;
+            float boostFrac = b.optionalEfficiency;
+            if (boostFrac <= 0.001f && boosterLiquid != null && b.liquids != null) {
+                boostFrac = Mathf.clamp(b.liquids.get(boosterLiquid.liquid) / Math.max(boosterLiquid.amount, 0.0001f));
+            }
+            float gross = Mathf.lerp(0f, powerProduction, boostFrac);
+            float consume = b.amount != 0f ? powerConsumption : 0f;
+            return Math.max(0f, consume - gross);
+        }) {
+            @Override
+            public float efficiency(mindustry.gen.Building build) {
+                return requestedPower(build) <= 0.0001f ? 1f : super.efficiency(build);
+            }
+        });
     }
 
     @Override
@@ -122,7 +138,10 @@ public class GeneratorPump extends LiquidBlock {
                     Core.bundle.format("bar.poweroutput",
                             Strings.fixed(entity.getPowerProduction() * 60 * entity.timeScale(), 1)),
                     () -> Pal.powerBar,
-                    () -> entity.productionEfficiency)
+                    () -> {
+                        float maxNet = Math.max(0.0001f, powerProduction - powerConsumption);
+                        return Mathf.clamp(entity.getPowerProduction() / maxNet);
+                    })
             );
         }
     }
