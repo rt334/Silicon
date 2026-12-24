@@ -150,6 +150,11 @@ public class Silicon extends Mod {
         // （此时单位实体尚未读入！）→ entities 区域读入单位 → app.post 延迟一拍做真正生效的对账。
         Events.on(EventType.ResetEvent.class, e -> {
             SatelliteManager.reset();
+            SignalSource.markDirty();
+            SignalRelay.markDirty();
+            silicon.world.blocks.signal.SignalJammer.markDirty();
+            silicon.world.blocks.signal.SignalDetector.markDirty();
+            silicon.util.SignalOverlay.reset();
             silicon.world.blocks.satellite.SatelliteConsole.markDirty();
             silicon.world.blocks.satellite.SatelliteLauncher.markDirty();
             silicon.world.blocks.signal.SatelliteLocator.markDirty();

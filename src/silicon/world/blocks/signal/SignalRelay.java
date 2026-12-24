@@ -96,6 +96,7 @@ public class SignalRelay extends Block {
     /** 标记缓存失效（建筑增删时调用） */
     public static void markDirty() {
         dirty = true;
+        relayCache.clear();
         SignalChannel.bumpRevision();
     }
 

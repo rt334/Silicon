@@ -135,6 +135,7 @@ public class SignalSource extends Block {
     /** 标记缓存失效（建筑增删时调用）；同步失效卫星上行门控缓存（SignalChannel.hasLiveSource） */
     public static void markDirty() {
         dirty = true;
+        sourceCache.clear();
         SignalChannel.invalidateLiveSources();
         SignalChannel.bumpRevision();
     }
