@@ -629,7 +629,7 @@ public class Silicon extends Mod {
         // 不触发 ClientLoadEvent，原先注册在 ClientLoadEvent 里时这四个处理器在专属服务器上
         // 永远不会生效（与 sat-launch 同因，故移到同一位置）
         netServer.addPacketHandler("pause", (p, time) -> {
-            if (p == null || time == null || !allowServerPacket(p, "pause", 15f)) return;
+            if (p == null || time == null || !state.isGame() || !allowServerPacket(p, "pause", 15f)) return;
             boolean isHost = isPauseAdmin(p);
             if (isHost) {
                 state.set(state.isPaused() ? GameState.State.playing : GameState.State.paused);
@@ -638,7 +638,10 @@ public class Silicon extends Mod {
                 return;
             }
 
-            if (Vars.pauseMode == 1 || (Vars.pauseMode == 2 && p.name != null && Vars.pauseWhitelist.contains(p.name))) {
+            // 白名单按 UUID 鉴权（玩家显示名可任意伪造，绝不能用来授权）
+            String pauseUuid = p.uuid();
+            if (Vars.pauseMode == 1 || (Vars.pauseMode == 2 && pauseUuid != null && !pauseUuid.isEmpty()
+                    && Vars.pauseWhitelist.contains(pauseUuid))) {
                 state.set(state.isPaused() ? GameState.State.playing : GameState.State.paused);
                 Call.clientPacketReliable(p.con, "paused", time);
                 SiliconLog.info(p.name + " pause");
@@ -660,8 +663,8 @@ public class Silicon extends Mod {
 
         netServer.addPacketHandler("pause-grant", (p, data) -> {
             if (p == null || data == null || !isPauseAdmin(p) || !allowServerPacket(p, "pause-cfg", 10f)) return;
-            String target = data.replace("\r", "").replace("\n", "").trim();
-            if (target.isEmpty() || target.length() > MAX_PAUSE_NAME_LEN) return;
+            String target = resolvePauseTarget(data.replace("\r", "").replace("\n", ""));
+            if (target == null || target.isEmpty() || target.length() > MAX_PAUSE_NAME_LEN) return;
             if (Vars.pauseWhitelist.size >= MAX_PAUSE_WHITELIST) return;
             if (!Vars.pauseWhitelist.contains(target)) {
                 Vars.pauseWhitelist.add(target);
@@ -671,8 +674,8 @@ public class Silicon extends Mod {
 
         netServer.addPacketHandler("pause-revoke", (p, data) -> {
             if (p == null || data == null || !isPauseAdmin(p) || !allowServerPacket(p, "pause-cfg", 10f)) return;
-            String target = data.replace("\r", "").replace("\n", "").trim();
-            if (Vars.pauseWhitelist.remove(target)) {
+            String target = resolvePauseTarget(data.replace("\r", "").replace("\n", ""));
+            if (target != null && Vars.pauseWhitelist.remove(target)) {
                 savePauseSettings();
             }
         });
@@ -1018,14 +1021,47 @@ public class Silicon extends Mod {
         });
     }
 
+    /**
+     * 把管理员输入（玩家名或 UUID）解析成白名单条目（UUID）。
+     * 在线玩家按 UUID 精确匹配或按名字（忽略颜色码与大小写）匹配后取其 UUID；
+     * 找不到（或本端拿不到 UUID，如客户端）时原样返回，由服务端再次解析。
+     * 注意：旧版本按玩家名保存的白名单条目不再生效，需要重新授权。
+     */
+    private static String resolvePauseTarget(String input) {
+        if (input == null) return null;
+        String in = input.trim();
+        if (in.isEmpty()) return null;
+        if (mindustry.gen.Groups.player != null) {
+            String plain = arc.util.Strings.stripColors(in);
+            for (Player q : mindustry.gen.Groups.player) {
+                if (q == null) continue;
+                String uid = q.uuid();
+                if (uid == null || uid.isEmpty()) continue;
+                if (in.equals(uid) || plain.equalsIgnoreCase(arc.util.Strings.stripColors(q.name))) return uid;
+            }
+        }
+        return in;
+    }
+
+    /** 白名单条目的显示文字：在线玩家显示“名字 (UUID)”，其余原样显示。 */
+    private static String pauseEntryLabel(String entry) {
+        if (entry != null && mindustry.gen.Groups.player != null) {
+            for (Player q : mindustry.gen.Groups.player) {
+                if (q != null && entry.equals(q.uuid())) return q.name + " (" + entry + ")";
+            }
+        }
+        return entry;
+    }
+
     public static void showWhitelistDialog() {
         BaseDialog dialog = new BaseDialog(Core.bundle.get("hubWhitelist.title"));
         dialog.cont.top();
 
         final Runnable[] rebuild = new Runnable[1];
         final arc.func.Cons<String> grantName = raw -> {
-            String input = raw == null ? "" : raw.replace("\r", "").replace("\n", "").trim();
-            if (input.isEmpty()) return;
+            String cleaned = raw == null ? "" : raw.replace("\r", "").replace("\n", "").trim();
+            String input = resolvePauseTarget(cleaned);
+            if (input == null || input.isEmpty()) return;
             if (input.length() > MAX_PAUSE_NAME_LEN) {
                 if (ui != null) ui.showInfoToast(Core.bundle.get("hubWhitelist.tooLong"), 2f);
                 return;
@@ -1061,7 +1097,7 @@ public class Silicon extends Mod {
                         final String name = Vars.pauseWhitelist.get(i);
                         list.table(Styles.black6, row -> {
                             row.margin(4f, 8f, 4f, 6f);
-                            row.add(name).growX().left();
+                            row.add(pauseEntryLabel(name)).growX().left();
                             row.button(Core.bundle.get("hubWhitelist.remove"), Styles.flatBordert, () -> {
                                 Vars.pauseWhitelist.remove(name);
                                 savePauseSettings();
@@ -1098,12 +1134,16 @@ public class Silicon extends Mod {
                 t.button(Core.bundle.get("hubWhitelist.add"), Styles.flatBordert, submit).size(72f, 38f);
             }).width(paneW).padBottom(8f).row();
 
-            // 在线玩家一键快捷添加（多人局中免手动敲颜色代码或长名字）
+            // 在线玩家一键快捷添加（多人局中免手动敲颜色代码或长名字；按 UUID 授权防昵称伪造）
             if (state != null && state.isGame() && Groups.player != null && Groups.player.size() > 0) {
                 int addable = 0;
                 for (Player p : Groups.player) {
-                    if (p != null && p.name != null && !p.name.trim().isEmpty()
-                            && !Vars.pauseWhitelist.contains(p.name.trim())) {
+                    if (p == null || p.name == null) continue;
+                    String pname = p.name.trim();
+                    if (pname.isEmpty()) continue;
+                    String uid = p.uuid();
+                    String key = (uid != null && !uid.isEmpty()) ? uid : pname;
+                    if (!Vars.pauseWhitelist.contains(key)) {
                         addable++;
                     }
                 }
@@ -1115,8 +1155,11 @@ public class Silicon extends Mod {
                         for (Player p : Groups.player) {
                             if (p == null || p.name == null) continue;
                             final String pname = p.name.trim();
-                            if (pname.isEmpty() || Vars.pauseWhitelist.contains(pname)) continue;
-                            online.button("+ " + pname, Styles.cleart, () -> grantName.get(pname))
+                            if (pname.isEmpty()) continue;
+                            final String uid = p.uuid();
+                            final String key = (uid != null && !uid.isEmpty()) ? uid : pname;
+                            if (Vars.pauseWhitelist.contains(key)) continue;
+                            online.button("+ " + pname, Styles.cleart, () -> grantName.get(key))
                                     .height(32f).padRight(4f).padBottom(2f);
                         }
                     }).width(paneW).height(42f).padBottom(4f);
@@ -1211,8 +1254,8 @@ public class Silicon extends Mod {
                 break;
             case "grant":
                 if (!isHost || parts.length < 3) return;
-                String grantTarget = parts[2].replace("\r", "").replace("\n", "").trim();
-                if (!grantTarget.isEmpty() && grantTarget.length() <= MAX_PAUSE_NAME_LEN
+                String grantTarget = resolvePauseTarget(parts[2].replace("\r", "").replace("\n", ""));
+                if (grantTarget != null && !grantTarget.isEmpty() && grantTarget.length() <= MAX_PAUSE_NAME_LEN
                         && Vars.pauseWhitelist.size < MAX_PAUSE_WHITELIST
                         && !Vars.pauseWhitelist.contains(grantTarget)) {
                     Vars.pauseWhitelist.add(grantTarget);
@@ -1222,8 +1265,8 @@ public class Silicon extends Mod {
                 break;
             case "revoke":
                 if (!isHost || parts.length < 3) return;
-                String revokeTarget = parts[2].trim();
-                if (Vars.pauseWhitelist.remove(revokeTarget)) {
+                String revokeTarget = resolvePauseTarget(parts[2]);
+                if (revokeTarget != null && Vars.pauseWhitelist.remove(revokeTarget)) {
                     savePauseSettings();
                 }
                 sendPauseInfo(p, "[accent]Revoked pause from: " + revokeTarget);
