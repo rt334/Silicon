@@ -591,7 +591,10 @@ public class SatelliteConsoleDialog extends BaseDialog {
                 Unit u = selectedUnit();
                 if (u != null) spectateUnit(u);
             });
-            trackBtn.update(() -> trackBtn.setDisabled(selectedUnit() == null));
+            trackBtn.update(() -> {
+                Unit u = selectedUnit();
+                trackBtn.setDisabled(u == null || u.team != team);
+            });
             acts.add(trackBtn).height(30f).growX().uniformX().pad(1f);
 
             TextButton ctrlBtn = new TextButton(Core.bundle.get("block.silicon-satellite-console.roster.possess"), Styles.cleart);
@@ -2209,12 +2212,7 @@ public class SatelliteConsoleDialog extends BaseDialog {
                     selectedUnitId = u.id;
                     panToWorld(u.x, u.y);
                 });
-                bot.add(focus).size(56f, 24f).padRight(2f);
-
-                TextButton track = new TextButton(Core.bundle.get("block.silicon-satellite-console.roster.track"), Styles.cleart);
-                track.getLabel().setFontScale(0.82f);
-                track.clicked(() -> spectateUnit(u));
-                bot.add(track).size(56f, 24f);
+                bot.add(focus).size(56f, 24f);
             }).growX();
         }).growX();
 
@@ -2319,7 +2317,7 @@ public class SatelliteConsoleDialog extends BaseDialog {
     }
 
     private void spectateUnit(Unit u) {
-        if (u == null || !u.isValid() || Vars.control == null || Vars.control.input == null) return;
+        if (u == null || !u.isValid() || u.team != team || Vars.control == null || Vars.control.input == null) return;
         if (Vars.control.input instanceof DesktopInput di) {
             di.panning = false;
         }
