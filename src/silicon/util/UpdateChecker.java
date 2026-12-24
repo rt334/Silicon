@@ -71,7 +71,7 @@ public class UpdateChecker {
     /** Windows 上若旧 jar 被运行中的 JVM 锁住无法即时删除/替换，暂存为 Silicon.jar.new 并由重启辅助脚本退出后完成替换 */
     private static volatile boolean pendingWindowsSwap = false;
     /** 上次检查时间（毫秒）：限制手动检查频率，避免触发 GitHub API 限流 */
-    private static long lastCheckTime = 0;
+    private static volatile long lastCheckTime = 0;
 
     /** 单条有效 release 候选（已绑定对应 release 内的 .jar 下载地址，不会跨 release 串包） */
     static final class ReleaseCandidate {
@@ -93,7 +93,7 @@ public class UpdateChecker {
 
     /** 检查更新；force=true 时强制重新检查（用于设置页手动检查按钮） */
     public static void check(boolean force) {
-        if (checking) return;
+        if (checking || downloading) return;
         if (checked && !force) return;
         if (force && System.currentTimeMillis() - lastCheckTime < 30_000) {
             // 节流：30 秒内不重复手动检查（启动自动检查不占用手动额度）
@@ -148,12 +148,12 @@ public class UpdateChecker {
                 checkFrom(index + 1, force, sawRateLimit);
                 return;
             }
-            checking = false;
             String current = currentVersion();
             if (isNewer(best.version, current)) {
                 latestVersion = best.version;
                 downloadUrl = best.downloadUrl;
                 hasUpdate = true;
+                checking = false;
                 if (force) {
                     // 手动检查：立即显示弹窗（不限于主界面）
                     Core.app.post(UpdateChecker::showUpdateDialog);
@@ -161,9 +161,12 @@ public class UpdateChecker {
                     // 启动检查：若当前已在主界面，显示弹窗
                     Core.app.post(UpdateChecker::refreshBanner);
                 }
-            } else if (force) {
-                // 手动检查且已是最新：居中弹窗提示
-                showInfoPopup(Core.bundle.get("updatecheck.none"));
+            } else {
+                checking = false;
+                if (force) {
+                    // 手动检查且已是最新：居中弹窗提示
+                    showInfoPopup(Core.bundle.get("updatecheck.none"));
+                }
             }
         });
     }
@@ -467,13 +470,15 @@ public class UpdateChecker {
 
     /** 下载新 jar 并安装到 mods 目录（替换旧 Silicon jar）；CDN 优先，直连兜底 */
     public static void downloadAndInstall(Runnable onDone, Runnable onError) {
-        if (downloading || downloadUrl.isEmpty()) return;
+        String targetUrl = downloadUrl;
+        String expectedVersion = latestDisplayVersion();
+        if (downloading || targetUrl == null || targetUrl.isEmpty()) return;
         downloading = true;
-        downloadFrom(0, onDone, onError);
+        downloadFrom(0, targetUrl, expectedVersion, onDone, onError);
     }
 
     /** 依次尝试下载源：0 为直连 GitHub（首选），1..CDN_PREFIXES.length 为 CDN 兜底 */
-    static void downloadFrom(int index, Runnable onDone, Runnable onError) {
+    static void downloadFrom(int index, String targetUrl, String expectedVersion, Runnable onDone, Runnable onError) {
         if (index > CDN_PREFIXES.length) {
             // 全部直连 + CDN 均失败
             downloading = false;
@@ -481,12 +486,12 @@ public class UpdateChecker {
             Core.app.post(onError);
             return;
         }
-        String url = index == 0 ? downloadUrl : CDN_PREFIXES[index - 1] + downloadUrl;
+        String url = index == 0 ? targetUrl : CDN_PREFIXES[index - 1] + targetUrl;
         // 下载大 jar 需要长超时(默认仅 8 秒);失败回调挂 .error,成功回调走 .submit
         Http.get(url).timeout(60000).error(err -> {
             // 网络失败：继续尝试下一个源（CDN 加速）
             SiliconLog.info("Download failed, trying next source: " + url + " (" + err + ")");
-            downloadFrom(index + 1, onDone, onError);
+            downloadFrom(index + 1, targetUrl, expectedVersion, onDone, onError);
         }).submit(res -> {
             byte[] data = res.getResult();
             // Arc Http.getResult() 在下载体中途 IOException(超时/断连)时会吞异常并返回空数组:
@@ -499,13 +504,13 @@ public class UpdateChecker {
                     // 与 Content-Length 比对(未知时为负数,跳过该项)
                     && (res.getContentLength() <= 0 || res.getContentLength() == data.length)
                     // 版本自校验:挡住第三方代理的旧缓存、以及上游仓库的同名 jar(见方法注释)
-                    && jarMatchesTarget(data);
+                    && jarMatchesTarget(data, expectedVersion);
             if (!valid) {
                 // 内容不可信（截断/空响应）。第三方反代的典型故障正是「200 + HTML 错误页」，
                 // 若在这里直接判失败，CDN 抽风期间连直连兜底都不会试——与网络错误一样继续下一个源；
                 // 最后一个源也失败时由 index > CDN_PREFIXES.length 那条兜底统一收尾。
                 SiliconLog.info("Update download invalid (truncated/empty response), trying next source: " + url);
-                downloadFrom(index + 1, onDone, onError);
+                downloadFrom(index + 1, targetUrl, expectedVersion, onDone, onError);
                 return;
             }
             boolean ok = false;
@@ -586,6 +591,10 @@ public class UpdateChecker {
      * 目标版本含数字段时，要求 {@code version} 非空且严格等于去 v 前缀后的目标版本。
      */
     static boolean jarMatchesTarget(byte[] data) {
+        return jarMatchesTarget(data, latestDisplayVersion());
+    }
+
+    static boolean jarMatchesTarget(byte[] data, String expectedVersion) {
         String modName = null;
         String gotVer = null;
         byte[] chunk = new byte[4096];
@@ -627,7 +636,7 @@ public class UpdateChecker {
             return false;
         }
         if (!"silicon".equals(modName)) return false;
-        String want = latestDisplayVersion();
+        String want = expectedVersion;
         if (want == null || want.isEmpty() || !hasVersionNumber(want)) return true;
         return gotVer != null && gotVer.equals(want);
     }
