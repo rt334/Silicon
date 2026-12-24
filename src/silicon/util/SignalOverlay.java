@@ -431,12 +431,15 @@ public class SignalOverlay {
      * 探测指定世界坐标所在格的实时信号状态（光标探针用，纯计算无渲染依赖）。
      * 严格遵循当前 {@code viewCode} 与 {@code filterCh}（0=全信道，1~5=单信道）。
      */
+    /** 战争迷雾可见性判断：迷雾未启用时全图可见；启用时严格尊重队伍视野，防止信号覆盖/探针透视敌方干扰器 */
+    static boolean isFogVisible(Team team, int gx, int gy) {
+        if (Vars.state == null || !Vars.state.rules.fog || Vars.fogControl == null || team == null) return true;
+        return Vars.fogControl.isVisibleTile(team, gx, gy);
+    }
+
     public static ProbeResult probeTile(Team team, float worldX, float worldY, String viewCode, int filterCh) {
         int gx = Mathf.round(worldX / 8f);
         int gy = Mathf.round(worldY / 8f);
-        float wx = gx * 8f, wy = gy * 8f;
-        SignalChannel.usableAll(team, wx, wy, effBuf, srcBuf, intBuf, codeBuf, viewCode);
-
         ProbeResult r = probeTmp;
         r.gx = gx;
         r.gy = gy;
@@ -448,6 +451,11 @@ public class SignalOverlay {
         r.code = null;
         r.jammed = false;
         r.relayCapable = false;
+        if (!isFogVisible(team, gx, gy)) {
+            return r;
+        }
+        float wx = gx * 8f, wy = gy * 8f;
+        SignalChannel.usableAll(team, wx, wy, effBuf, srcBuf, intBuf, codeBuf, viewCode);
 
         int chStart = (filterCh >= 1 && filterCh <= SignalJammer.CHANNEL_MAX) ? filterCh : 1;
         int chEnd = (filterCh >= 1 && filterCh <= SignalJammer.CHANNEL_MAX) ? filterCh : SignalJammer.CHANNEL_MAX;
@@ -572,6 +580,7 @@ public class SignalOverlay {
             final float digitH = Fonts.def.getCapHeight();
             for (int gx = x0; gx <= x1; gx++) {
                 for (int gy = y0; gy <= y1; gy++) {
+                    if (!isFogVisible(team, gx, gy)) continue;
                     float wx = gx * cell, wy = gy * cell;
                     float s = bestSignal(team, wx, wy, bestSrc, bestCode, viewCode, filterChannel);
                     if (s <= 0f) {
@@ -696,9 +705,12 @@ public class SignalOverlay {
         try {
             float halfStepOffset = (step - 1) * 4f;
             for (int ix = 0; ix < pw; ix++) {
-                float wx = (x0 + ix * step) * 8f + halfStepOffset;
+                int gx = x0 + ix * step;
+                float wx = gx * 8f + halfStepOffset;
                 for (int iy = 0; iy < ph; iy++) {
-                    float wy = (y0 + iy * step) * 8f + halfStepOffset;
+                    int gy = y0 + iy * step;
+                    if (!isFogVisible(team, gx, gy)) continue;
+                    float wy = gy * 8f + halfStepOffset;
                     float s = bestSignal(team, wx, wy, bestSrc, bestCode, viewCode, filterChannel);
                     int py = ph - 1 - iy; // Pixmap Y 向下，世界 Y 向上
                     if (s <= 0f) {
