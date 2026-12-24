@@ -1894,13 +1894,21 @@ public class SatelliteConsoleDialog extends BaseDialog {
                     loicRow.add(clearBtn).height(28f).growX().pad(1f);
 
                     loicRow.update(() -> {
-                        LoicWeapon.State st = LoicWeapon.state(r.unitId);
-                        if (autoBtn.isChecked() != st.autoFire) autoBtn.setChecked(st.autoFire);
-                        if (satsBtn.isChecked() != st.attackSats) satsBtn.setChecked(st.attackSats);
-                        String pText = Core.bundle.get(LoicWeapon.priorityShortKey(st.priority));
-                        if (st.uplinkLost) {
+                        LoicWeapon.State st = LoicWeapon.peekState(r.unitId);
+                        boolean autoFire = st != null && st.autoFire;
+                        boolean attackSats = st != null && st.attackSats;
+                        int priority = st != null ? st.priority : LoicWeapon.PRIO_NORMAL;
+                        boolean uplinkLost = st != null && st.uplinkLost;
+                        boolean jammedBlocked = st != null && st.jammedBlocked;
+                        boolean hasManualGround = st != null && st.hasManualGround();
+                        boolean hasManualUnit = st != null && st.hasManualUnit();
+                        boolean hasManualOrder = st != null && st.hasManualOrder();
+                        if (autoBtn.isChecked() != autoFire) autoBtn.setChecked(autoFire);
+                        if (satsBtn.isChecked() != attackSats) satsBtn.setChecked(attackSats);
+                        String pText = Core.bundle.get(LoicWeapon.priorityShortKey(priority));
+                        if (uplinkLost) {
                             prioBtn.setText("[#ff5a4a]" + Core.bundle.get("block.silicon-satellite-console.ui.loic.uplinkLost") + "[]");
-                        } else if (st.jammedBlocked) {
+                        } else if (jammedBlocked) {
                             prioBtn.setText("[#ff5a4a]" + Core.bundle.get("block.silicon-satellite-console.ui.loic.jamBlocked") + "[]");
                         } else {
                             prioBtn.setText("[#ffb35c]" + pText + "[]");
@@ -1909,16 +1917,16 @@ public class SatelliteConsoleDialog extends BaseDialog {
                         if (strikeBtn.isChecked() != active) strikeBtn.setChecked(active);
                         if (active) {
                             strikeBtn.setText("[#ff5a4a]" + Core.bundle.get("block.silicon-satellite-console.loic.striking") + "[]");
-                        } else if (st.hasManualGround()) {
+                        } else if (hasManualGround) {
                             strikeBtn.setText("[#ffb35c]" + Core.bundle.format(
                                     "block.silicon-satellite-console.loic.orderGroundShort",
                                     (int) (st.manualTargetX / 8f), (int) (st.manualTargetY / 8f)) + "[]");
-                        } else if (st.hasManualUnit()) {
+                        } else if (hasManualUnit) {
                             strikeBtn.setText("[#ff5a4a]" + Core.bundle.get("block.silicon-satellite-console.loic.orderUnit") + "[]");
                         } else {
                             strikeBtn.setText(Core.bundle.get("block.silicon-satellite-console.loic.strike"));
                         }
-                        clearBtn.setDisabled(!st.hasManualOrder());
+                        clearBtn.setDisabled(!hasManualOrder);
                     });
                 }).growX().padTop(3f);
             }
@@ -1984,7 +1992,8 @@ public class SatelliteConsoleDialog extends BaseDialog {
         picker.setFillParent(false);
         picker.closeOnBack();
         picker.cont.margin(10f);
-        int curPrio = LoicWeapon.clampPriority(LoicWeapon.state(r.unitId).priority);
+        LoicWeapon.State peek = LoicWeapon.peekState(r.unitId);
+        int curPrio = LoicWeapon.clampPriority(peek != null ? peek.priority : LoicWeapon.PRIO_NORMAL);
         picker.cont.add(Core.bundle.format("block.silicon-satellite-console.ui.loic.prio.pickerDesc",
                 console.typeShortName(r),
                 Core.bundle.get(LoicWeapon.priorityShortKey(curPrio))))
