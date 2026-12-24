@@ -207,7 +207,10 @@ public class SignalOverlay {
     }
 
     public static Color relayColor(SignalRelayBuild rb) {
-        return signalColor(rb.cacheId(), groundHue(rb.x, rb.y));
+        String key = (rb.selectedSource != null && !rb.selectedSource.isEmpty())
+                ? rb.selectedSource
+                : rb.cacheId();
+        return signalColor(key, groundHue(rb.x, rb.y));
     }
 
     static Color satelliteColor(String code, float t, Color out) {
