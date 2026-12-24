@@ -195,6 +195,8 @@ public class PowerProtector extends PowerGenerator {
         private Building node = null;
         /** 当前 node 是否为恢复期临时自动连线（仅临时连接在恢复完成时才自动断开，避免误断玩家自带节点） */
         private boolean tempLinked = false;
+        /** 读档后延迟解析的节点位置（避免按格序读取时目标建筑尚未创建导致临时连线丢失） */
+        private int pendingNodePos = -1;
 
         /**
          * Updates the tile every frame
@@ -207,6 +209,16 @@ public class PowerProtector extends PowerGenerator {
                 tickRPower = 0f;
                 lastTickRPower = 0f;
                 return;
+            }
+            if (pendingNodePos != -1 && mindustry.Vars.world != null) {
+                Building resolved = mindustry.Vars.world.build(pendingNodePos);
+                pendingNodePos = -1;
+                if (resolved != null && resolved.isValid() && resolved.team == team) {
+                    node = resolved;
+                } else {
+                    node = null;
+                    tempLinked = false;
+                }
             }
             {
                 // #23 保护/恢复期间免疫外部关停（开关方块、逻辑控制等）：
@@ -319,6 +331,7 @@ public class PowerProtector extends PowerGenerator {
             // 进入恢复时仅在自身电网无正余电时才建立临时连接（避免误并入其他保护器电网或误断玩家原有节点）
             if (node != null && (!node.isValid() || node.team != team)) {
                 node = null;
+                pendingNodePos = -1;
                 tempLinked = false;
             }
             boolean ownHasPower = (powerCapacity.get(self()) > Mathf.FLOAT_ROUNDING_ERROR
@@ -360,6 +373,7 @@ public class PowerProtector extends PowerGenerator {
                     }
                 }
                 node = null;
+                pendingNodePos = -1;
                 tempLinked = false;
             }
         }
@@ -449,7 +463,7 @@ public class PowerProtector extends PowerGenerator {
 
         @Override
         public byte version() {
-            return 8;
+            return 9;
         }
 
         @Override
@@ -553,6 +567,8 @@ public class PowerProtector extends PowerGenerator {
             write.f(lastTickRPower);
             write.b(error ? 1 : 0);
             TypeIO.writeBuilding(write, node);
+            write.i(node != null && node.isValid() ? node.pos() : pendingNodePos);
+            write.bool(tempLinked);
         }
 
         @Override
@@ -577,7 +593,17 @@ public class PowerProtector extends PowerGenerator {
             lastTickRPower = read.f();
             if (!Float.isFinite(lastTickRPower) || lastTickRPower < 0f) lastTickRPower = 0f;
             error = read.b() == 1;
-            node = TypeIO.readBuilding(read);
+            Building legacyNode = TypeIO.readBuilding(read);
+            if (revision >= 9) {
+                int savedPos = read.i();
+                tempLinked = read.bool();
+                node = null;
+                pendingNodePos = savedPos;
+            } else {
+                node = legacyNode;
+                pendingNodePos = -1;
+                tempLinked = false;
+            }
             linkRetryTimer = 0f;
             recoveryInitialDebt = status == -1 ? Math.max(totalSpentPower, 0d) : 0d;
         }
