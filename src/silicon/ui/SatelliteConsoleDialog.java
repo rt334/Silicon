@@ -2330,7 +2330,10 @@ public class SatelliteConsoleDialog extends BaseDialog {
         StringBuilder sb = new StringBuilder();
         sb.append(hostileBuf.size).append(':');
         for (Unit u : hostileBuf) sb.append(u.id).append(',');
-        sb.append('|').append(locatorBuf.size).append('|').append(asatBuf.size);
+        sb.append('|').append(locatorBuf.size).append(':');
+        for (SatelliteLocator.SatelliteLocatorBuild lb : locatorBuf) sb.append(lb.id).append(',');
+        sb.append('|').append(asatBuf.size).append(':');
+        for (AsatInterceptor.AsatInterceptorBuild ab : asatBuf) sb.append(ab.id).append(',');
         return sb.toString();
     }
 
