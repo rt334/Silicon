@@ -787,6 +787,7 @@ public class SatelliteConsole extends Block {
 
         /** 切换单颗 LOIC 的优先目标种类（0=常规 / 1=反防空 / 2=反星 / 3=炮塔 / 4=电力 / 5=工业 / 6=核心） */
         public void setLoicPriority(int unitId, int priority) {
+            if (!isValid() || dead()) return;
             if (!isOperational()) {
                 if (!Vars.headless && Vars.ui != null) {
                     Vars.ui.showInfoToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
@@ -1043,6 +1044,7 @@ public class SatelliteConsole extends Block {
 
         /** 在轨重绑信号编码：将失联或需改频的在轨卫星切到另一条存活信号编码（空串=解绑） */
         public void rebindSatellite(int unitId, String newCode) {
+            if (!isValid() || dead()) return;
             if (!isOperational()) {
                 showToast(Core.bundle.get("block.silicon-satellite-console.disabled"), 3f);
                 return;

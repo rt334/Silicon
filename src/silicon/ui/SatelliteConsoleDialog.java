@@ -1981,6 +1981,14 @@ public class SatelliteConsoleDialog extends BaseDialog {
                 picker.hide();
             }).size(130f, 40f).pad(4f);
         }
+        picker.update(() -> {
+            if (console.dead() || !console.isValid() || console.team != team
+                    || (Vars.player != null && Vars.player.team() != team)
+                    || Vars.state == null || Vars.state.isMenu()
+                    || SatelliteManager.recordOf(r.unitId) == null) {
+                picker.hide();
+            }
+        });
         picker.buttons.button(Core.bundle.get("block.silicon-satellite-console.close"), Styles.defaultt, picker::hide)
                 .size(110f, 40f).pad(4f);
         picker.show();
@@ -2023,6 +2031,14 @@ public class SatelliteConsoleDialog extends BaseDialog {
             }
         }).row();
 
+        picker.update(() -> {
+            if (console.dead() || !console.isValid() || console.team != team
+                    || (Vars.player != null && Vars.player.team() != team)
+                    || Vars.state == null || Vars.state.isMenu()
+                    || SatelliteManager.recordOf(r.unitId) == null) {
+                picker.hide();
+            }
+        });
         picker.buttons.button(Core.bundle.get("block.silicon-satellite-console.close"), Styles.defaultt, picker::hide)
                 .size(110f, 40f).pad(4f);
         picker.show();
