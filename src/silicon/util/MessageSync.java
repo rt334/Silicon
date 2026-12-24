@@ -142,11 +142,14 @@ public class MessageSync implements MessageSystem.Listener {
                         m.team = player.team();
                         // 非管理员禁止通过客机请求发送全局消息，防向敌方刷屏或伪造全服公告
                         if (m.global && !player.admin) m.global = false;
-                        // 持续型消息必须绑定合法的同队来源方块，且受单队数量上限约束
+                        // 权限与来源约束：仅允许有效同队 MessageTestBuild 来源（或管理员 / 沙盒无限资源规则），
+                        // 防止非沙盒生存/PvP 局内普通玩家伪造全队高优告警或借核心坐标钉死常驻消息
+                        boolean privileged = player.admin || (Vars.state != null && Vars.state.rules.infiniteResources);
+                        boolean validSource = m.senderKey >= 0 && ownsSourceBlock(player, m.senderKey);
                         if (m.type == MessageType.PERSISTENT) {
-                            if (m.senderKey < 0 || !ownsSourceBlock(player, m.senderKey)) continue;
+                            if (!validSource) continue;
                             if (countClientPersistent(player.team()) >= MAX_CLIENT_PERSISTENT_PER_TEAM) continue;
-                        } else if (m.senderKey >= 0 && !ownsSourceBlock(player, m.senderKey)) {
+                        } else if (!validSource && !privileged) {
                             continue;
                         }
                         MessageSystem.instance.add(m);
@@ -269,7 +272,7 @@ public class MessageSync implements MessageSystem.Listener {
         int x = (int) (senderKey >> 32);
         int y = (int) (senderKey & 0xffffffffL);
         Building b = Vars.world.build(x, y);
-        return b != null && b.team == player.team();
+        return b instanceof silicon.world.blocks.sandbox.MessageTest.MessageTestBuild && b.team == player.team();
     }
 
     // ---------- 服务器：变更广播 ----------
@@ -342,7 +345,9 @@ public class MessageSync implements MessageSystem.Listener {
             int x = (int) (m.senderKey >> 32);
             int y = (int) (m.senderKey & 0xffffffffL);
             Building b = Vars.world.build(x, y);
-            if (b == null || b.team != m.team) MessageSystem.instance.removeAt(i);
+            if (!(b instanceof silicon.world.blocks.sandbox.MessageTest.MessageTestBuild) || b.team != m.team) {
+                MessageSystem.instance.removeAt(i);
+            }
         }
     }
 

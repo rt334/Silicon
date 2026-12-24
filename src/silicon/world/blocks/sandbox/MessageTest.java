@@ -78,7 +78,7 @@ public class MessageTest extends Block {
      * 优先级由配置面板「优先级」行手动控制，独立于模板（始终覆盖模板默认优先级）。
      * 无论走哪条，气泡底色都会作为消失时间提示覆盖层的颜色。
      */
-    private static void post(int templateIdx, String title, String content, Color bubble, boolean hexValid, float life, boolean localized, Team team, boolean global, Priority priority) {
+    private static void post(int templateIdx, String title, String content, Color bubble, boolean hexValid, float life, boolean localized, Team team, boolean global, Priority priority, long senderKey) {
         Message m = make(templateIdx, title, content);
         if (templateIdx == 0 && hexValid) m.background(bubble); // 仅「无模板」时应用自定义颜色
         if (localized) applyLocalized(m);
@@ -88,6 +88,7 @@ public class MessageTest extends Block {
         if (MessageSystem.isAuthoritative()) {
             MessageSystem.instance.add(m);
         } else {
+            m.senderKey = senderKey;
             MessageSync.requestAdd(m);
         }
     }
@@ -442,7 +443,7 @@ public class MessageTest extends Block {
             if (this.type == MessageType.TRANSIENT) {
                 // 瞬时：高亮主操作按钮，点击即发送一次
                 this.btnHost.button(Core.bundle.get("block.silicon-message-test.send"),
-                    mindustry.gen.Icon.edit, sendStyle(), () -> post(template, title, content, color, hexValid, life, localized, team, global, priority))
+                    mindustry.gen.Icon.edit, sendStyle(), () -> post(template, title, content, color, hexValid, life, localized, team, global, priority, ownKey()))
                     .growX().height(40f);
             } else {
                 // 已投递（含等待服务器确认中）→ 显示「取消投递」，防止确认到达前重复点击重复投递
