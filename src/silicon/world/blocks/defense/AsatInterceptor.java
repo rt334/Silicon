@@ -461,26 +461,32 @@ public class AsatInterceptor extends Turret {
         // 面板保留（只读状态 + 信号绑定 + 目标优先级），情报不再按队伍自动共享：必须绑定与定位器相同的编码
         configurable = true;
         config(String.class, (AsatInterceptorBuild b, String value) -> {
+            String prev = b.selectedSignal;
             if (value == null || value.isEmpty()) {
                 b.selectedSignal = null;
-                return;
+            } else {
+                // 支持蓝图复合格式 "CODE|PRIO"（或 "|PRIO"）以及旧版纯 "CODE"
+                int sep = value.indexOf('|');
+                if (sep >= 0) {
+                    String codePart = value.substring(0, sep);
+                    String prioPart = value.substring(sep + 1);
+                    if (codePart.isEmpty()) {
+                        b.selectedSignal = null;
+                    } else if (silicon.world.meta.Signal.isValidCode(codePart)) {
+                        b.selectedSignal = codePart;
+                    }
+                    try {
+                        b.targetPriority = clampPriority(Integer.parseInt(prioPart));
+                    } catch (NumberFormatException ignored) {
+                    }
+                } else if (silicon.world.meta.Signal.isValidCode(value)) {
+                    b.selectedSignal = value;
+                }
             }
-            // 支持蓝图复合格式 "CODE|PRIO"（或 "|PRIO"）以及旧版纯 "CODE"
-            int sep = value.indexOf('|');
-            if (sep >= 0) {
-                String codePart = value.substring(0, sep);
-                String prioPart = value.substring(sep + 1);
-                if (codePart.isEmpty()) {
-                    b.selectedSignal = null;
-                } else if (silicon.world.meta.Signal.isValidCode(codePart)) {
-                    b.selectedSignal = codePart;
-                }
-                try {
-                    b.targetPriority = clampPriority(Integer.parseInt(prioPart));
-                } catch (NumberFormatException ignored) {
-                }
-            } else if (silicon.world.meta.Signal.isValidCode(value)) {
-                b.selectedSignal = value;
+            if (!java.util.Objects.equals(prev, b.selectedSignal)) {
+                b.qualityTimer = 15;
+                b.jammed = false;
+                b.lockTimer = 0f;
             }
         });
         config(Integer.class, (AsatInterceptorBuild b, Integer prio) -> {
@@ -489,6 +495,9 @@ public class AsatInterceptor extends Turret {
         configClear((AsatInterceptorBuild b) -> {
             b.selectedSignal = null;
             b.targetPriority = PRIORITY_LOIC;
+            b.qualityTimer = 15;
+            b.jammed = false;
+            b.lockTimer = 0f;
         });
         consumePower(600f / 60f);
     }
@@ -561,7 +570,7 @@ public class AsatInterceptor extends Turret {
         private boolean chargeCuePlayed = false;
         /** 缓存的信号可用度（0~1，节流更新） */
         private float quality = 0f;
-        private int qualityTimer = 0;
+        private int qualityTimer = 15;
         /** 是否因绑定信道被本地干扰压制至 0 而失锁 */
         public boolean jammed = false;
         /** 被高价值卫星被动 ECM 诱饵干扰后的失锁盲区计时（tick） */
@@ -778,9 +787,6 @@ public class AsatInterceptor extends Turret {
          */
         @Override
         protected void updateShooting() {
-            if (++qualityTimer >= 15) {
-                quality = signalQuality();
-            }
             if (target == null) {
                 lockTimer = 0f;
                 chargeCuePlayed = false;
@@ -792,7 +798,6 @@ public class AsatInterceptor extends Turret {
                 return;
             }
             if (jammed) {
-                lockTimer = Math.max(0f, lockTimer - 0.5f * delta());
                 chargeCuePlayed = false;
                 return;
             }
@@ -846,6 +851,18 @@ public class AsatInterceptor extends Turret {
         public void updateTile() {
             if (ecmBlindTimer > 0f) {
                 ecmBlindTimer = Math.max(0f, ecmBlindTimer - delta());
+            }
+            if (++qualityTimer >= 15) {
+                quality = signalQuality();
+            }
+            if (jammed || target == null) {
+                if (target == null) {
+                    lockTimer = 0f;
+                    chargeCuePlayed = false;
+                } else {
+                    lockTimer = Math.max(0f, lockTimer - 0.5f * delta());
+                    chargeCuePlayed = false;
+                }
             }
             if (enabled && efficiency > 0.001f && power != null && power.graph != null && charge < powerPerShot) {
                 charge = Math.min(powerPerShot, charge + chargeRate / 60f * edelta());
