@@ -41,15 +41,14 @@ public final class SignalAutoBind {
     }
 
     /**
-     * 权威端向建筑应用配置：多人服务器走 {@code Call.tileConfig(null, b, value)} 同步全员；
-     * 单机/无头测试直接调用 {@code b.configured(null, value)} 避免依赖 {@code Vars.player}。
+     * 权威端向建筑应用配置：先在本地应用，多人服务器再经 {@link NetSync#sendTeamConfig} 仅向同队客机同步
+     * （避免 {@code Call.tileConfig(null, ...)} 向敌方泄漏本队信号编码与防空优先级）。
      */
     public static void applyConfig(Building b, Object value) {
         if (b == null || !b.isValid()) return;
+        b.configured(null, value);
         if (Vars.net != null && Vars.net.server()) {
-            Call.tileConfig(null, b, value);
-        } else {
-            b.configured(null, value);
+            NetSync.sendTeamConfig(b, value);
         }
     }
 
