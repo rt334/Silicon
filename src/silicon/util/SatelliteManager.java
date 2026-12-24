@@ -1489,9 +1489,9 @@ public class SatelliteManager {
         if (hubs.size > 1) return LAUNCH_MULTI_HUB;
         if (consolesInSignal(team, signalName) > 1) return LAUNCH_MULTI_CONSOLE;
         SatelliteLauncher.SatelliteLauncherBuild launcher = hubs.first();
+        if (!launcher.produced) return LAUNCH_NO_READY;
         int type = launcher.lockedType;
         if (!SatelliteConsole.orbitAllowed(type, orbit)) return LAUNCH_ORBIT_FORBIDDEN;
-        if (!launcher.produced) return LAUNCH_NO_READY;
         int fuel = SatelliteConsole.fuelFor(orbit);
         int reason = launcher.checkLaunchResources(fuel);
         if (reason != LAUNCH_OK) return reason;
