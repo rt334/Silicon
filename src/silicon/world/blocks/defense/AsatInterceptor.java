@@ -847,8 +847,8 @@ public class AsatInterceptor extends Turret {
             if (ecmBlindTimer > 0f) {
                 ecmBlindTimer = Math.max(0f, ecmBlindTimer - delta());
             }
-            if (power != null && power.graph != null && charge < powerPerShot) {
-                charge = Math.min(powerPerShot, charge + power.status * chargeRate / 60f * delta());
+            if (enabled && efficiency > 0.001f && power != null && power.graph != null && charge < powerPerShot) {
+                charge = Math.min(powerPerShot, charge + chargeRate / 60f * edelta());
             }
             super.updateTile();
         }
