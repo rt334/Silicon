@@ -68,6 +68,8 @@ public class UpdateChecker {
     public static volatile boolean downloading = false;
     public static volatile boolean downloadDone = false;
     public static volatile boolean downloadFailed = false;
+    /** Windows 上若旧 jar 被运行中的 JVM 锁住无法即时删除/替换，暂存为 Silicon.jar.new 并由重启辅助脚本退出后完成替换 */
+    private static volatile boolean pendingWindowsSwap = false;
     /** 上次检查时间（毫秒）：限制手动检查频率，避免触发 GitHub API 限流 */
     private static long lastCheckTime = 0;
 
@@ -515,22 +517,45 @@ public class UpdateChecker {
                 tmp.writeBytes(data, false);
                 if (tmp.length() != data.length) throw new Exception("temp size mismatch");
                 // ② 只删除本模组的 jar：精确名 Silicon.jar，或 release 资产命名（Silicon-<版本>.jar），
-                // 避免误删其他文件名含 silicon 的模组
+                // 避免误删其他文件名含 silicon 的模组；同时记录是否有文件被 JVM 占用未能删除
+                boolean anyDeleteFailed = false;
                 for (var f : dir.list()) {
                     String n = f.name().toLowerCase();
                     if (f.extEquals("jar") && (n.equals("silicon.jar") || n.startsWith("silicon-"))) {
-                        f.delete();
+                        if (!f.delete() && f.exists()) {
+                            anyDeleteFailed = true;
+                        }
                     }
                 }
-                // ③ 同目录 rename 落位（近乎原子；失败则回写直写并再校验）
+                // ③ 同目录 rename 落位（近乎原子）。若旧包仍被占用（Windows 常见文件锁）或移动失败，
+                // 绝不原地覆盖运行中的 ZIP，也不留下新旧双份 jar：改暂存为 Silicon.jar.new，交由重启脚本退出后替换。
                 var target = dir.child("Silicon.jar");
-                try {
-                    tmp.moveTo(target);
-                } catch (Exception moveErr) {
-                    SiliconLog.info("Update rename failed, fallback to direct write: " + moveErr);
-                    target.writeBytes(data, false);
+                var staged = dir.child("Silicon.jar.new");
+                if (anyDeleteFailed && OS.isWindows) {
+                    if (staged.exists()) staged.delete();
+                    tmp.moveTo(staged);
+                    pendingWindowsSwap = staged.exists() && staged.length() == data.length;
+                    ok = pendingWindowsSwap;
+                } else {
+                    try {
+                        tmp.moveTo(target);
+                        if (staged.exists()) staged.delete();
+                        pendingWindowsSwap = false;
+                        ok = target.length() == data.length;
+                    } catch (Exception moveErr) {
+                        if (OS.isWindows) {
+                            SiliconLog.info("Update rename locked on Windows, staging Silicon.jar.new for restart swap: " + moveErr);
+                            if (staged.exists()) staged.delete();
+                            tmp.moveTo(staged);
+                            pendingWindowsSwap = staged.exists() && staged.length() == data.length;
+                            ok = pendingWindowsSwap;
+                        } else {
+                            SiliconLog.info("Update rename failed, fallback to direct write: " + moveErr);
+                            target.writeBytes(data, false);
+                            ok = target.length() == data.length;
+                        }
+                    }
                 }
-                ok = target.length() == data.length;
             } catch (Exception e) {
                 SiliconLog.info("Update install failed: " + e);
             } finally {
@@ -815,8 +840,20 @@ public class UpdateChecker {
             // 避免原先在 JVM 内 sleep 2s 的线程随 exit() 被直接杀掉而无法重启。
             ProcessBuilder pb;
             if (OS.isWindows) {
-                pb = new ProcessBuilder("cmd", "/c",
-                        "ping -n 3 127.0.0.1 >nul & start \"\" \"%SILICON_JAVA%\" -jar \"%SILICON_JAR%\"");
+                arc.files.Fi modDir = Vars.modDirectory;
+                boolean needSwap = pendingWindowsSwap || (modDir != null && modDir.child("Silicon.jar.new").exists());
+                if (needSwap && modDir != null) {
+                    // 等主 JVM 退出释放文件锁后，清理旧 Silicon*.jar（保留 .bak*）并把 Silicon.jar.new 落位为 Silicon.jar，再拉起游戏
+                    String cmd = "ping -n 3 127.0.0.1 >nul"
+                            + " & for %%F in (\"%SILICON_MOD_DIR%\\Silicon*.jar\") do (echo %%~nxF|findstr /I /C:\".bak\" >nul || del /F /Q \"%%~fF\")"
+                            + " & move /Y \"%SILICON_MOD_DIR%\\Silicon.jar.new\" \"%SILICON_MOD_DIR%\\Silicon.jar\" >nul"
+                            + " & start \"\" \"%SILICON_JAVA%\" -jar \"%SILICON_JAR%\"";
+                    pb = new ProcessBuilder("cmd", "/c", cmd);
+                    pb.environment().put("SILICON_MOD_DIR", modDir.file().getAbsolutePath());
+                } else {
+                    pb = new ProcessBuilder("cmd", "/c",
+                            "ping -n 3 127.0.0.1 >nul & start \"\" \"%SILICON_JAVA%\" -jar \"%SILICON_JAR%\"");
+                }
                 pb.environment().put("SILICON_JAVA", javaBin);
                 pb.environment().put("SILICON_JAR", jar.getAbsolutePath());
             } else {
