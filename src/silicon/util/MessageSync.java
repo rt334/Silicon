@@ -221,8 +221,14 @@ public class MessageSync implements MessageSystem.Listener {
         else m.titleScale = Math.max(0.5f, Math.min(2f, m.titleScale));
         if (!Float.isFinite(m.contentScale)) m.contentScale = 0.8f;
         else m.contentScale = Math.max(0.5f, Math.min(2f, m.contentScale));
-        if (!Float.isFinite(m.ttl)) m.ttl = -1f;
-        else if (m.ttl > 300f) m.ttl = 300f;
+        if (m.type == MessageType.PERSISTENT) {
+            m.ttl = -1f;
+        } else {
+            // 客户端瞬时消息强制夹紧到正数 TTL，防止 ttl=-1 绕过服务端中继缓冲淘汰并永久挤占其他消息
+            if (!Float.isFinite(m.ttl) || m.ttl <= 0f) m.ttl = 15f;
+            else if (m.ttl < 1f) m.ttl = 1f;
+            else if (m.ttl > 300f) m.ttl = 300f;
+        }
     }
 
     private static String clampLen(String s, int max) {

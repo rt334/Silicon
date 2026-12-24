@@ -293,21 +293,40 @@ public class MessageSystem {
         }
     }
 
-    /** 把瞬时消息裁剪到不超过上限：逐条从底部（最旧）剔除，并即时通知视图。持续型消息不占瞬时上限、也不参与剔除。 */
+    /** 把各分桶（全局消息与各队伍各自独立）的瞬时消息裁剪到不超过上限：
+     *  避免某一队伍或敌方刷屏挤掉其他队伍或听服房主的低优先级消息。持续型消息不占瞬时上限、也不参与剔除。 */
     private void trimOverflow() {
         int max = maxMessagesSetting();
-        int transientCount = 0;
+        // 先统计各队伍分桶与全局分桶的瞬时数量
+        arc.struct.ObjectMap<Team, Integer> teamCounts = new arc.struct.ObjectMap<>();
+        int globalCount = 0;
         for (int i = 0; i < data.size; i++) {
-            if (data.get(i).type != MessageType.PERSISTENT) transientCount++;
+            Message m = data.get(i);
+            if (m.type == MessageType.PERSISTENT) continue;
+            if (m.global || m.team == null) {
+                globalCount++;
+            } else {
+                teamCounts.put(m.team, teamCounts.get(m.team, 0) + 1);
+            }
         }
-        while (transientCount > max) {
-            // 从底部向上找非持续型消息剔除；若全是持续型则停止（它们不被上限约束）
-            int idx = data.size - 1;
-            while (idx >= 0 && data.get(idx).type == MessageType.PERSISTENT) idx--;
-            if (idx < 0) return;
-            Message removed = data.remove(idx);
-            transientCount--;
-            for (Listener l : listeners) l.messageTrimmed(removed, idx);
+        // 逐条从底部（最旧）剔除超限分桶的瞬时消息
+        for (int i = data.size - 1; i >= 0; i--) {
+            Message m = data.get(i);
+            if (m.type == MessageType.PERSISTENT) continue;
+            if (m.global || m.team == null) {
+                if (globalCount > max) {
+                    Message removed = data.remove(i);
+                    globalCount--;
+                    for (Listener l : listeners) l.messageTrimmed(removed, i);
+                }
+            } else {
+                int c = teamCounts.get(m.team, 0);
+                if (c > max) {
+                    teamCounts.put(m.team, c - 1);
+                    Message removed = data.remove(i);
+                    for (Listener l : listeners) l.messageTrimmed(removed, i);
+                }
+            }
         }
     }
 
