@@ -1000,6 +1000,8 @@ public class Silicon extends Mod {
         Events.on(EventType.PlayerChatEvent.class, e -> {
             String msg = e.message;
             if (msg == null || !msg.startsWith("!pause")) return;
+            // !pause 命令只在服务器进程上处理（客机/单机没有服务端权限，也没有 NetConnection 可回信）
+            if (!net.server()) return;
             handlePauseCommand(e.player, msg);
         });
 
@@ -1170,9 +1172,20 @@ public class Silicon extends Mod {
         Core.settings.put("pauseWhitelist", sb.toString());
     }
 
+    /** 回复暂停命令的执行者：远程玩家走 infoMessage；听服房主 con 为 null，改为本地弹窗（无头服务器无 UI，直接忽略） */
+    private static void sendPauseInfo(Player p, String text) {
+        if (p == null) return;
+        if (p.con != null) {
+            Call.infoMessage(p.con, text);
+        } else if (!headless && ui != null) {
+            ui.showInfo(text);
+        }
+    }
+
     private void handlePauseCommand(Player p, String msg) {
         if (p == null) return;
-        String[] parts = msg.split(" ");
+        // 最多拆成 3 段：命令 / 子命令 / 其余（玩家名可含空格）
+        String[] parts = msg.split(" ", 3);
         if (parts.length < 2) return;
 
         boolean isHost = isPauseAdmin(p);
@@ -1182,19 +1195,19 @@ public class Silicon extends Mod {
                 if (!isHost) return;
                 Vars.pauseMode = 1;
                 savePauseSettings();
-                Call.infoMessage(p.con, "[accent]Pause mode: All players");
+                sendPauseInfo(p, "[accent]Pause mode: All players");
                 break;
             case "off":
                 if (!isHost) return;
                 Vars.pauseMode = 0;
                 savePauseSettings();
-                Call.infoMessage(p.con, "[accent]Pause mode: Admins only");
+                sendPauseInfo(p, "[accent]Pause mode: Admins only");
                 break;
             case "custom":
                 if (!isHost) return;
                 Vars.pauseMode = 2;
                 savePauseSettings();
-                Call.infoMessage(p.con, "[accent]Pause mode: Custom whitelist");
+                sendPauseInfo(p, "[accent]Pause mode: Custom whitelist");
                 break;
             case "grant":
                 if (!isHost || parts.length < 3) return;
@@ -1205,7 +1218,7 @@ public class Silicon extends Mod {
                     Vars.pauseWhitelist.add(grantTarget);
                     savePauseSettings();
                 }
-                Call.infoMessage(p.con, "[accent]Granted pause to: " + grantTarget);
+                sendPauseInfo(p, "[accent]Granted pause to: " + grantTarget);
                 break;
             case "revoke":
                 if (!isHost || parts.length < 3) return;
@@ -1213,12 +1226,12 @@ public class Silicon extends Mod {
                 if (Vars.pauseWhitelist.remove(revokeTarget)) {
                     savePauseSettings();
                 }
-                Call.infoMessage(p.con, "[accent]Revoked pause from: " + revokeTarget);
+                sendPauseInfo(p, "[accent]Revoked pause from: " + revokeTarget);
                 break;
             case "list":
                 if (!isHost) return;
                 String list = Vars.pauseWhitelist.isEmpty() ? "(empty)" : Vars.pauseWhitelist.toString(", ");
-                Call.infoMessage(p.con, "[accent]Whitelist: " + list);
+                sendPauseInfo(p, "[accent]Whitelist: " + list);
                 break;
         }
     }
