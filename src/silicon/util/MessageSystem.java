@@ -715,12 +715,20 @@ public class MessageSystem {
                 if (c == '{') {
                     int j = i + 1;
                     int index = 0;
+                    boolean overflow = false;
                     while (j < text.length() && Character.isDigit(text.charAt(j))) {
-                        index = index * 10 + (text.charAt(j) - '0');
+                        int d = text.charAt(j) - '0';
+                        if (!overflow) {
+                            if (index > (Integer.MAX_VALUE - d) / 10 || index >= vars.size) {
+                                overflow = true;
+                            } else {
+                                index = index * 10 + d;
+                            }
+                        }
                         j++;
                     }
-                    if (j > i + 1 && j < text.length() && text.charAt(j) == '}'
-                        && index < vars.size && vars.get(index) != null) {
+                    if (!overflow && j > i + 1 && j < text.length() && text.charAt(j) == '}'
+                        && index >= 0 && index < vars.size && vars.get(index) != null) {
                         String v = vars.get(index).get();
                         out.append(v != null ? v : "");
                         i = j;
