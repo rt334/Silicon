@@ -815,7 +815,9 @@ public class LoicWeapon extends Weapon {
             SatelliteManager.SatelliteRecord rec = SatelliteManager.recordOf(unit.id);
             float checkX = mount.target instanceof Building b ? b.x : mount.aimX;
             float checkY = mount.target instanceof Building b ? b.y : mount.aimY;
-            if (isGroundJammedFor(rec, checkX, checkY)) {
+            // 子弹开启 scaleLife 会被截断在射程圆内，干扰穹顶检测必须使用截断后的实际弹着点
+            Vec2 clamped = clampAimPoint(shootX, shootY, checkX, checkY, bullet.range, arc.util.Tmp.v1);
+            if (isGroundJammedFor(rec, clamped.x, clamped.y)) {
                 s.jammedBlocked = true;
                 return;
             }
