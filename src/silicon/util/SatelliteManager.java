@@ -636,8 +636,20 @@ public class SatelliteManager {
     }
 
     /** 卫星**实体**的存在度（供绘制用）：按 unitId 查名册取该记录的存在度；
+     *  纯客机仅查本队名册（敌星无权威相位同步，若查残留记录会冻结淡入淡出导致永久隐身）；
      *  名册缺失（读档竞态、尚未登记）时按 1 处理，避免卫星在补建名册前隐形 */
     public static float presenceOf(int unitId) {
+        if (!isAuthority()) {
+            Team pt = Vars.player != null ? Vars.player.team() : null;
+            if (pt == null) return 1f;
+            Seq<SatelliteRecord> list = satRecords.get(pt);
+            if (list == null) return 1f;
+            for (int i = 0; i < list.size; i++) {
+                SatelliteRecord r = list.get(i);
+                if (r.unitId == unitId) return presence(r.orbit, scanU(r));
+            }
+            return 1f;
+        }
         SatelliteRecord r = recordOf(unitId);
         return r == null ? 1f : presence(r.orbit, scanU(r));
     }
@@ -1156,6 +1168,12 @@ public class SatelliteManager {
             if (teamId < 0 || teamId >= Team.all.length) return;
             Team team = Team.get(teamId);
             if (team == null) return;
+            // 纯客机切队后清除非本队残留记录，防止敌星/旧队名册滞留
+            if (!isAuthority()) {
+                for (ObjectMap.Entry<Team, Seq<SatelliteRecord>> e : satRecords) {
+                    if (e.key != team && e.value != null) e.value.clear();
+                }
+            }
             Seq<SatelliteRecord> list = satRecords.get(team, Seq::new);
             applyPrevIonIds.clear();
             applyCurIonIds.clear();

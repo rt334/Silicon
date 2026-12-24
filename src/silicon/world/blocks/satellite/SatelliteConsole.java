@@ -1333,6 +1333,9 @@ public class SatelliteConsole extends Block {
                     }
                     if (restored >= ROSTER_MAX) continue;
                     restored++;
+                    // 纯客机进房快照包含敌队控制台：仍须消费完字节保持流对齐，但绝不写入客机 satRecords，
+                    // 避免泄漏敌方名册及敌星相位冻结在进房时刻导致永远隐身（本队名册由 sat-state 下发）。
+                    if (Vars.net != null && Vars.net.client()) continue;
                     SatelliteManager.restoreRecord(team, unitId, channel, orbit, code, phase, type,
                             loicAmmo, loicAuto, loicAtk, mMode, mX, mY, mUnitId,
                             waveOffset, (byte) orbitDir, geoX, geoY, ecmCd, loicPrio);
@@ -1357,6 +1360,15 @@ public class SatelliteConsole extends Block {
                     scheduleLeadSec = Math.max(0f, Float.intBitsToFloat(read.i()));
                     scheduleOrbit = Mathf.clamp(read.b(), ORBIT_LEO, ORBIT_SSO);
                 } else {
+                    scheduleRemainingTicks = 0f;
+                    scheduleLeadSec = 0f;
+                    scheduleOrbit = selectedOrbit;
+                }
+                if (Vars.net != null && Vars.net.client()) {
+                    planHasTarget = false;
+                    planTargetX = 0f;
+                    planTargetY = 0f;
+                    scheduleActive = false;
                     scheduleRemainingTicks = 0f;
                     scheduleLeadSec = 0f;
                     scheduleOrbit = selectedOrbit;
