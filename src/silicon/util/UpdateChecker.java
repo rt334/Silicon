@@ -119,7 +119,7 @@ public class UpdateChecker {
         checkFrom(0, force, false);
     }
 
-    /** 依次尝试更新检查源：0..CDN_PREFIXES.length-1 为 CDN 加速源，最后一项为 GitHub API 直连 */
+    /** 依次尝试更新检查源：0 为 GitHub API 直连（首选，避免第三方反代篡改），1..CDN_PREFIXES.length 为 CDN 加速兜底 */
     static void checkFrom(int index, boolean force, boolean sawRateLimit) {
         if (index > CDN_PREFIXES.length) {
             checking = false;
@@ -130,7 +130,7 @@ public class UpdateChecker {
             }
             return;
         }
-        String url = index < CDN_PREFIXES.length ? CDN_PREFIXES[index] + API_URL : API_URL;
+        String url = index == 0 ? API_URL : CDN_PREFIXES[index - 1] + API_URL;
         Http.get(url).timeout(15000).error(err -> {
             SiliconLog.info("Update check failed, trying next source: " + url + " (" + err + ")");
             boolean rateLimited = sawRateLimit || (err instanceof Http.HttpStatusException
@@ -367,18 +367,37 @@ public class UpdateChecker {
         return null;
     }
 
-    /** 在单条 release 对象内查找首个 .jar 资产下载链接 */
+    /** 在单条 release 对象的顶层 assets 数组内查找首个来自本仓库 download 前缀的 .jar 资产下载链接 */
     static String findJarUrlInObject(String releaseObj) {
         if (releaseObj == null) return null;
-        int i = releaseObj.indexOf("\"browser_download_url\"");
-        while (i >= 0) {
-            int colon = releaseObj.indexOf(':', i + 22);
-            if (colon < 0) break;
-            int q = releaseObj.indexOf('"', colon + 1);
-            if (q < 0) break;
-            String url = parseJsonString(releaseObj, q);
-            if (url != null && url.endsWith(".jar")) return url;
-            i = releaseObj.indexOf("\"browser_download_url\"", q + 1);
+        int valStart = findTopLevelValueStart(releaseObj, "assets");
+        if (valStart < 0 || valStart >= releaseObj.length() || releaseObj.charAt(valStart) != '[') return null;
+        // 提取顶层 assets 数组范围，防止扫描到 release body 中伪造的 browser_download_url
+        int bracketDepth = 0;
+        int arrEnd = -1;
+        for (int i = valStart; i < releaseObj.length(); i++) {
+            char c = releaseObj.charAt(i);
+            if (c == '"') {
+                int end = findStringEnd(releaseObj, i);
+                if (end < 0) return null;
+                i = end;
+            } else if (c == '[') {
+                bracketDepth++;
+            } else if (c == ']') {
+                bracketDepth--;
+                if (bracketDepth == 0) {
+                    arrEnd = i;
+                    break;
+                }
+            }
+        }
+        if (arrEnd <= valStart) return null;
+        List<String> assets = splitTopLevelObjects(releaseObj.substring(valStart, arrEnd + 1));
+        for (String asset : assets) {
+            String url = readTopLevelJsonString(asset, "browser_download_url");
+            if (url != null && url.endsWith(".jar") && url.startsWith(DOWNLOAD_PREFIX)) {
+                return url;
+            }
         }
         return null;
     }
@@ -451,16 +470,16 @@ public class UpdateChecker {
         downloadFrom(0, onDone, onError);
     }
 
-    /** 依次尝试下载源：0..CDN_PREFIXES.length-1 为 CDN，最后一项为直连 */
+    /** 依次尝试下载源：0 为直连 GitHub（首选），1..CDN_PREFIXES.length 为 CDN 兜底 */
     static void downloadFrom(int index, Runnable onDone, Runnable onError) {
         if (index > CDN_PREFIXES.length) {
-            // 全部 CDN + 直连均失败
+            // 全部直连 + CDN 均失败
             downloading = false;
             downloadFailed = true;
             Core.app.post(onError);
             return;
         }
-        String url = index < CDN_PREFIXES.length ? CDN_PREFIXES[index] + downloadUrl : downloadUrl;
+        String url = index == 0 ? downloadUrl : CDN_PREFIXES[index - 1] + downloadUrl;
         // 下载大 jar 需要长超时(默认仅 8 秒);失败回调挂 .error,成功回调走 .submit
         Http.get(url).timeout(60000).error(err -> {
             // 网络失败：继续尝试下一个源（CDN 加速）
@@ -536,21 +555,64 @@ public class UpdateChecker {
     }
 
     /**
-     * 下载内容是否属于目标版本。
-     * <p>
-     * 本仓库没有发布 SHA-256 资产，无法做密码学校验；这里用**内容自校验**补一道：
-     * 读 jar 内 {@code mod.hjson} 的 {@code version}，与目标版本号比对。
-     * <ul>
-     *   <li>目标版本含数字段（如 {@code va0.13.0.1} 或从 {@code fork-latest} 提取的 {@code a0.14.1.9p}）
-     *       → 要求 jar 内 version 严格等于去 v 前缀后的目标版本，挡住第三方代理的过期缓存与错包。</li>
-     *   <li>目标版本不含数字段或 jar 内读不到 {@code mod.hjson} → 跳过版本比对，只靠 PK 魔数与长度。</li>
-     * </ul>
+     * 下载内容是否属于本模组且版本匹配（Fail-Closed）：
+     * 完整遍历整个 ZIP 到 EOF（挡住分块传输截断导致的半残包），
+     * 确认存在 {@code mod.hjson} 且 {@code name} 为 {@code silicon}；
+     * 目标版本含数字段时，要求 {@code version} 非空且严格等于去 v 前缀后的目标版本。
      */
     static boolean jarMatchesTarget(byte[] data) {
+        String modName = null;
+        String gotVer = null;
+        byte[] chunk = new byte[4096];
+        try (java.util.zip.ZipInputStream zin =
+                     new java.util.zip.ZipInputStream(new java.io.ByteArrayInputStream(data))) {
+            java.util.zip.ZipEntry e;
+            int entries = 0;
+            while ((e = zin.getNextEntry()) != null) {
+                entries++;
+                if ("mod.hjson".equals(e.getName())) {
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream(1024);
+                    int r;
+                    int total = 0;
+                    while ((r = zin.read(chunk)) != -1) {
+                        baos.write(chunk, 0, r);
+                        total += r;
+                        if (total >= 65536) return false;
+                    }
+                    if (total <= 0) return false;
+                    String text = new String(baos.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+                    for (String line : text.split("\n")) {
+                        String s = line.trim();
+                        if (s.startsWith("name:")) {
+                            modName = stripQuotes(s.substring("name:".length()).trim());
+                        } else if (s.startsWith("version:")) {
+                            gotVer = stripQuotes(s.substring("version:".length()).trim());
+                        }
+                    }
+                } else {
+                    // 完整读空条目以触发潜在 CRC / EOF 截断异常
+                    while (zin.read(chunk) != -1) {
+                        // consume
+                    }
+                }
+                zin.closeEntry();
+            }
+            if (entries == 0) return false;
+        } catch (Exception ignored) {
+            return false;
+        }
+        if (!"silicon".equals(modName)) return false;
         String want = latestDisplayVersion();
         if (want == null || want.isEmpty() || !hasVersionNumber(want)) return true;
-        String got = versionInJar(data);
-        return got == null || got.equals(want);
+        return gotVer != null && gotVer.equals(want);
+    }
+
+    private static String stripQuotes(String s) {
+        if (s != null && s.length() >= 2
+                && ((s.startsWith("\"") && s.endsWith("\"")) || (s.startsWith("'") && s.endsWith("'")))) {
+            return s.substring(1, s.length() - 1).trim();
+        }
+        return s;
     }
 
     /** 从 jar 字节里读出 mod.hjson 的 version 行；读不到返回 null。 */
@@ -573,7 +635,7 @@ public class UpdateChecker {
                     String text = new String(baos.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
                     for (String line : text.split("\n")) {
                         String s = line.trim();
-                        if (s.startsWith("version:")) return s.substring("version:".length()).trim();
+                        if (s.startsWith("version:")) return stripQuotes(s.substring("version:".length()).trim());
                     }
                     return null;
                 }
