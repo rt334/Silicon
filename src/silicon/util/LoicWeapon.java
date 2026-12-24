@@ -439,6 +439,12 @@ public class LoicWeapon extends Weapon {
             mount.rotate = false;
             mount.shoot = false;
             s.jammedBlocked = false;
+        } else if (!SatelliteManager.isAuthority()) {
+            // 非权威客机不自行运行敌我自主索敌（敌方客机无敌星名册，本地模拟会导致停火/失联的敌方 LOIC 产生幻影轰炸）。
+            // 权威端开火结果与反星光束经单位同步及 sat-loic-beam 下发。
+            mount.target = null;
+            mount.rotate = false;
+            mount.shoot = false;
         } else {
             // 无人接管模式：走自动索敌 + 指定优先种类 + 控制台手动优先打击流程
             boolean can = unit.canShoot();
@@ -820,14 +826,20 @@ public class LoicWeapon extends Weapon {
                 shootX, shootY, Mathf.random(0.95f, 1.05f), 0.9f);
 
         if (target != null) {
+            if (!SatelliteManager.isAuthority()) return;
             float hitX = target.x, hitY = target.y;
             float beamRot = Angles.angle(shootX, shootY, hitX, hitY);
-            // 卫星目标不生成可碰撞子弹：补齐完整轨道离子束 + 命中爆裂视觉链
-            SatelliteUnits.ionShootFx.at(shootX, shootY, beamRot);
-            SatelliteUnits.ionOrbitalBeamFx.at(shootX, shootY, beamRot, new float[]{hitX, hitY});
-            SatelliteUnits.ionHitFx.at(hitX, hitY, beamRot);
-            Fx.shockwave.at(hitX, hitY);
-            if (!SatelliteManager.isAuthority()) return;
+            // 卫星目标不生成可碰撞子弹：权威端本地播放（非无头）并向全员客机广播特效包，避免因 unitDeath 竞态丢光束
+            playLoicBeamFx(shootX, shootY, hitX, hitY, beamRot);
+            if (mindustry.Vars.net != null && mindustry.Vars.net.server() && Groups.player != null) {
+                String pkt = Math.round(shootX) + "," + Math.round(shootY) + "|"
+                        + Math.round(hitX) + "," + Math.round(hitY);
+                for (mindustry.gen.Player p : Groups.player) {
+                    if (p != null && p != mindustry.Vars.player && p.con != null) {
+                        Call.clientPacketReliable(p.con, "sat-loic-beam", pkt);
+                    }
+                }
+            }
             float beforeHealth = target.health;
             target.health -= bullet.damage;
             target.hitTime = 1f;
@@ -849,6 +861,15 @@ public class LoicWeapon extends Weapon {
             return;
         }
         super.shoot(unit, mount, shootX, shootY, rotation);
+    }
+
+    /** 播放 LOIC 反星轨道离子束与命中特效（仅客户端/听服本地） */
+    public static void playLoicBeamFx(float shootX, float shootY, float hitX, float hitY, float beamRot) {
+        if (mindustry.Vars.headless) return;
+        SatelliteUnits.ionShootFx.at(shootX, shootY, beamRot);
+        SatelliteUnits.ionOrbitalBeamFx.at(shootX, shootY, beamRot, new float[]{hitX, hitY});
+        SatelliteUnits.ionHitFx.at(hitX, hitY, beamRot);
+        Fx.shockwave.at(hitX, hitY);
     }
 
     // ————— 诊断辅助 —————

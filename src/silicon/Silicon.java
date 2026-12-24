@@ -904,6 +904,27 @@ public class Silicon extends Mod {
             // 定时/TOT 排程同步（服务器 → 同队客机）
             netClient.addPacketHandler("sat-schedule-sync", s -> Core.app.post(() ->
                     silicon.world.blocks.satellite.SatelliteConsole.applyScheduleSync(s)));
+            // LOIC 反星光束特效（服务器 → 客机）：格式 "sx,sy|hx,hy"
+            netClient.addPacketHandler("sat-loic-beam", s -> Core.app.post(() -> {
+                if (s == null) return;
+                try {
+                    String[] parts = s.split("\\|", -1);
+                    if (parts.length != 2) return;
+                    String[] sxy = parts[0].split(",", -1);
+                    String[] hxy = parts[1].split(",", -1);
+                    if (sxy.length != 2 || hxy.length != 2) return;
+                    float sx = Float.parseFloat(sxy[0].trim());
+                    float sy = Float.parseFloat(sxy[1].trim());
+                    float hx = Float.parseFloat(hxy[0].trim());
+                    float hy = Float.parseFloat(hxy[1].trim());
+                    if (!Float.isFinite(sx) || !Float.isFinite(sy) || !Float.isFinite(hx) || !Float.isFinite(hy)) return;
+                    float rot = arc.math.Angles.angle(sx, sy, hx, hy);
+                    silicon.util.SiliconSounds.playOrFallback("loic-beam", mindustry.gen.Sounds.shootForeshadow,
+                            sx, sy, arc.math.Mathf.random(0.95f, 1.05f), 0.9f);
+                    silicon.util.LoicWeapon.playLoicBeamFx(sx, sy, hx, hy, rot);
+                } catch (NumberFormatException ignoredBadBeam) {
+                }
+            }));
             // 高价值卫星被动 ECM 诱饵爆闪特效与客机拦截塔失锁镜像（服务器 → 全员客机）：格式 "x|y[|unitId]"
             netClient.addPacketHandler("sat-ecm-fx", s -> Core.app.post(() -> {
                 if (s == null) return;
