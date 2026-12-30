@@ -886,27 +886,38 @@ public class SignalOverlay {
         return findUpstream(rb, SignalSource.allSources(team), SignalRelay.allRelays(team));
     }
 
-    /** 查找中继器最近的同编码上游地面发射机（优先 15 格内信号源，其次更近源的激活同码中继） */
+    /** 查找中继器最近的同编码上游地面发射机（优先 15 格内正在发射的信号源，其次更近活源的激活同码中继，最后回退离线源） */
     private static Building findUpstream(SignalRelayBuild rb, Seq<SignalSourceBuild> sources, Seq<SignalRelayBuild> relays) {
         String code = rb.selectedSource;
         if (code == null || code.isEmpty()) return null;
         float maxR2 = (SignalSource.RADIUS * 8f) * (SignalSource.RADIUS * 8f);
 
-        SignalSourceBuild bestSrc = null;
-        float bestSrcD2 = maxR2;
-        float myMinSrcD2 = Float.MAX_VALUE;
+        SignalSourceBuild bestLiveSrc = null;
+        float bestLiveSrcD2 = maxR2;
+        SignalSourceBuild bestOfflineSrc = null;
+        float bestOfflineSrcD2 = maxR2;
+        float myMinLiveSrcD2 = Float.MAX_VALUE;
+        float myMinAnySrcD2 = Float.MAX_VALUE;
         for (int i = 0; i < sources.size; i++) {
             SignalSourceBuild sb = sources.get(i);
             if (sb.signal == null || !code.equals(sb.signal.name)) continue;
             float d2 = Mathf.dst2(rb.x, rb.y, sb.x, sb.y);
-            if (d2 < myMinSrcD2) myMinSrcD2 = d2;
-            if (d2 < bestSrcD2) {
-                bestSrcD2 = d2;
-                bestSrc = sb;
+            if (d2 < myMinAnySrcD2) myMinAnySrcD2 = d2;
+            if (sb.emitting()) {
+                if (d2 < myMinLiveSrcD2) myMinLiveSrcD2 = d2;
+                if (d2 < bestLiveSrcD2) {
+                    bestLiveSrcD2 = d2;
+                    bestLiveSrc = sb;
+                }
+            } else if (d2 < bestOfflineSrcD2) {
+                bestOfflineSrcD2 = d2;
+                bestOfflineSrc = sb;
             }
         }
-        if (bestSrc != null) return bestSrc;
+        if (bestLiveSrc != null) return bestLiveSrc;
 
+        boolean useLiveRef = myMinLiveSrcD2 < Float.MAX_VALUE;
+        float myMinSrcD2 = useLiveRef ? myMinLiveSrcD2 : myMinAnySrcD2;
         SignalRelayBuild bestRelay = null;
         float bestRelayD2 = maxR2;
         for (int i = 0; i < relays.size; i++) {
@@ -914,20 +925,21 @@ public class SignalOverlay {
             if (other == rb || !other.active || !code.equals(other.selectedSource)) continue;
             float d2 = Mathf.dst2(rb.x, rb.y, other.x, other.y);
             if (d2 >= bestRelayD2) continue;
-            float otherMinSrcD2 = minDist2ToSource(other.x, other.y, code, sources);
+            float otherMinSrcD2 = minDist2ToSource(other.x, other.y, code, sources, useLiveRef);
             if (otherMinSrcD2 < myMinSrcD2 - 1f || (Math.abs(otherMinSrcD2 - myMinSrcD2) <= 1f && other.id < rb.id)) {
                 bestRelayD2 = d2;
                 bestRelay = other;
             }
         }
-        return bestRelay;
+        return bestRelay != null ? bestRelay : bestOfflineSrc;
     }
 
-    private static float minDist2ToSource(float x, float y, String code, Seq<SignalSourceBuild> sources) {
+    private static float minDist2ToSource(float x, float y, String code, Seq<SignalSourceBuild> sources, boolean onlyEmitting) {
         float best = Float.MAX_VALUE;
         for (int i = 0; i < sources.size; i++) {
             SignalSourceBuild sb = sources.get(i);
             if (sb.signal == null || !code.equals(sb.signal.name)) continue;
+            if (onlyEmitting && !sb.emitting()) continue;
             float d2 = Mathf.dst2(x, y, sb.x, sb.y);
             if (d2 < best) best = d2;
         }

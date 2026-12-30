@@ -13,7 +13,9 @@ import arc.struct.Seq;
 import mindustry.Vars;
 import mindustry.game.Team;
 import mindustry.ui.Styles;
+import silicon.util.SatelliteManager;
 import silicon.util.SignalOverlay;
+import silicon.world.blocks.signal.SignalChannel;
 import silicon.world.blocks.signal.SignalJammer;
 import silicon.world.blocks.signal.SignalSource;
 import silicon.world.blocks.signal.SignalSource.SignalSourceBuild;
@@ -37,6 +39,10 @@ public class SignalOverlayHud {
     private static String lastLegendSig = "";
     /** 本帧是否需要重新 pack（只在图例重建/初始化后置位；文本读数变化不再触发布局） */
     private static boolean needPack = true;
+    /** 复用字符串与集合缓冲，消除 H 键开启时的每帧堆分配 */
+    private static final StringBuilder statusBuf = new StringBuilder(96);
+    private static final StringBuilder legendSigBuf = new StringBuilder(96);
+    private static final ObjectSet<String> legendSeen = new ObjectSet<>();
 
     /**
      * 固定列宽：光标读数每帧都在变（坐标位数、强度数字都会变），如果让 Label 决定宽度，
@@ -115,19 +121,19 @@ public class SignalOverlayHud {
         if (root == null) return;
 
         // 1) 状态行文本
-        StringBuilder sb = new StringBuilder(64);
-        sb.append(Core.bundle.get("signal.overlay.hint"));
+        statusBuf.setLength(0);
+        statusBuf.append(Core.bundle.get("signal.overlay.hint"));
         if (lockedCode != null) {
-            sb.append(Core.bundle.format("signal.overlay.view.locked", lockedCode));
+            statusBuf.append(Core.bundle.format("signal.overlay.view.locked", lockedCode));
         } else if (viewCode != null) {
-            sb.append(Core.bundle.format("signal.overlay.view.code", viewCode));
+            statusBuf.append(Core.bundle.format("signal.overlay.view.code", viewCode));
         } else {
-            sb.append(Core.bundle.get("signal.overlay.view.auto"));
+            statusBuf.append(Core.bundle.get("signal.overlay.view.auto"));
         }
         if (filterChannel >= 1 && filterChannel <= SignalJammer.CHANNEL_MAX) {
-            sb.append(Core.bundle.format("signal.overlay.view.channel", filterChannel));
+            statusBuf.append(Core.bundle.format("signal.overlay.view.channel", filterChannel));
         }
-        statusLabel.setText(sb.toString());
+        statusLabel.setText(statusBuf);
 
         // 2) 光标探针读数
         if (probe != null) {
@@ -176,14 +182,26 @@ public class SignalOverlayHud {
 
     private static String legendSignature(Team team) {
         Seq<SignalSourceBuild> srcs = SignalSource.allSources(team);
-        StringBuilder sb = new StringBuilder(srcs.size * 8);
-        sb.append(team == null ? -1 : team.id).append('|');
+        legendSigBuf.setLength(0);
+        legendSeen.clear();
+        legendSigBuf.append(team == null ? -1 : team.id).append('|');
         for (int i = 0; i < srcs.size; i++) {
             SignalSourceBuild s = srcs.get(i);
             if (s.signal == null) continue;
-            sb.append(s.signal.name).append('#').append(s.channel).append(',');
+            legendSeen.add(s.signal.name);
+            legendSigBuf.append(s.signal.name).append('#').append(s.channel).append(',');
         }
-        return sb.toString();
+        // 失去地面源但处于 18s 通信星应急维持期的编码同样纳入图例，避免 H 键图例突然消失
+        if (team != null) {
+            Seq<SatelliteManager.SatelliteRecord> sats = SatelliteManager.satellites(team);
+            for (int i = 0; i < sats.size; i++) {
+                SatelliteManager.SatelliteRecord r = sats.get(i);
+                if (r.code == null || r.code.isEmpty() || !legendSeen.add(r.code)) continue;
+                if (!SignalChannel.hasUplink(team, r.code)) continue;
+                legendSigBuf.append('~').append(r.code).append('#').append(r.channel).append(',');
+            }
+        }
+        return legendSigBuf.toString();
     }
 
     private static void rebuildLegend(Team team) {
@@ -195,13 +213,13 @@ public class SignalOverlayHud {
         autoButton.clicked(() -> SignalOverlay.setLockedCode(null));
         legendRow.add(autoButton).size(AUTO_BUTTON_WIDTH, 24f).padRight(3f);
 
-        ObjectSet<String> seen = new ObjectSet<>();
+        legendSeen.clear();
         Seq<SignalSourceBuild> srcs = SignalSource.allSources(team);
         for (int i = 0; i < srcs.size; i++) {
             SignalSourceBuild sb = srcs.get(i);
             if (sb.signal == null) continue;
             String code = sb.signal.name;
-            if (!seen.add(code)) continue;
+            if (!legendSeen.add(code)) continue;
             Color col = SignalOverlay.sourceColor(sb);
             String label = "[#" + col + "]●[] " + code + " [lightgray]#" + sb.channel + "[]";
             TextButton btn = new TextButton(label, Styles.flatTogglet);
@@ -210,6 +228,23 @@ public class SignalOverlayHud {
             btn.clicked(() -> SignalOverlay.toggleLockedCode(code));
             legendButtons.add(btn);
             legendRow.add(btn).size(LEGEND_BUTTON_WIDTH, 24f).padRight(3f);
+        }
+        if (team != null) {
+            Seq<SatelliteManager.SatelliteRecord> sats = SatelliteManager.satellites(team);
+            for (int i = 0; i < sats.size; i++) {
+                SatelliteManager.SatelliteRecord r = sats.get(i);
+                if (r.code == null || r.code.isEmpty() || !legendSeen.add(r.code)) continue;
+                if (!SignalChannel.hasUplink(team, r.code)) continue;
+                final String code = r.code;
+                Color col = SignalOverlay.signalColor(code, -1f);
+                String label = "[#" + col + "]◌[] " + code + " [#ffb35c]#" + r.channel + "[]";
+                TextButton btn = new TextButton(label, Styles.flatTogglet);
+                btn.name = code;
+                btn.getLabel().setFontScale(0.76f);
+                btn.clicked(() -> SignalOverlay.toggleLockedCode(code));
+                legendButtons.add(btn);
+                legendRow.add(btn).size(LEGEND_BUTTON_WIDTH, 24f).padRight(3f);
+            }
         }
     }
 

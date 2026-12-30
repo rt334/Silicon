@@ -272,7 +272,8 @@ public class RollGenerator extends PowerGenerator {
                 if (Time.time >= 60f || Time.time < 0f) {
                     int rollCount = snap.rollCount;
                     if (maxPowerGeneration > 0f && rollCount > 0) {
-                        maxPowerGeneration -= (changed - 0.015f * add) / rollCount * warmupProgress;
+                        // 乘以 Time.delta * INV_60 使回调速率按秒平滑收敛，消除高帧率放大与单帧打穿归零
+                        maxPowerGeneration -= (changed - 0.015f * add) / rollCount * warmupProgress * Time.delta * INV_60;
                     }
                     if (maxPowerGeneration < 0f) {
                         maxPowerGeneration = 0f;
@@ -284,8 +285,12 @@ public class RollGenerator extends PowerGenerator {
             float target = Math.max(0f, Math.min(roll, maxPowerGeneration));
             warmupProgress = Mathf.approachDelta(warmupProgress, target > 0f ? 1f : 0f, warmupSpeed);
 
-            // Calculate new power generation: smoothly approach target
-            currentPowerProduction = Math.max(0f, Mathf.lerp(lastCurrentPowerProduction, target, warmupProgress));
+            // Calculate new power generation: 以固定响应率平滑逼近 target，避免 warmupProgress 归零时把
+            // lastCurrentPowerProduction 永久锁死在非零值（幽灵发电）
+            currentPowerProduction = Math.max(0f, Mathf.lerpDelta(lastCurrentPowerProduction, target, warmupSpeed));
+            if (target <= 0f && currentPowerProduction < 1e-4f) {
+                currentPowerProduction = 0f;
+            }
         }
 
         /**
@@ -312,7 +317,7 @@ public class RollGenerator extends PowerGenerator {
          */
         @Override
         public byte version() {
-            return 7;
+            return 8;
         }
 
         /**
@@ -360,7 +365,7 @@ public class RollGenerator extends PowerGenerator {
         public double sense(LAccess sensor) {
             if (power != null && power.graph != null) {
                 if (sensor == LAccess.powerNetStored) return power.graph.getBatteryStored();
-                if (sensor == LAccess.powerNetCapacity) return power.graph.getBatteryCapacity();
+                if (sensor == LAccess.powerNetCapacity) return power.graph.getTotalBatteryCapacity();
             }
             return super.sense(sensor);
         }
@@ -375,6 +380,7 @@ public class RollGenerator extends PowerGenerator {
             write.f(currentPowerProduction);
             write.f(maxPowerGeneration);
             write.f(lastCurrentPowerProduction);
+            write.f(warmupProgress);
         }
 
         /**
@@ -388,9 +394,16 @@ public class RollGenerator extends PowerGenerator {
             currentPowerProduction = read.f();
             maxPowerGeneration = read.f();
             lastCurrentPowerProduction = read.f();
-            if (!Float.isFinite(currentPowerProduction)) currentPowerProduction = 0f;
-            if (!Float.isFinite(maxPowerGeneration)) maxPowerGeneration = 0f;
-            if (!Float.isFinite(lastCurrentPowerProduction)) lastCurrentPowerProduction = 0f;
+            if (!Float.isFinite(currentPowerProduction) || currentPowerProduction < 0f) currentPowerProduction = 0f;
+            if (!Float.isFinite(maxPowerGeneration) || maxPowerGeneration < 0f) maxPowerGeneration = 0f;
+            if (!Float.isFinite(lastCurrentPowerProduction) || lastCurrentPowerProduction < 0f) lastCurrentPowerProduction = 0f;
+            if (revision >= 8) {
+                warmupProgress = read.f();
+                if (!Float.isFinite(warmupProgress)) warmupProgress = 0f;
+                warmupProgress = Mathf.clamp(warmupProgress, 0f, 1f);
+            } else {
+                warmupProgress = currentPowerProduction > 0f ? 1f : 0f;
+            }
         }
     }
 }

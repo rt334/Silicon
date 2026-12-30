@@ -263,17 +263,32 @@ public class SignalSource extends Block {
             if (curJam < HOP_TRIGGER_JAM) return;
             int clean = SignalChannel.cleanestChannel(team, x, y, this);
             if (clean == channel) return;
-            float nextJam = SignalChannel.jammerAt(clean, x, y);
-            if (curJam - nextJam < HOP_MIN_GAIN) return;
+            // 收益判定与 cleanestChannel 使用同一套外部噪声（CCI + ACI + Jammer），避免口径分叉
+            float curNoise = SignalChannel.lastCleanNoise(channel);
+            float nextNoise = SignalChannel.lastCleanNoise(clean);
+            if (curNoise - nextNoise < HOP_MIN_GAIN) return;
             channel = clean;
             hopCooldown = HOP_COOLDOWN_TICKS;
             SignalChannel.bumpRevision();
             if (Vars.net.server()) {
                 silicon.util.NetSync.sendTeamConfig(this, Integer.valueOf(clean));
             }
-            // 同步绑定本编码的在轨卫星频段，避免地面跳频后卫星留在被干扰频段
+            // 同步同队同编码的备源与在轨卫星频段，避免跳频后主备地面源分裂在两个信道上
             if (signal != null) {
-                silicon.util.SatelliteManager.syncSatChannelForCode(team, signal.name, clean);
+                String code = signal.name;
+                Seq<SignalSourceBuild> peers = allSources(team);
+                for (int i = 0; i < peers.size; i++) {
+                    SignalSourceBuild other = peers.get(i);
+                    if (other == this || other.signal == null || !code.equals(other.signal.name)) continue;
+                    if (other.channel != clean) {
+                        other.channel = clean;
+                        other.hopCooldown = HOP_COOLDOWN_TICKS;
+                        if (Vars.net.server()) {
+                            silicon.util.NetSync.sendTeamConfig(other, Integer.valueOf(clean));
+                        }
+                    }
+                }
+                silicon.util.SatelliteManager.syncSatChannelForCode(team, code, clean);
             }
         }
 

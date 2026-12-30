@@ -189,7 +189,15 @@ public class SiliconSounds {
         if (exclusive.contains(name) && playing.contains(name)) {
             return -1; // 上一次播放未结束，拒绝本次请求
         }
-        int id = positional ? s.at(x, y, volume) : s.play(volume);
+        // Sound.at(x, y, float) 第 3 参是 pitch 不是 volume；且 Sound.play(float) 不自动乘 sfxVolume
+        int id;
+        if (positional) {
+            id = s.at(x, y, 1f, volume);
+        } else {
+            float sfx = Core.audio != null ? Core.audio.sfxVolume : 1f;
+            float scaled = volume * sfx;
+            id = scaled > 0.005f ? s.play(scaled) : -1;
+        }
         if (id >= 0 && exclusive.contains(name)) {
             playing.add(name);
             Float dur = exclusiveDuration.get(name);

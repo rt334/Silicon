@@ -77,7 +77,7 @@ public class BlockSearchLogicTest {
         check("消除噪音：'si' 不再误命中 '沙石' (sha shi)",
                 sNoiseSi == 0,
                 "score=" + sNoiseSi);
-        int sSingleVowel = score("sand-stone", "沙石", table, "a");
+        int sSingleVowel = score("rock-block", "沙石", table, "a");
         check("消除单字母元音噪音：'a' 不命中 '沙石'",
                 sSingleVowel == 0,
                 "score=" + sSingleVowel);

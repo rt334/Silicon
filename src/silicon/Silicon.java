@@ -843,7 +843,11 @@ public class Silicon extends Mod {
                         i -> Core.bundle.get("setting.pauseMode.value." + i, String.valueOf(i)),
                         i -> {
                             Vars.pauseMode = i;
-                            if (net.client()) Call.serverPacketReliable("pause-setmode", String.valueOf(i));
+                            if (net.client()) {
+                                Call.serverPacketReliable("pause-setmode", String.valueOf(i));
+                            } else if (net.server()) {
+                                broadcastPauseWhitelistToAdmins();
+                            }
                         });
                 st.checkPref("pauseRequest", true);
                 st.pref(new CustomSetting(t -> {
@@ -991,6 +995,26 @@ public class Silicon extends Mod {
                             sx, sy, arc.math.Mathf.random(0.95f, 1.05f), 0.9f);
                     silicon.util.LoicWeapon.playLoicBeamFx(sx, sy, hx, hy, rot);
                 } catch (NumberFormatException ignoredBadBeam) {
+                }
+            }));
+            // LOIC 自动对地打击视觉同步（服务器 → 可见远端客机）：格式 "unitId|teamId|sx,sy|ax,ay"
+            netClient.addPacketHandler("sat-loic-ground", s -> Core.app.post(() -> {
+                if (s == null) return;
+                try {
+                    String[] parts = s.split("\\|", -1);
+                    if (parts.length != 4) return;
+                    int unitId = Integer.parseInt(parts[0].trim());
+                    int teamId = Integer.parseInt(parts[1].trim());
+                    String[] sxy = parts[2].split(",", -1);
+                    String[] axy = parts[3].split(",", -1);
+                    if (sxy.length != 2 || axy.length != 2) return;
+                    float sx = Float.parseFloat(sxy[0].trim());
+                    float sy = Float.parseFloat(sxy[1].trim());
+                    float ax = Float.parseFloat(axy[0].trim());
+                    float ay = Float.parseFloat(axy[1].trim());
+                    if (!Float.isFinite(sx) || !Float.isFinite(sy) || !Float.isFinite(ax) || !Float.isFinite(ay)) return;
+                    silicon.util.LoicWeapon.playLoicGroundShotFx(unitId, teamId, sx, sy, ax, ay);
+                } catch (NumberFormatException ignoredBadGround) {
                 }
             }));
             // ASAT 拦截炮开火特效同步（服务器 → 远端客机）：格式 "tx,ty|ux,uy|killed"
@@ -1163,6 +1187,15 @@ public class Silicon extends Mod {
     }
 
     /**
+     * 判断玩家 UUID 是否有效。
+     * Mindustry 客机端上所有玩家的 {@code Player.con} 为 {@code null}，导致 {@code Player.uuid()}
+     * 恒返回占位符 {@code "[LOCAL]"}，绝不能把该占位符当作真实白名单 UUID。
+     */
+    private static boolean isValidPlayerUuid(String uid) {
+        return uid != null && !uid.isEmpty() && !"[LOCAL]".equals(uid);
+    }
+
+    /**
      * 把管理员输入（玩家名或 UUID）解析成白名单条目（UUID）。
      * 在线玩家按 UUID 精确匹配或按名字（忽略颜色码与大小写）匹配后取其 UUID；
      * 找不到（或本端拿不到 UUID，如客户端）时原样返回，由服务端再次解析。
@@ -1177,7 +1210,7 @@ public class Silicon extends Mod {
             for (Player q : mindustry.gen.Groups.player) {
                 if (q == null) continue;
                 String uid = q.uuid();
-                if (uid == null || uid.isEmpty()) continue;
+                if (!isValidPlayerUuid(uid)) continue;
                 if (in.equals(uid) || plain.equalsIgnoreCase(arc.util.Strings.stripColors(q.name))) return uid;
             }
         }
@@ -1186,9 +1219,11 @@ public class Silicon extends Mod {
 
     /** 白名单条目的显示文字：在线玩家显示“名字 (UUID)”，其余原样显示。 */
     private static String pauseEntryLabel(String entry) {
-        if (entry != null && mindustry.gen.Groups.player != null) {
+        if (isValidPlayerUuid(entry) && mindustry.gen.Groups.player != null) {
             for (Player q : mindustry.gen.Groups.player) {
-                if (q != null && entry.equals(q.uuid())) return q.name + " (" + entry + ")";
+                if (q != null && isValidPlayerUuid(q.uuid()) && entry.equals(q.uuid())) {
+                    return q.name + " (" + entry + ")";
+                }
             }
         }
         return entry;
@@ -1207,7 +1242,9 @@ public class Silicon extends Mod {
         final Runnable[] rebuild = new Runnable[1];
         final arc.func.Cons<String> grantName = raw -> {
             String cleaned = raw == null ? "" : raw.replace("\r", "").replace("\n", "").trim();
-            String input = resolvePauseTarget(cleaned);
+            // 远端管理员无权读取其他玩家的真实 UUID（Player.uuid() 在客机恒返回 "[LOCAL]"），
+            // 直接把清洗后的玩家名或 UUID 发给服务端，由服务端完成真实 UUID 解析与去重。
+            String input = remote ? cleaned : resolvePauseTarget(cleaned);
             if (input == null || input.isEmpty()) return;
             if (input.length() > MAX_PAUSE_NAME_LEN) {
                 if (ui != null) ui.showInfoToast(Core.bundle.get("hubWhitelist.tooLong"), 2f);
@@ -1290,7 +1327,7 @@ public class Silicon extends Mod {
                 t.button(Core.bundle.get("hubWhitelist.add"), Styles.flatBordert, submit).size(72f, 38f);
             }).width(paneW).padBottom(8f).row();
 
-            // 在线玩家一键快捷添加（多人局中免手动敲颜色代码或长名字；按 UUID 授权防昵称伪造）
+            // 在线玩家一键快捷添加（多人局中免手动敲颜色代码或长名字；主机按 UUID 授权防昵称伪造，远端传名字由服务端解析）
             if (state != null && state.isGame() && Groups.player != null && Groups.player.size() > 0) {
                 int addable = 0;
                 for (Player p : Groups.player) {
@@ -1298,7 +1335,7 @@ public class Silicon extends Mod {
                     String pname = p.name.trim();
                     if (pname.isEmpty()) continue;
                     String uid = p.uuid();
-                    String key = (uid != null && !uid.isEmpty()) ? uid : pname;
+                    String key = (!remote && isValidPlayerUuid(uid)) ? uid : pname;
                     if (!entries.contains(key)) {
                         addable++;
                     }
@@ -1313,7 +1350,7 @@ public class Silicon extends Mod {
                             final String pname = p.name.trim();
                             if (pname.isEmpty()) continue;
                             final String uid = p.uuid();
-                            final String key = (uid != null && !uid.isEmpty()) ? uid : pname;
+                            final String key = (!remote && isValidPlayerUuid(uid)) ? uid : pname;
                             if (entries.contains(key)) continue;
                             online.button("+ " + pname, Styles.cleart, () -> grantName.get(key))
                                     .height(32f).padRight(4f).padBottom(2f);

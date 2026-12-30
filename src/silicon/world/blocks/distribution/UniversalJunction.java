@@ -241,7 +241,14 @@ public class UniversalJunction extends Block {
             int steps = 0;
             final int maxSteps = 8;
             while (moveProgress >= step && steps < maxSteps) {
+                boolean anyBuffered = buffer.indexes[0] > 0 || buffer.indexes[1] > 0
+                        || buffer.indexes[2] > 0 || buffer.indexes[3] > 0;
                 if (moveItem()) {
+                    moveProgress -= step;
+                    steps++;
+                } else if (anyBuffered) {
+                    // 有货但出口受阻时同样消费一个步长，保证 blockCount 严格按 moveTime 推进，
+                    // 杜绝高帧率（如 144 FPS）每帧重复触发误报堵塞/提前溢出降级
                     moveProgress -= step;
                     steps++;
                 } else {

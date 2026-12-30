@@ -94,7 +94,14 @@ public class GeneratorPump extends LiquidBlock {
         }) {
             @Override
             public float efficiency(mindustry.gen.Building build) {
-                return requestedPower(build) <= 0.0001f ? 1f : super.efficiency(build);
+                if (requestedPower(build) <= 0.0001f) return 1f;
+                // 冷启动自举放行：净发电型发电泵立在水面上、但电网尚无其他电源或电池存电（graphCold）时，
+                // 放行初始 1.0 效率让泵抽出第一口水并进入净发电态，避免 status=0 → 效率=0 → 永不抽水的死锁。
+                EasierMdyGeneratorPumpBuild b = (EasierMdyGeneratorPumpBuild) build;
+                if (b.amount > 0f && powerProduction > powerConsumption && b.isGraphCold()) {
+                    return 1f;
+                }
+                return super.efficiency(build);
             }
         });
     }
@@ -325,18 +332,22 @@ public class GeneratorPump extends LiquidBlock {
             }
         }
 
+        boolean isGraphCold(){
+            return power != null && power.graph != null
+                    && power.graph.getLastPowerProduced() <= 0.0001f
+                    // 电网零需求（仅接已充电电池而无任何负载/产者）时 PowerGraph 不会放电池，status 恒 0；
+                    // 此时亦应允许泵启动发电，否则接入已充电池后永久停机死锁
+                    && (power.graph.getLastPowerStored() <= 0.0001f
+                        || power.graph.getLastPowerNeeded() <= 0.0001f);
+        }
+
         @Override
         public boolean shouldConsume(){
             // 自举守卫:本方块 outputsPower 且带非缓冲 consPower → 同时进 producers+consumers。
             // 冷启动电网(本泵是第一台/唯一发电机)上 produced=0 → coverage=0 → status=0 →
             // 永不泵水 → 永不发电,自举死锁,空电池也无济于事(存量 0 不放电)。
             // 电网尚无任何产出时放行消费让泵转起来,此后正常按 status 门控。
-            boolean graphCold = power != null && power.graph != null
-                    && power.graph.getLastPowerProduced() <= 0.0001f
-                    // 电网零需求（仅接已充电电池而无任何负载/产者）时 PowerGraph 不会放电池，status 恒 0；
-                    // 此时亦应允许泵启动发电，否则接入已充电池后永久停机死锁
-                    && (power.graph.getLastPowerStored() <= 0.0001f
-                        || power.graph.getLastPowerNeeded() <= 0.0001f);
+            boolean graphCold = isGraphCold();
             return enabled && (amount != 0 || liquids.currentAmount() != 0)
                     && power != null && (power.status != 0 || graphCold);
         }

@@ -189,6 +189,18 @@ public class SignalDetector extends Block {
         Draw.color(SignalJammer.JAM_COLOR, 0.92f * alpha);
         Lines.line(x, y, tipX, tipY);
         Fill.poly(tipX, tipY, 3, 4.5f, angle);
+
+        // 延伸半透明虚线方位引导线（总长约 22.5 格，便于双探测器在 15 格干扰半径外缘目视交叉定位，且不泄露距离）
+        final float guideExt = 128f;
+        final float dashLen = 8f;
+        final float gapLen = 6f;
+        Lines.stroke(1.1f);
+        for (float d = r + 4f; d < r + guideExt; d += dashLen + gapLen) {
+            float dEnd = Math.min(r + guideExt, d + dashLen);
+            float fade = 1f - (d - r) / guideExt;
+            Draw.color(SignalJammer.JAM_COLOR, 0.42f * fade * alpha);
+            Lines.line(x + dir.x * d, y + dir.y * d, x + dir.x * dEnd, y + dir.y * dEnd);
+        }
         Draw.reset();
     }
 

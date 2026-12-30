@@ -25,6 +25,7 @@ import arc.scene.ui.ImageButton;
 import arc.scene.ui.Label;
 import arc.scene.ui.ScrollPane;
 import arc.scene.ui.Tooltip;
+import arc.scene.ui.layout.Scl;
 import arc.scene.ui.layout.Table;
 import arc.struct.ObjectMap;
 import arc.struct.ObjectSet;
@@ -89,6 +90,8 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
     private final Vec2 tmpVec2 = new Vec2();
     /** 已读消息集合：客户端面板视图状态，独立于消息系统；新消息默认未读。 */
     private final ObjectSet<Message> readMessages = new ObjectSet<>();
+    /** 听服房主本地隐藏的瞬时消息集合：避免房主清面板/超时把服务器权威队列中其他队或晚加入玩家的回放删掉。 */
+    private final ObjectSet<Message> dismissedMessages = new ObjectSet<>();
     /** 上次展开时间（秒）：展开过渡期内不标记已读。 */
     private float expandTime = -1000.0f;
     /** 待处理：下一帧把滚动条钉在顶部（最新在上）。暂停时也能触发。 */
@@ -131,7 +134,13 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
     public MessagePanel() {
         this.top().left();
         MessageSystem.instance.setListener(this);
-        this.list.expireListener = MessageSystem.instance::remove;
+        this.list.expireListener = msg -> {
+            if (Vars.net != null && Vars.net.server()) {
+                this.dismissLocal(msg);
+            } else {
+                MessageSystem.instance.remove(msg);
+            }
+        };
         this.list.onRemoveFinished = row -> {
             int i = this.list.getChildren().indexOf(row);
             if (i >= 0) {
@@ -146,7 +155,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
     public void act(float delta) {
         super.act(delta);
         this.refreshTitleBarColor();
-        if (this.expanded && this.pane != null && Time.globalTime - this.expandTime > 0.35f) {
+        if (this.expanded && this.pane != null && Time.globalTime - this.expandTime > 0.35f * 60f) {
             this.markVisibleRead();
         }
         if (this.expanded && this.pane != null && Core.scene != null && !this.hasMouse() && Core.scene.getScrollFocus() == this.pane) {
@@ -199,7 +208,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
         }
         this.unreadLabel.color.a = this.unreadLabelAlpha;
         this.unreadLabel.visible = this.unreadLabelAlpha > 0.01f;
-        this.unreadLabel.setPosition(this.getWidth() + 10.0f, 8.0f);
+        this.unreadLabel.setPosition(this.getWidth() + Scl.scl(10.0f), Scl.scl(8.0f));
     }
 
     /** 驱动展开/收起两阶段切换：控制气泡左滑入/左滑出的时机，并在完成后重建面板。 */
@@ -223,7 +232,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
             }
             case EXPAND_IN -> {
                 // 面板加宽到约 75% 时，让固定宽度的气泡从屏幕左侧向右滑入
-                float collW = COLLAPSED_WIDTH;
+                float collW = collapsedWidth();
                 float fullW = this.bubbleWidth;
                 float threshold = collW + (fullW - collW) * 0.75f;
                 boolean wideEnough = this.width >= threshold;
@@ -305,6 +314,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
 
     /** 本观看者是否可见某消息：全局消息所有玩家可收；同队消息仅同队可收；无队伍消息不限制。多人下由面板（客户端）过滤展示。 */
     private boolean visible(Message m) {
+        if (this.dismissedMessages.contains(m)) return false;
         return m.visibleTo(this.activeTeam());
     }
 
@@ -323,22 +333,27 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
         SiliconMessagePanelHolder.panel = panel;
     }
 
-    /** 目标宽度：展开 = 屏宽百分比，收起 = 固定窄条。 */
+    private static float collapsedWidth() {
+        return Scl.scl(COLLAPSED_WIDTH);
+    }
+
+    /** 目标宽度：展开 = 屏宽百分比，收起 = 固定窄条（按 DPI 缩放）。 */
     private float targetWidth() {
         if (this.expanded) {
             float w = Core.graphics.getWidth();
             return Mathf.clamp(this.widthPercentSetting() / 100.0f, 0.05f, 0.9f) * w;
         }
-        return 48.0f;
+        return collapsedWidth();
     }
 
         /** 收起阶段：在气泡移出 75% 后开始收窄面板宽度（仍显示剩余的气泡，与其滑出重叠）。 */
     private void beginPanelNarrow() {
-        if (this.width <= COLLAPSED_WIDTH + 1f) {
+        float collW = collapsedWidth();
+        if (this.width <= collW + 1f) {
             return;
         }
         this.clearActions();
-        this.actions(Actions.sizeTo(COLLAPSED_WIDTH, this.height, Animated.DURATION, Animated.INTERP));
+        this.actions(Actions.sizeTo(collW, this.height, Animated.DURATION, Animated.INTERP));
     }
 
     /** 收起态的滚动条配置：隐藏滚动条并禁用滚动。 */
@@ -374,7 +389,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
         float panelHeight = Math.max(40.0f, Mathf.clamp(this.topPercentSetting() / 100.0f, 0.0f, 1.0f) * h);
         float fromWidth = this.width > 0.0f ? this.width : Core.graphics.getWidth();
         float toWidth = this.targetWidth();
-        float contentWidth = toWidth - 8.0f; // 面板内容宽（去掉两侧 padding）
+        float contentWidth = toWidth - Scl.scl(8.0f); // 面板内容宽（去掉两侧 Table.pad(4f) 缩放后宽度）
         this.clearChildren();
         this.hasPrevTitleColor = false;
         this.setSize(fromWidth, panelHeight);
@@ -430,7 +445,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
         this.pane.layout();
         float scrollW = this.expanded ? this.pane.getScrollBarWidth() : 0f;
         // 气泡行宽 = 内容宽 - 右侧 pad(4) - 滚动条宽（左侧滚动条占宽已由 pane 预留并右移内容区）
-        this.bubbleWidth = Math.max(0.0f, contentWidth - 4.0f - scrollW);
+        this.bubbleWidth = Math.max(0.0f, contentWidth - Scl.scl(4.0f) - scrollW);
         this.list.setBubbleWidth(this.bubbleWidth);
         this.scrollModeDelay = 0.27f; // 稍后（真实帧计时，暂停也触发）按展开/收起态应用滚动条配置
         this.add(this.pane).grow().pad(this.expanded ? 4.0f : 2.0f, 4.0f, 4.0f, 4.0f).padBottom(6.0f);
@@ -488,14 +503,23 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
         style.imageUpColor = Color.white;
         ImageButton btn = new ImageButton(style);
         btn.resizeImage(14.0f);
-        btn.setSize(26.0f, 26.0f);
+        btn.setSize(Scl.scl(26.0f), Scl.scl(26.0f));
         btn.touchable = Touchable.enabled;
         btn.clicked(() -> {
             // 按下垃圾桶按钮的即时反馈音（先播音效再清空，清空本身会逐条播移除动画）
             SiliconSounds.play("clean-panel");
-            MessageSystem.instance.clearAnimated();
+            if (Vars.net != null && Vars.net.server()) {
+                // 听服主机只隐藏本机面板可见的瞬时消息，避免清空服务器权威队列影响其他队伍/晚加入回放
+                for (int i = MessageSystem.instance.size() - 1; i >= 0; i--) {
+                    Message m = MessageSystem.instance.get(i);
+                    if (m.type == MessageType.PERSISTENT || !this.visible(m)) continue;
+                    this.dismissLocal(m);
+                }
+            } else {
+                MessageSystem.instance.clearAnimated();
+            }
         });
-        btn.setPosition(2.0f, panelHeight + 6.0f);
+        btn.setPosition(Scl.scl(2.0f), panelHeight + Scl.scl(6.0f));
         btn.setColor(1.0f, 1.0f, 1.0f, 0.0f);
         btn.actions(Actions.alpha(1.0f, Animated.DURATION, Animated.INTERP));
         this.addChild(btn);
@@ -576,9 +600,23 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
         SiliconSounds.playMessage(msg.sound);
     }
 
+    /** 听服房主本地隐藏一条瞬时消息（仅影响房主 HUD，不从服务器权威队列删除） */
+    private void dismissLocal(Message msg) {
+        if (msg == null || msg.type == MessageType.PERSISTENT) return;
+        this.dismissedMessages.add(msg);
+        this.readMessages.remove(msg);
+        MessageRow row = this.findRow(msg);
+        if (row != null && !row.removing) {
+            row.removing = true;
+            row.exitTime = 0.0f;
+            row.removedFinished = false;
+        }
+    }
+
     @Override
     public void messageRemoved(Message msg, int index) {
         this.readMessages.remove(msg);
+        this.dismissedMessages.remove(msg);
         MessageRow row = this.findRow(msg);
         if (row == null || row.removing) {
             return;
@@ -591,6 +629,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
     @Override
     public void messageTrimmed(Message msg, int index) {
         this.readMessages.remove(msg);
+        this.dismissedMessages.remove(msg);
         MessageRow row = this.findRow(msg);
         if (row == null) {
             return;
@@ -602,6 +641,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
     @Override
     public void messagesCleared() {
         this.readMessages.clear();
+        this.dismissedMessages.clear();
         this.list.clearChildren();
         this.list.setHeight(0.0f);
         this.list.invalidateHierarchy();
@@ -823,7 +863,7 @@ public class MessagePanel extends Table implements MessageSystem.Listener {
         /** 每帧把每行放置到目标位置，并驱动插入/移除/收展滑动动画（气泡固定宽度，不随面板收缩）。 */
         private void reflow(float delta) {
             float contentW = this.bubbleW;
-            float inset = this.expanded ? 4.0f : 0.0f; // 气泡起始 x（左侧滚动条已由 pane 内部预留位）
+            float inset = this.expanded ? Scl.scl(4.0f) : 0.0f; // 气泡起始 x（左侧滚动条已由 pane 内部预留位）
             Seq<MessageRow> rows = this.tmpRows;
             rows.clear();
             for (Element e : this.getChildren()) {

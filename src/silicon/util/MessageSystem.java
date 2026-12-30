@@ -330,8 +330,9 @@ public class MessageSystem {
         }
     }
 
-    /** 消息行上限（默认 40，范围 20~100）。 */
+    /** 消息行上限（默认 40，范围 20~100）。裸无头/单元测试下 Core.settings 为空时安全回退默认值。 */
     public static int maxMessagesSetting() {
+        if (Core.settings == null) return DEFAULT_MAX_MESSAGES;
         return Mathf.clamp(Core.settings.getInt(SET_MAX_MESSAGES, DEFAULT_MAX_MESSAGES), MIN_MAX_MESSAGES, MAX_MAX_MESSAGES);
     }
 

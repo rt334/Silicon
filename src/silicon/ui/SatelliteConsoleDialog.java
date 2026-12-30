@@ -41,6 +41,7 @@ import mindustry.gen.Icon;
 import mindustry.gen.Tex;
 import mindustry.gen.Unit;
 import mindustry.graphics.Pal;
+import mindustry.graphics.Shaders;
 import mindustry.input.DesktopInput;
 import mindustry.type.ItemStack;
 import mindustry.ui.Bar;
@@ -2713,6 +2714,38 @@ public class SatelliteConsoleDialog extends BaseDialog {
                 TextureRegion reg = Draw.wrap(tex);
                 Draw.color(COL_MAP_TINT, 0.58f * parentAlpha);
                 Draw.rect(reg, mapX + mapW * 0.5f, mapY + mapH * 0.5f, mapW, mapH);
+                // 迷雾规则开启时叠加原版动态/静态战争迷雾，禁止经由轨道雷达小地图底图透视未探索区域敌方建筑
+                if (Vars.state != null && Vars.state.rules.fog
+                        && Vars.renderer.fog != null && Vars.fogControl != null
+                        && Vars.player != null && Vars.fogControl.getDiscovered(Vars.player.team()) != null
+                        && Shaders.fog != null) {
+                    Texture dynTex = Vars.renderer.fog.getDynamicTexture();
+                    Texture statTex = Vars.state.rules.staticFog ? Vars.renderer.fog.getStaticTexture() : null;
+                    if (dynTex != null) {
+                        Texture.TextureFilter prevDynMin = dynTex.getMinFilter();
+                        Texture.TextureFilter prevDynMag = dynTex.getMagFilter();
+                        Texture.TextureFilter prevStatMin = statTex != null ? statTex.getMinFilter() : null;
+                        Texture.TextureFilter prevStatMag = statTex != null ? statTex.getMagFilter() : null;
+                        Draw.shader(Shaders.fog);
+                        dynTex.setFilter(Texture.TextureFilter.nearest);
+                        Tmp.tr1.set(dynTex);
+                        Tmp.tr1.set(0f, 1f, 1f, 0f);
+                        float dynAlpha = Float.isNaN(Vars.state.rules.dynamicColor.a)
+                                ? 0.5f : Math.max(0.5f, Vars.state.rules.dynamicColor.a);
+                        Draw.color(Vars.state.rules.dynamicColor, dynAlpha * parentAlpha);
+                        Draw.rect(Tmp.tr1, mapX + mapW * 0.5f, mapY + mapH * 0.5f, mapW, mapH);
+                        if (statTex != null) {
+                            statTex.setFilter(Texture.TextureFilter.nearest);
+                            Tmp.tr1.texture = statTex;
+                            Draw.color(0f, 0f, 0f, parentAlpha);
+                            Draw.rect(Tmp.tr1, mapX + mapW * 0.5f, mapY + mapH * 0.5f, mapW, mapH);
+                        }
+                        Draw.color();
+                        Draw.shader();
+                        dynTex.setFilter(prevDynMin, prevDynMag);
+                        if (statTex != null) statTex.setFilter(prevStatMin, prevStatMag);
+                    }
+                }
             }
 
             // 2) 经纬战术网格 + 扫描线

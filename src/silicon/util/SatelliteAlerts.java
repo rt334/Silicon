@@ -35,11 +35,15 @@ public final class SatelliteAlerts {
     public static final float LOIC_ALERT_COOLDOWN = 30f * 60f;
     /** 同一友方卫星的受击告警冷却（15 秒 = 900 tick） */
     public static final float DAMAGE_ALERT_COOLDOWN = 15f * 60f;
+    /** 同一信号编码进入 18s 应急维持窗口的告警冷却（20 秒 = 1200 tick） */
+    public static final float GRACE_ALERT_COOLDOWN = 20f * 60f;
 
     /** (teamId << 32 | unitId) -> 上次触发敌方 LOIC 告警的时刻（tick） */
     private static final LongMap<Float> lastLoicAlert = new LongMap<>();
     /** unitId -> 上次触发友方卫星受击告警的时刻（tick） */
     private static final IntFloatMap lastDamageAlert = new IntFloatMap();
+    /** teamId + ":" + code -> 上次触发应急维持告警的时刻（tick） */
+    private static final arc.struct.ObjectMap<String, Float> lastGraceAlert = new arc.struct.ObjectMap<>();
     /** 清理 lastLoicAlert 时的复用键缓冲（LongMap 迭代中不可直接 remove） */
     private static final LongSeq forgetKeys = new LongSeq();
     /** 发射告警时复用敌方队伍去重表，避免临时分配 */
@@ -51,9 +55,10 @@ public final class SatelliteAlerts {
     private static final int LEVEL_WARNING = 1;
     private static final int LEVEL_EMERGENCY = 2;
 
-    /** 诊断/测试用计数器：本局累计发出的敌方 LOIC 告警数与友方受击告警数 */
+    /** 诊断/测试用计数器：本局累计发出的敌方 LOIC 告警数、友方受击告警数与上行应急维持告警数 */
     private static int loicAlertCount = 0;
     private static int damageAlertCount = 0;
+    private static int graceAlertCount = 0;
 
     private SatelliteAlerts() {
     }
@@ -62,8 +67,10 @@ public final class SatelliteAlerts {
     public static void clear() {
         lastLoicAlert.clear();
         lastDamageAlert.clear();
+        lastGraceAlert.clear();
         loicAlertCount = 0;
         damageAlertCount = 0;
+        graceAlertCount = 0;
     }
 
     /** 卫星坠毁时清理该单位在受击冷却表与敌方 LOIC 告警表中的全部记录 */
@@ -90,6 +97,34 @@ public final class SatelliteAlerts {
 
     public static int damageAlertCount() {
         return damageAlertCount;
+    }
+
+    public static int graceAlertCount() {
+        return graceAlertCount;
+    }
+
+    /**
+     * 某编码最后一个地面信号源失联并进入 18 秒通信星应急维持窗口时触发：
+     * 按 (team, code) 节流向本队推送警告，提醒及时补建同编码地面源。
+     *
+     * @return 是否实际发出告警
+     */
+    public static boolean onUplinkGraceStarted(Team team, String code, float now) {
+        if (team == null || code == null || code.isEmpty()) return false;
+        if (!SatelliteManager.isAuthority()) return false;
+        String key = team.id + ":" + code;
+        Float prev = lastGraceAlert.get(key);
+        if (prev != null && now >= prev && now - prev < GRACE_ALERT_COOLDOWN) return false;
+        lastGraceAlert.put(key, now);
+        graceAlertCount++;
+
+        int sec = Math.max(1, Math.round(silicon.world.blocks.signal.SignalChannel.UPLINK_GRACE_TICKS / 60f));
+        String title = bundleGet("signal.alert.grace.title", "信号源失联 · 应急维持");
+        String content = bundleFormat("signal.alert.grace.body",
+                "编码 {0} 地面信号源已全部损毁，通信卫星正在应急维持上行（剩余 {1} 秒），请尽快补建同编码信号源",
+                code, sec);
+        postAlert(team, LEVEL_WARNING, title, content, 0f, 0f, false, sec);
+        return true;
     }
 
     /**

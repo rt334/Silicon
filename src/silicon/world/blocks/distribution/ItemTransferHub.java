@@ -1431,7 +1431,7 @@ public class ItemTransferHub extends Block {
                         if (it == null || it.id >= consumer.items.length()) continue;
                         int cap = consumer.getMaximumAccepted(it);
                         if (cap <= 0) continue;
-                        if (consumer.items.get(it) < cap) ordered.add(it);
+                        if (consumer.items.get(it) < cap && consumer.acceptItem(this, it)) ordered.add(it);
                     }
                     final Building fc = consumer;
                     ordered.sort((a, b) -> Float.compare(
@@ -1532,8 +1532,9 @@ public class ItemTransferHub extends Block {
                     continue;
                 }
 
-                boolean isStorage = producer instanceof StorageBlock.StorageBuild
-                    && !(producer instanceof CoreBlock.CoreBuild);
+                boolean isStorage = producer instanceof StorageBlock.StorageBuild st
+                    && !(producer instanceof CoreBlock.CoreBuild)
+                    && st.linkedCore == null;
                 boolean isProducerB = isPushProducer(producer);
 
                 if (!isStorage && !isProducerB) {
@@ -1601,12 +1602,16 @@ public class ItemTransferHub extends Block {
             }
         }
         /**
-         * 强制入库：供源 → 仓库。跳过收方 acceptItem（规避原版仓库-核心容量联动），
-         * 仅以仓库自身剩余容量为约束。
+         * 强制入库：供源 → 未并核独立仓库。排除已并核仓库与同 ItemModule 自转，
+         * 并尊重独立仓库自身的 acceptItem 与容量上限。
          */
         private boolean forceTransferToStorage(Building supplier, StorageBlock.StorageBuild storage, Item item, int maxAmount){
             if (!relayable(this)) return false;
-            if (supplier.items == null || !supplier.isValid() || supplier.team != team || storage.team != team || item.id >= supplier.items.length()) return false;
+            if (supplier == null || storage == null || supplier == storage) return false;
+            if (storage.linkedCore != null) return false;
+            if (supplier.items == null || storage.items == null || supplier.items == storage.items) return false;
+            if (!supplier.isValid() || !storage.isValid() || supplier.team != team || storage.team != team || item.id >= supplier.items.length()) return false;
+            if (item.id >= storage.items.length() || !storage.acceptItem(supplier, item)) return false;
             // 端点归属枢不可中转（欠压/禁用）→ 整条路径不可用：不搬运、不计费
             ItemTransferHubBuild srcHub = findOwnerHub(supplier);
             if (srcHub != null && !relayable(srcHub)) return false;
@@ -1614,20 +1619,24 @@ public class ItemTransferHub extends Block {
             if (dstHub != null && !relayable(dstHub)) return false;
             int stock = supplier.items.get(item);
             if (stock <= 0) return false;
-            if (storage.items == null || item.id >= storage.items.length()) return false;
-            int space = storage.block.itemCapacity - storage.items.get(item);
+            int maxCap = Math.min(storage.block.itemCapacity, storage.getMaximumAccepted(item));
+            int space = maxCap - storage.items.get(item);
             int moved = Math.min(Math.min(maxAmount, stock), Math.max(space, 0));
             if (moved <= 0) return false;
 
             // 与 directTransfer 同契约：逐件经 handleItem 交付（仓库默认实现即 items.add）
+            int actualMoved = 0;
             for (int i = 0; i < moved; i++) {
+                if (!storage.acceptItem(supplier, item)) break;
                 storage.handleItem(supplier, item);
+                actualMoved++;
             }
-            supplier.items.remove(item, moved);
-            addFlow("推:仓库", moved);
+            if (actualMoved <= 0) return false;
+            supplier.items.remove(item, actualMoved);
+            addFlow("推:仓库", actualMoved);
 
             // 计费与统计口径与 directTransfer 一致（统一在 chargeBatch 内完成）
-            chargeBatch(supplier, storage, moved);
+            chargeBatch(supplier, storage, actualMoved);
             return true;
         }
 
@@ -1759,12 +1768,12 @@ public class ItemTransferHub extends Block {
             // 第一层：直连建筑
             for (Building b : data.buildings) {
                 if (!(b instanceof StorageBlock.StorageBuild st)) continue;
-                if (b instanceof CoreBlock.CoreBuild) continue;
-                if (b == producer) continue; // 防自投自收：推送源不能作为自己的落点
+                if (b instanceof CoreBlock.CoreBuild || st.linkedCore != null) continue;
+                if (b == producer || b.items == producer.items) continue; // 防自投自收与共享库存自转
                 if (!b.isValid() || b.team != team || b.items == null || item.id >= b.items.length()) continue;
-                // 不检查 acceptItem：原版仓库与核心容量联动，核心满会连带拒收；
-                // 以仓库自身容量为准即可
-                if (b.items.get(item) >= b.block.itemCapacity) continue;
+                if (!st.acceptItem(producer, item)) continue;
+                int maxCap = Math.min(b.block.itemCapacity, st.getMaximumAccepted(item));
+                if (b.items.get(item) >= maxCap) continue;
                 int d = Math.abs(b.tile.x - producer.tile.x) + Math.abs(b.tile.y - producer.tile.y);
                 if (d < bestDist) {
                     best = st;
@@ -1788,10 +1797,12 @@ public class ItemTransferHub extends Block {
                 int d = bfsDists.get(idx) + 1;
                 for (Building b : hub.data.buildings) {
                     if (!(b instanceof StorageBlock.StorageBuild st)) continue;
-                    if (b instanceof CoreBlock.CoreBuild) continue;
-                    if (b == producer) continue; // 防自投自收
+                    if (b instanceof CoreBlock.CoreBuild || st.linkedCore != null) continue;
+                    if (b == producer || b.items == producer.items) continue; // 防自投自收与共享库存自转
                     if (!b.isValid() || b.team != team || b.items == null || item.id >= b.items.length()) continue;
-                    if (b.items.get(item) >= b.block.itemCapacity) continue;
+                    if (!st.acceptItem(producer, item)) continue;
+                    int maxCap = Math.min(b.block.itemCapacity, st.getMaximumAccepted(item));
+                    if (b.items.get(item) >= maxCap) continue;
                     if (d < bestDist) {
                         best = st;
                         bestDist = d;
@@ -1809,11 +1820,14 @@ public class ItemTransferHub extends Block {
         }
 
         /**
-         * 核心该物品是否有真实剩余空间。
+         * 核心该物品是否有真实剩余空间（且不会被 Erekir 核心焚毁）。
          * 地图规则 coreIncinerates 开启时，原版 getMaximumAccepted 返回 10.7 亿、acceptItem 恒真——
-         * 若据此判定“核心有空间”，会把物品送进已满核心被焚烧丢弃。必须以 storageCapacity 为准。
+         * 若据此判定“核心有空间”，会把物品送进已满核心被焚烧丢弃；Erekir 核心开启
+         * incinerateNonBuildable 时不可建造物品进核也会被直接焚毁。
          */
         private static boolean coreHasRoomFor(CoreBlock.CoreBuild core, Item item) {
+            if (core == null || core.items == null || item == null) return false;
+            if (core.block instanceof CoreBlock cb && cb.incinerateNonBuildable && !item.buildable) return false;
             return item.id < core.items.length() && core.items.get(item) < core.storageCapacity;
         }
 
@@ -1845,7 +1859,7 @@ public class ItemTransferHub extends Block {
                 ItemTransferHubBuild hub = bfsQueue.get(idx);
                 int d = bfsDists.get(idx) + 1;
                 for (Building b : hub.data.buildings) {
-                    if (b instanceof CoreBlock.CoreBuild core && b.isValid()
+                    if (b instanceof CoreBlock.CoreBuild core && b.isValid() && b.team == team
                         && core.acceptItem(producer, item) && coreHasRoomFor(core, item)) {
                         if (d < bestDist) {
                             best = core;
@@ -1875,11 +1889,15 @@ public class ItemTransferHub extends Block {
                 return false;
             }
 
-            if (supplier.items == null || !supplier.isValid() || supplier.team != team || consumer.team != team || item.id >= supplier.items.length() || supplier.items.get(item) <= 0) {
+            if (supplier == null || consumer == null || supplier == consumer) {
                 return false;
             }
 
-            if (consumer.items == null || item.id >= consumer.items.length() || !consumer.acceptItem(supplier, item)) {
+            if (supplier.items == null || !supplier.isValid() || !consumer.isValid() || supplier.team != team || consumer.team != team || item.id >= supplier.items.length() || supplier.items.get(item) <= 0) {
+                return false;
+            }
+
+            if (consumer.items == null || supplier.items == consumer.items || item.id >= consumer.items.length() || !consumer.acceptItem(supplier, item)) {
                 return false;
             }
 
@@ -1895,8 +1913,9 @@ public class ItemTransferHub extends Block {
 
             int supplierStock = supplier.items.get(item);
             int consumerSpace = consumer.getMaximumAccepted(item) - consumer.items.get(item);
-            // 核心收方：以真实容量复核余量（coreIncinerates 规则下 getMaximumAccepted 膨胀为 10.7 亿）
+            // 核心收方：以真实容量与焚毁规则复核（coreIncinerates 下 getMaximumAccepted 膨胀为 10.7 亿）
             if (consumer instanceof CoreBlock.CoreBuild coreConsumer) {
+                if (!coreHasRoomFor(coreConsumer, item)) return false;
                 consumerSpace = Math.min(consumerSpace, coreConsumer.storageCapacity - coreConsumer.items.get(item));
             }
 

@@ -1,6 +1,7 @@
 package silicon.util;
 
 import arc.Core;
+import arc.graphics.Color;
 import arc.math.Angles;
 import arc.math.Mathf;
 import arc.math.geom.Vec2;
@@ -586,6 +587,7 @@ public class LoicWeapon extends Weapon {
                 }
             }
             if (bestInZone != null) {
+                s.jammedBlocked = false;
                 s.lockedPriority = prio;
                 return bestInZone;
             }
@@ -678,6 +680,7 @@ public class LoicWeapon extends Weapon {
         }
 
         if (best != null) {
+            s.jammedBlocked = false;
             s.lockedPriority = prio;
         }
 
@@ -829,21 +832,21 @@ public class LoicWeapon extends Weapon {
         }
         s.ammo -= 1f;
 
-        // 定制 LOIC 离子束发射音效（对地与对星共用；缺失时回退原版 shootForeshadow）
-        SiliconSounds.playOrFallback("loic-beam", mindustry.gen.Sounds.shootForeshadow,
-                shootX, shootY, Mathf.random(0.95f, 1.05f), 0.9f);
-
         if (target != null) {
             if (!SatelliteManager.isAuthority()) return;
+            // 定制 LOIC 离子束发射音效（权威端播放一次；客机统一由 sat-loic-beam 收包播放，避免接管客机双响）
+            SiliconSounds.playOrFallback("loic-beam", mindustry.gen.Sounds.shootForeshadow,
+                    shootX, shootY, Mathf.random(0.95f, 1.05f), 0.9f);
             float hitX = target.x, hitY = target.y;
             float beamRot = Angles.angle(shootX, shootY, hitX, hitY);
-            // 卫星目标不生成可碰撞子弹：权威端本地播放（非无头）并向全员客机广播特效包，避免因 unitDeath 竞态丢光束
+            // 卫星目标不生成可碰撞子弹：权威端本地播放（非无头）并向可见远端客机广播特效包，避免因 unitDeath 竞态丢光束
             playLoicBeamFx(shootX, shootY, hitX, hitY, beamRot);
             if (mindustry.Vars.net != null && mindustry.Vars.net.server() && Groups.player != null) {
                 String pkt = Math.round(shootX) + "," + Math.round(shootY) + "|"
                         + Math.round(hitX) + "," + Math.round(hitY);
                 for (mindustry.gen.Player p : Groups.player) {
-                    if (p != null && p != mindustry.Vars.player && p.con != null) {
+                    if (p != null && p != mindustry.Vars.player && p.con != null
+                            && canPlayerSeeLoicEvent(p, unit, target, shootX, shootY, hitX, hitY)) {
                         Call.clientPacketReliable(p.con, "sat-loic-beam", pkt);
                     }
                 }
@@ -859,8 +862,23 @@ public class LoicWeapon extends Weapon {
             if (target.isValid()) {
                 SatelliteAlerts.onSatelliteDamaged(target, bullet.damage, Time.time);
             } else {
-                Call.effect(Fx.blastExplosion, hitX, hitY, 0f, null);
-                Call.effect(Fx.sparkExplosion, hitX, hitY, 0f, null);
+                // 严禁向 Call.effect 传 null Color（TypeIO.writeColor 会对 null 抛 NPE 导致服务端断链），
+                // 并按迷雾与情报可见性逐连接下发爆炸特效，避免跨迷雾暴露未探测击杀位置。
+                if (!mindustry.Vars.headless
+                        && (mindustry.Vars.player == null
+                        || canTeamSeeLoicEvent(mindustry.Vars.player.team(), unit, target, shootX, shootY, hitX, hitY))) {
+                    Fx.blastExplosion.at(hitX, hitY);
+                    Fx.sparkExplosion.at(hitX, hitY);
+                }
+                if (mindustry.Vars.net != null && mindustry.Vars.net.server() && Groups.player != null) {
+                    for (mindustry.gen.Player p : Groups.player) {
+                        if (p != null && p != mindustry.Vars.player && p.con != null
+                                && canPlayerSeeLoicEvent(p, unit, target, shootX, shootY, hitX, hitY)) {
+                            Call.effect(p.con, Fx.blastExplosion, hitX, hitY, 0f, Color.white);
+                            Call.effect(p.con, Fx.sparkExplosion, hitX, hitY, 0f, Color.white);
+                        }
+                    }
+                }
                 if (s.manualTargetUnitId == target.id) {
                     s.clearManualTarget();
                     silicon.world.blocks.satellite.SatelliteConsole.broadcastLoicTarget(unit.team, unit.id, s);
@@ -868,7 +886,77 @@ public class LoicWeapon extends Weapon {
             }
             return;
         }
+        // 对地发射音效与子弹生成
+        SiliconSounds.playOrFallback("loic-beam", mindustry.gen.Sounds.shootForeshadow,
+                shootX, shootY, Mathf.random(0.95f, 1.05f), 0.9f);
         super.shoot(unit, mount, shootX, shootY, rotation);
+        // 无人接管的 LOIC 在客机端跳过自主索敌（mount.shoot=false），需由服务器同步对地视觉弹道与落点特效
+        if (mindustry.Vars.net != null && mindustry.Vars.net.server() && Groups.player != null) {
+            mindustry.gen.Player controller = unit.isPlayer() ? unit.getPlayer() : null;
+            float ax = mount.aimX, ay = mount.aimY;
+            Vec2 clamped = clampAimPoint(shootX, shootY, ax, ay, bullet.range, arc.util.Tmp.v1);
+            String pkt = unit.id + "|" + unit.team.id + "|"
+                    + Math.round(shootX) + "," + Math.round(shootY) + "|"
+                    + Math.round(clamped.x) + "," + Math.round(clamped.y);
+            for (mindustry.gen.Player p : Groups.player) {
+                if (p == null || p == mindustry.Vars.player || p.con == null) continue;
+                // 接管该 LOIC 的远端客机自己已执行 super.shoot()，跳过以避免双子弹与双音效
+                if (p == controller) continue;
+                if (canPlayerSeeLoicEvent(p, unit, null, shootX, shootY, clamped.x, clamped.y)) {
+                    Call.clientPacketReliable(p.con, "sat-loic-ground", pkt);
+                }
+            }
+        }
+    }
+
+    /** 判断某玩家是否可见此次 LOIC 开火/命中事件（己方、被击方、定位器已上报、无迷雾或任一端点在视野内） */
+    private static boolean canPlayerSeeLoicEvent(
+            mindustry.gen.Player p, Unit shooter, Unit targetSat,
+            float sx, float sy, float hx, float hy) {
+        return p != null && canTeamSeeLoicEvent(p.team(), shooter, targetSat, sx, sy, hx, hy);
+    }
+
+    private static boolean canTeamSeeLoicEvent(
+            Team viewer, Unit shooter, Unit targetSat,
+            float sx, float sy, float hx, float hy) {
+        if (viewer == null) return true;
+        if (shooter != null && shooter.team == viewer) return true;
+        if (targetSat != null && targetSat.team == viewer) return true;
+        if (mindustry.Vars.state == null || !mindustry.Vars.state.rules.fog) return true;
+        if (shooter != null && SatelliteIntel.isReported(viewer, shooter, Time.time)) return true;
+        if (targetSat != null && SatelliteIntel.isReported(viewer, targetSat, Time.time)) return true;
+        if (mindustry.Vars.fogControl == null) return false;
+        return mindustry.Vars.fogControl.isVisibleTile(viewer, mindustry.core.World.toTile(sx), mindustry.core.World.toTile(sy))
+                || mindustry.Vars.fogControl.isVisibleTile(viewer, mindustry.core.World.toTile(hx), mindustry.core.World.toTile(hy));
+    }
+
+    /** 客机复现服务器同步的 LOIC 自动对地打击视觉弹道与音效 */
+    public static void playLoicGroundShotFx(int unitId, int teamId, float shootX, float shootY, float aimX, float aimY) {
+        if (mindustry.Vars.headless) return;
+        Unit u = Groups.unit != null ? Groups.unit.getByID(unitId) : null;
+        if (u != null && u.isLocal()) return;
+        LoicWeapon weapon = null;
+        if (SatelliteUnits.ionLeo != null && SatelliteUnits.ionLeo.weapons != null) {
+            for (int i = 0; i < SatelliteUnits.ionLeo.weapons.size; i++) {
+                if (SatelliteUnits.ionLeo.weapons.get(i) instanceof LoicWeapon lw) {
+                    weapon = lw;
+                    break;
+                }
+            }
+        }
+        if (weapon == null || weapon.bullet == null) return;
+        Team team = (u != null && u.team != null)
+                ? u.team
+                : (teamId >= 0 && teamId < Team.all.length ? Team.get(teamId) : Team.derelict);
+        float rot = Angles.angle(shootX, shootY, aimX, aimY);
+        float range = Math.max(1f, weapon.bullet.range);
+        float lifeScl = weapon.bullet.scaleLife
+                ? Mathf.clamp(Mathf.dst(shootX, shootY, aimX, aimY) / range, 0.01f, 1f) : 1f;
+        SiliconSounds.playOrFallback("loic-beam", mindustry.gen.Sounds.shootForeshadow,
+                shootX, shootY, Mathf.random(0.95f, 1.05f), 0.9f);
+        if (weapon.bullet.shootEffect != null) weapon.bullet.shootEffect.at(shootX, shootY, rot);
+        if (weapon.bullet.smokeEffect != null) weapon.bullet.smokeEffect.at(shootX, shootY, rot);
+        weapon.bullet.create(u, team, shootX, shootY, rot, 1f, lifeScl);
     }
 
     /** 播放 LOIC 反星轨道离子束与命中特效（仅客户端/听服本地） */

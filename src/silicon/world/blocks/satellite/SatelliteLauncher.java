@@ -349,8 +349,8 @@ public class SatelliteLauncher extends Block {
                     launchAnim = -1f;
                 }
             }
-            // 材料行随种类实时更新（切换种类即时重建）
-            if (selectedType != lastShownType) {
+            // 材料行随种类实时更新（切换种类即时重建；无头服务端 Styles.outlineLabel 为 null，严禁构造 UI Label）
+            if (!Vars.headless && selectedType != lastShownType) {
                 lastShownType = selectedType;
                 rebuildMaterialTable();
             }
@@ -367,9 +367,10 @@ public class SatelliteLauncher extends Block {
             // 客机不做本地生产/充电：材料、进度、缓冲电全部以服务器快照（applySnapshot）为准，
             // 否则快照到达前会本地扣料、推进进度，与主机短暂分叉
             if (!silicon.util.SatelliteManager.isAuthority()) return;
-            // 电网有电时向发射缓冲充电（发射储备）
+            // 电网有电时向发射缓冲充电（按实际供电比 power.status 缩放，避免单块 12 电太阳能板满速充能）
+            float powerDelta = power != null ? delta() * power.status : 0f;
             if (power != null && power.status > 0.001f && battery < LAUNCH_POWER) {
-                battery = Math.min(LAUNCH_POWER, battery + CHARGE_RATE * delta());
+                battery = Math.min(LAUNCH_POWER, battery + CHARGE_RATE * powerDelta);
             }
             if (produced) {
                 // 保持登记（发射后由 SatelliteManager 重置）
@@ -386,7 +387,7 @@ public class SatelliteLauncher extends Block {
                 consumeProductionMaterials();
                 lockedType = selectedType;
             }
-            progress += delta();
+            progress += powerDelta;
             if (progress >= produceTime(lockedType)) {
                 progress = produceTime(lockedType);
                 produced = true;
@@ -651,6 +652,7 @@ public class SatelliteLauncher extends Block {
 
         /** 重建需求材料行（按原版：图标 + 需求数量角标（左下角，千位 k 格式），不足时红色斜线；切换种类即时重建） */
         void rebuildMaterialTable() {
+            if (Vars.headless) return;
             materialTable.clearChildren();
             materialTable.left();
             for (ItemStack stack : productionItems(selectedType)) {

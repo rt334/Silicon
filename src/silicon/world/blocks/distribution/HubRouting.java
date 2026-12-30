@@ -49,11 +49,11 @@ public class HubRouting {
         Block b = other.block;
         // 存储：核心 / 仓库 / 容器
         if (b instanceof CoreBlock) return true;
-        if (b instanceof StorageBlock) {
+        if (b instanceof StorageBlock sb) {
             // 已与核心合并（linkedCore 由核心侧反向写入）→ 本身就是核心的一部分，
-            // 以此为最可靠判据；几何邻近扫描作为合并发生前的快速拦截
+            // 以此为最可靠判据；仅当该仓库允许 coreMerge 时才用几何邻近扫描做合并前的快速拦截
             if (((StorageBlock.StorageBuild) other).linkedCore != null) return false;
-            if (other.proximity != null) {
+            if (sb.coreMerge && other.proximity != null) {
                 for (int i = 0; i < other.proximity.size; i++) {
                     Building nb = other.proximity.get(i);
                     if (nb != null && nb != other && nb.block instanceof CoreBlock) return false;
@@ -61,8 +61,9 @@ public class HubRouting {
             }
             return true;
         }
-        // 生产 / 消耗白名单
-        if (b instanceof GenericCrafter || b instanceof MineConverter || b instanceof Drill) return true;
+        // 生产 / 消耗白名单：GenericCrafter 仅在确实有物品输入或产出时接入（排除纯液体/纯电力合成器）
+        if (b instanceof GenericCrafter gc) return hasItemIo(gc);
+        if (b instanceof MineConverter || b instanceof Drill) return true;
         if (b instanceof ItemTurret) return true;
         // 兵工厂 / 重构工厂等单位生产建筑
         if (b instanceof mindustry.world.blocks.units.UnitFactory) return true;
@@ -82,11 +83,20 @@ public class HubRouting {
         if (b instanceof ItemTransferHub) return true;
         if (b == null || !b.hasItems) return false;
         if (b instanceof CoreBlock || b instanceof StorageBlock) return true;
-        if (b instanceof GenericCrafter || b instanceof MineConverter || b instanceof Drill) return true;
+        if (b instanceof GenericCrafter gc) return hasItemIo(gc);
+        if (b instanceof MineConverter || b instanceof Drill) return true;
         if (b instanceof ItemTurret) return true;
         if (b instanceof mindustry.world.blocks.units.UnitFactory
             || b instanceof mindustry.world.blocks.units.Reconstructor) return true;
         return consumesItems(b);
+    }
+
+    /** 判断 GenericCrafter 是否存在任意物品输入或产出，过滤纯液体/纯电力合成器。 */
+    public static boolean hasItemIo(GenericCrafter gc) {
+        if (gc == null) return false;
+        if (gc.outputItem != null) return true;
+        if (gc.outputItems != null && gc.outputItems.length > 0) return true;
+        return consumesItems(gc);
     }
 
     /** 方块类型是否有物品消耗（itemFilter 任一为真），按 Block 缓存。 */
@@ -128,12 +138,11 @@ public class HubRouting {
     }
 
     public static boolean isFactory(Building b) {
-        // 泛化：任何注册了物品消耗的建筑（含超速投影器/穹顶等【可选增幅消耗】）
-        // 都是合法供料目标——itemFilter 由 ConsumeItems.apply 在 init 时统一写入
+        // 泛化：任何注册了物品消耗的建筑（含超速投影器/穹顶/消耗增幅物的钻头等）
+        // 都是合法供料目标——itemFilter 由 ConsumeItems.apply 在 init 时统一写入；
+        // 无物品消耗的普通钻头不进拉料消费者队列，避免每轮触发无意义的全网 BFS。
         if (consumesItems(b.block)) return true;
-        return b instanceof GenericCrafter.GenericCrafterBuild
-            || b instanceof MineConverter.MineConverterBuild
-            || b instanceof Drill.DrillBuild
+        return b instanceof MineConverter.MineConverterBuild
             || b instanceof ItemTurret.ItemTurretBuild
             || b instanceof mindustry.world.blocks.units.UnitFactory.UnitFactoryBuild
             || b instanceof mindustry.world.blocks.units.Reconstructor.ReconstructorBuild;

@@ -592,8 +592,8 @@ public class MultiTeamSatelliteTest {
         // 新建一台 sharded 控制台（场景 5 中旧 conA 已换队至 crux）用于验证手动点名接口
         SatelliteConsole.SatelliteConsoleBuild conA2 = placePowered(blkConsole, Team.sharded, 12, 12);
         satA_loic.set(80 * 8f, 95 * 8f);
-        Building nearEnemyB = placePowered(Blocks.copperWall, Team.crux, 82, 95);      // 距 LOIC 仅 2 格
-        Building zonedEnemyB = placePowered(Blocks.copperWall, Team.crux, 105, 95);    // 距 LOIC 25 格，在标定区内
+        Building nearEnemyB = placePowered(Blocks.duo, Team.crux, 82, 95);           // 距 LOIC 仅 2 格（功能建筑）
+        Building zonedEnemyB = placePowered(Blocks.duo, Team.crux, 105, 95);         // 距 LOIC 25 格，在标定区内
         LoicWeapon.state(satA_loic.id).autoFire = true;
         LoicWeapon.state(satA_loic.id).attackSats = true;
 
@@ -651,6 +651,9 @@ public class MultiTeamSatelliteTest {
         Unit enemyMeoTest = SatelliteUnits.signalMeo.create(Team.crux);
         enemyMeoTest.set(85 * 8f, 95 * 8f);
         enemyMeoTest.add();
+        // 手动点名敌星遵循迷雾边界，须先经友方定位器情报上报
+        SatelliteIntel.publish(Team.sharded, srcA.signal.name, 88801L,
+                Seq.with(enemyLeoClose, enemyLeoMarked, enemyMeoTest), Time.time);
 
         LoicWeapon.state(satA_loic.id).attackSats = false;
         boolean rejectMeo = conA2.setLoicManualUnit(satA_loic.id, enemyMeoTest.id);
@@ -765,8 +768,8 @@ public class MultiTeamSatelliteTest {
         manualState.autoFire = true;
         manualState.attackSats = true;
 
-        // 放一个极近敌方墙 (62, 70) 以及较远手操目标点 (80, 70)，中间隔墙验证轨道弹越墙直击瞄准点
-        Building closeDistraction = placePowered(Blocks.copperWall, Team.crux, 62, 70);
+        // 放一个极近敌方炮塔 (62, 70) 以及较远手操目标点 (80, 70)，中间隔墙验证轨道弹越墙直击瞄准点
+        Building closeDistraction = placePowered(Blocks.duo, Team.crux, 62, 70);
         Building midWall = placePowered(Blocks.copperWall, Team.crux, 70, 70);
         float manualAimX = 80 * 8f;
         float manualAimY = 70 * 8f;

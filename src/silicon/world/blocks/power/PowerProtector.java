@@ -282,7 +282,7 @@ public class PowerProtector extends PowerGenerator {
                 // 2. After 30 seconds of continuous power growth
                 if (protectionTimer >= protectionTime || growthTimer >= exitGrowthTime
                         || totalSpentPower >= Float.MAX_VALUE || power.graph.all.size == 0
-                        || powerCapacity.get(self()) == 0 || error || Double.isNaN(totalSpentPower)) {
+                        || powerCapacity.get(self()) == 0 || Double.isNaN(totalSpentPower)) {
                     exitProtectionMode(); // Exit protection mode
                 }
             } else if (status == -1) {
@@ -419,7 +419,8 @@ public class PowerProtector extends PowerGenerator {
             double interestRate = interestThisFrame / dt;
             double dP = Math.min(rPowerPrincipal + interestRate, maxRate);
             if (dP < Float.MAX_VALUE) {
-                double desired = powerStored.get(self()) / 2.0 + powerChanged.get(self()) + lastTickRPower;
+                // powerStored 是总储能量（power·ticks），折算为 2 秒（120 ticks）摊还速率，避免把整库能量当单 tick 功率瞬抽打崩电网
+                double desired = powerStored.get(self()) / 120.0 + powerChanged.get(self()) + lastTickRPower;
                 tickRPower = (float) Math.min(maxRate,
                         Math.max(Math.max(Mathf.FLOAT_ROUNDING_ERROR, dP), desired));
             } else {
@@ -464,7 +465,7 @@ public class PowerProtector extends PowerGenerator {
 
         @Override
         public byte version() {
-            return 9;
+            return 10;
         }
 
         @Override
@@ -533,6 +534,7 @@ public class PowerProtector extends PowerGenerator {
                             }
                         }
                         if (forbidden) continue;
+                        if (!valid.get(p)) continue;
                         tempBuilds.add(p);
                     }
                 }
@@ -570,6 +572,7 @@ public class PowerProtector extends PowerGenerator {
             TypeIO.writeBuilding(write, node);
             write.i(node != null && node.isValid() ? node.pos() : pendingNodePos);
             write.bool(tempLinked);
+            write.d(recoveryInitialDebt);
         }
 
         @Override
@@ -600,13 +603,27 @@ public class PowerProtector extends PowerGenerator {
                 tempLinked = read.bool();
                 node = null;
                 pendingNodePos = savedPos;
+                // 世界已就绪（例如多人快照同步）时立即解析 node，避免每次同步把激光连线清空闪烁
+                if (savedPos >= 0 && mindustry.Vars.world != null && !mindustry.Vars.world.isGenerating()) {
+                    Building resolved = mindustry.Vars.world.build(savedPos);
+                    if (resolved instanceof PowerNode.PowerNodeBuild && resolved.isValid() && resolved.team == team) {
+                        node = resolved;
+                        pendingNodePos = -1;
+                    }
+                }
             } else {
                 node = legacyNode;
                 pendingNodePos = -1;
                 tempLinked = false;
             }
             linkRetryTimer = 0f;
-            recoveryInitialDebt = status == -1 ? Math.max(totalSpentPower, 0d) : 0d;
+            if (revision >= 10) {
+                recoveryInitialDebt = read.d();
+                if (!Double.isFinite(recoveryInitialDebt) || recoveryInitialDebt < 0d) recoveryInitialDebt = 0d;
+                if (status == -1 && recoveryInitialDebt < totalSpentPower) recoveryInitialDebt = totalSpentPower;
+            } else {
+                recoveryInitialDebt = status == -1 ? Math.max(totalSpentPower, 0d) : 0d;
+            }
         }
     }
 }

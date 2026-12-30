@@ -853,13 +853,16 @@ public class UpdateChecker {
                 if (needSwap && modDir != null) {
                     // 等主 JVM 退出释放文件锁后（最多重试 10 秒），仅清理 Silicon.jar / Silicon-*.jar（不误删 SiliconAddon 等其他模组，
                     // 也不动 .bak 备份），把 Silicon.jar.new 落位为 Silicon.jar，再拉起游戏。
-                    // 注意：cmd /c 命令行模式下的 for 变量必须是单 %（双 %% 仅适用于 .bat 文件）。
-                    String cmd = "for /L %I in (1,1,10) do if exist \"%SILICON_MOD_DIR%\\Silicon.jar.new\" ("
+                    // 注意：
+                    // 1) cmd /c 命令行模式下的 for 变量必须是单 %（双 %% 仅适用于 .bat 文件）；
+                    // 2) 外层 for /L 必须用括号包住，否则末尾 "& start ..." 会被吞进循环体连拉 10 个游戏进程；
+                    // 3) 不能用内层 "for %F ... do del ... & move ..."，否则无 Silicon-*.jar 时 move 永不执行、直接删掉模组。
+                    String cmd = "(for /L %I in (1,1,10) do if exist \"%SILICON_MOD_DIR%\\Silicon.jar.new\" ("
                             + "ping -n 2 127.0.0.1 >nul"
                             + " & del /F /Q \"%SILICON_MOD_DIR%\\Silicon.jar\" >nul 2>&1"
-                            + " & for %F in (\"%SILICON_MOD_DIR%\\Silicon-*.jar\") do del /F /Q \"%~fF\" >nul 2>&1"
+                            + " & del /F /Q \"%SILICON_MOD_DIR%\\Silicon-*.jar\" >nul 2>&1"
                             + " & move /Y \"%SILICON_MOD_DIR%\\Silicon.jar.new\" \"%SILICON_MOD_DIR%\\Silicon.jar\" >nul 2>&1"
-                            + ") & start \"\" \"%SILICON_JAVA%\" -jar \"%SILICON_JAR%\"";
+                            + ")) & start \"\" \"%SILICON_JAVA%\" -jar \"%SILICON_JAR%\"";
                     pb = new ProcessBuilder("cmd", "/c", cmd);
                     pb.environment().put("SILICON_MOD_DIR", modDir.file().getAbsolutePath());
                 } else {

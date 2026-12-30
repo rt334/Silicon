@@ -825,9 +825,14 @@ public class AsatInterceptor extends Turret {
                         }
                     }
                     silicon.util.SatelliteLaunchVfx.triggerEcmFx(u.x, u.y);
-                    if (Vars.net != null && Vars.net.server()) {
-                        mindustry.gen.Call.clientPacketReliable("sat-ecm-fx",
-                                Math.round(u.x) + "|" + Math.round(u.y) + "|" + u.id);
+                    if (Vars.net != null && Vars.net.server() && Groups.player != null) {
+                        String payload = Math.round(u.x) + "|" + Math.round(u.y) + "|" + u.id;
+                        for (mindustry.gen.Player p : Groups.player) {
+                            if (p != null && p.con != null && p != Vars.player
+                                    && canPlayerSeeAsatEvent(p, this.team, u, this.x, this.y, u.x, u.y)) {
+                                mindustry.gen.Call.clientPacketReliable(p.con, "sat-ecm-fx", payload);
+                            }
+                        }
                     }
                     SatelliteManager.broadcastState(u.team);
                     return;
@@ -981,11 +986,26 @@ public class AsatInterceptor extends Turret {
             if (Vars.net != null && Vars.net.server() && Groups.player != null) {
                 String payload = tileX() + "," + tileY() + "|" + Math.round(wx) + "," + Math.round(wy) + "|" + (killed ? "1" : "0");
                 for (mindustry.gen.Player p : Groups.player) {
-                    if (p != null && p.con != null && p != Vars.player) {
+                    if (p != null && p.con != null && p != Vars.player
+                            && canPlayerSeeAsatEvent(p, this.team, u, this.x, this.y, wx, wy)) {
                         mindustry.gen.Call.clientPacketReliable(p.con, "sat-asat-shot", payload);
                     }
                 }
             }
+        }
+
+        /** 按阵营/迷雾/定位器情报边界判定玩家是否应接收 ASAT 开火或 ECM 诱饵同步包，避免跨迷雾暴露未探测阵地或卫星位置 */
+        private boolean canPlayerSeeAsatEvent(
+                mindustry.gen.Player p, Team turretTeam, Unit targetSat,
+                float tx, float ty, float ux, float uy) {
+            Team viewer = p.team();
+            if (viewer == null || viewer == turretTeam) return true;
+            if (targetSat != null && targetSat.team == viewer) return true;
+            if (Vars.state == null || !Vars.state.rules.fog) return true;
+            if (targetSat != null && silicon.util.SatelliteIntel.isReported(viewer, targetSat, Time.time)) return true;
+            if (Vars.fogControl == null) return false;
+            return Vars.fogControl.isVisibleTile(viewer, mindustry.core.World.toTile(tx), mindustry.core.World.toTile(ty))
+                    || Vars.fogControl.isVisibleTile(viewer, mindustry.core.World.toTile(ux), mindustry.core.World.toTile(uy));
         }
 
         /**

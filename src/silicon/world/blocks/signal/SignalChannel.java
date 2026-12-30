@@ -286,6 +286,7 @@ public class SignalChannel {
         }
         if (gMap.get(oldCode) == null) {
             gMap.put(oldCode, now + UPLINK_GRACE_TICKS);
+            silicon.util.SatelliteAlerts.onUplinkGraceStarted(team, oldCode, now);
         }
     }
 
@@ -347,6 +348,7 @@ public class SignalChannel {
                 uplinkGraceUntil.put(team, gMap);
             }
             gMap.put(code, now + UPLINK_GRACE_TICKS);
+            silicon.util.SatelliteAlerts.onUplinkGraceStarted(team, code, now);
             return true;
         }
         return false;

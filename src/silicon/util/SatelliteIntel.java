@@ -263,20 +263,37 @@ public class SatelliteIntel {
     public static float clipRayToRect(float x0, float y0, float dx, float dy, float width, float height) {
         if (width <= 0f || height <= 0f) return 0f;
         float t0 = 0f, t1 = 1f;
-        float[] p = {-dx, dx, -dy, dy};
-        float[] q = {x0, width - x0, y0, height - y0};
-        for (int i = 0; i < 4; i++) {
-            if (Math.abs(p[i]) < 1e-6f) {
-                if (q[i] < 0f) return 0f;
+        // 展开四条边界半空间检查（无数组堆分配，供渲染热路径每帧安全调用）
+        if (Math.abs(dx) < 1e-6f) {
+            if (x0 < 0f || x0 > width) return 0f;
+        } else {
+            float invDx = 1f / dx;
+            float rMin = -x0 * invDx;
+            float rMax = (width - x0) * invDx;
+            if (dx > 0f) {
+                if (rMin > t1 || rMax < t0) return 0f;
+                if (rMin > t0) t0 = rMin;
+                if (rMax < t1) t1 = rMax;
             } else {
-                float r = q[i] / p[i];
-                if (p[i] < 0f) {
-                    if (r > t1) return 0f;
-                    if (r > t0) t0 = r;
-                } else {
-                    if (r < t0) return 0f;
-                    if (r < t1) t1 = r;
-                }
+                if (rMax > t1 || rMin < t0) return 0f;
+                if (rMax > t0) t0 = rMax;
+                if (rMin < t1) t1 = rMin;
+            }
+        }
+        if (Math.abs(dy) < 1e-6f) {
+            if (y0 < 0f || y0 > height) return 0f;
+        } else {
+            float invDy = 1f / dy;
+            float rMin = -y0 * invDy;
+            float rMax = (height - y0) * invDy;
+            if (dy > 0f) {
+                if (rMin > t1 || rMax < t0) return 0f;
+                if (rMin > t0) t0 = rMin;
+                if (rMax < t1) t1 = rMax;
+            } else {
+                if (rMax > t1 || rMin < t0) return 0f;
+                if (rMax > t0) t0 = rMax;
+                if (rMin < t1) t1 = rMin;
             }
         }
         return Mathf.clamp(t1, 0f, 1f);

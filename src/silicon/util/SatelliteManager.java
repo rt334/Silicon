@@ -1198,15 +1198,23 @@ public class SatelliteManager {
             if (teamId < 0 || teamId >= Team.all.length) return;
             Team team = Team.get(teamId);
             if (team == null) return;
-            // 纯客机切队后清除非本队残留记录，防止敌星/旧队名册滞留
+            applyPrevIonIds.clear();
+            applyCurIonIds.clear();
+            // 纯客机切队后清除非本队残留记录，并先收集其 LOIC unitId 以便释放旧队的 LoicWeapon.State
             if (!isAuthority()) {
                 for (ObjectMap.Entry<Team, Seq<SatelliteRecord>> e : satRecords) {
-                    if (e.key != team && e.value != null) e.value.clear();
+                    if (e.key != team && e.value != null) {
+                        for (int i = 0; i < e.value.size; i++) {
+                            SatelliteRecord old = e.value.get(i);
+                            if (old.type == SatelliteLauncher.TYPE_ION) {
+                                applyPrevIonIds.add(old.unitId);
+                            }
+                        }
+                        e.value.clear();
+                    }
                 }
             }
             Seq<SatelliteRecord> list = satRecords.get(team, Seq::new);
-            applyPrevIonIds.clear();
-            applyCurIonIds.clear();
             for (int i = 0; i < list.size; i++) {
                 SatelliteRecord old = list.get(i);
                 if (old.type == SatelliteLauncher.TYPE_ION) {
